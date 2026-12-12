@@ -63,7 +63,8 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
 
     Rewrites every active REVIEW_MODEL line (including `export ` prefixed
     ones, so no stale duplicate can win on reload), preserving every other
-    line byte-for-byte; appends one when absent. Atomic via temp+replace.
+    line byte-for-byte; appends one when absent. Atomic and durable via
+    temp+replace with file and directory fsyncs (#754).
     A running worker/server picks the change up on restart (settings are
     resolved at process start) — callers surface that honestly.
     """
@@ -107,9 +108,24 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write("".join(out))
+            fh.flush()
+            os.fsync(fh.fileno())
         if existing_mode is not None:
             os.chmod(tmp, existing_mode)
         os.replace(tmp, path)
+        # fsync the parent directory so the rename itself is durable
+        # (#754), mirroring engine/cache.py's flush+fsync-before-replace.
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+        except OSError:
+            pass
+        else:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass  # best-effort: the rename already committed (#754 review)
+            finally:
+                os.close(dir_fd)
     except BaseException:
         try:
             os.unlink(tmp)
