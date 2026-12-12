@@ -1306,3 +1306,19 @@ def test_provider_reserve_prices_actual_prompt_not_capacity(monkeypatch):
         + bounds.completion_rate * 2048
     )
     assert reserve < bounds.prompt_rate * 1_000_000 / 100
+
+
+def test_cap_docs_name_worst_row_not_cheapest_endpoint():
+    """Regression #772: README/.env.example described the blended-rate
+    cap as a cheapest-endpoint test, but the code prices each slug at
+    its worst serveable row (#452) — the cap gates the dearest
+    quantization the pin may serve."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = (root / "README.md").read_text()
+    env_example = (root / ".env.example").read_text()
+    for text, name in ((readme, "README.md"), (env_example, ".env.example")):
+        assert "cheapest eligible endpoint" not in text, name
+        assert "cheapest candidate" not in text, name
+        assert "worst" in text, name

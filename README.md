@@ -246,7 +246,7 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 2. `REVIEW_MODEL` → matches any model id inside a route, promotes that route
 3. Default → first keyed route in chain order
 
-**Cost guardrail:** `REVIEW_MAX_BLENDED_RATE` (default $0.30/Mtok) — routes whose cheapest eligible endpoint exceeds this refuse and fall through. Only enforced where a pricing catalog exists (OpenRouter).
+**Cost guardrail:** `REVIEW_MAX_BLENDED_RATE` (default $0.30/Mtok) — routes whose worst (dearest) serveable row for a provider exceeds this refuse and fall through: a `provider.only` pin selects the upstream, not the row/quantization, so each provider is priced at its worst serveable row. Only enforced where a pricing catalog exists (OpenRouter).
 
 ## Configuration
 
