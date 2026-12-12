@@ -122,6 +122,8 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
         else:
             try:
                 os.fsync(dir_fd)
+            except OSError:
+                pass  # best-effort: the rename already committed (#754 review)
             finally:
                 os.close(dir_fd)
     except BaseException:

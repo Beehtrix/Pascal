@@ -461,17 +461,28 @@ def test_set_env_model_fsyncs_file_before_replace_and_dir_after(tmp_path, monkey
     directory after, so the rename is durable, not just atomic."""
     import delivery.server as server_module
 
-    calls = []
+    events = []
     real_fsync = server_module.os.fsync
+    real_replace = server_module.os.replace
 
-    def counting_fsync(fd):
-        calls.append(fd)
+    def recording_fsync(fd):
+        # Distinguish the temp-file fd from the directory fd by fstat.
+        import stat as _stat
+
+        kind = "dir" if _stat.S_ISDIR(server_module.os.fstat(fd).st_mode) else "file"
+        events.append(f"fsync:{kind}")
         return real_fsync(fd)
 
-    monkeypatch.setattr(server_module.os, "fsync", counting_fsync)
+    def recording_replace(src, dst):
+        events.append("replace")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(server_module.os, "fsync", recording_fsync)
+    monkeypatch.setattr(server_module.os, "replace", recording_replace)
     env_path = tmp_path / ".env"
     env_path.write_text("OTHER=keep\nREVIEW_MODEL=model-a\n")
     server_module._set_env_model(env_path, "model-b")
     assert env_path.read_text() == "OTHER=keep\nREVIEW_MODEL=model-b\n"
-    # File fsync (>=1) before replace + directory fsync after replace.
-    assert len(calls) >= 2, calls
+    # Ordering is the durability contract: file fsync before the rename,
+    # directory fsync after it.
+    assert events == ["fsync:file", "replace", "fsync:dir"], events
