@@ -521,3 +521,16 @@ def test_env_example_model_examples_name_served_models():
                         assert token in served, (line, token)
     assert "kimi-k3" not in text
     assert "nemotron" not in text
+
+
+def test_env_example_precision_gate_names_no_cli_override():
+    """Regression #770: .env.example claimed CLI flags override the
+    precision gate, but no shipped CLI has such a flag. The real
+    per-repo override is .pascal/review.toml (engine/rules.py
+    effective_settings)."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / ".env.example").read_text()
+    assert "CLI flags override" not in text
+    assert "review.toml" in text
+
