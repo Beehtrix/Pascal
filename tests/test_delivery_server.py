@@ -447,3 +447,9 @@ def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
         )
         _set_env_model(env_path, "model-b")
         assert env_path.read_bytes() == f"A=1{sep}REVIEW_MODEL=model-b{sep}".encode("utf-8"), repr(sep)
+    # Append path (no REVIEW_MODEL line): an unterminated last line gets
+    # the file's own terminator as the separator, not a hardcoded LF.
+    for sep in separators:
+        env_path.write_bytes(f"A=1{sep}B=2".encode("utf-8"))
+        _set_env_model(env_path, "model-b")
+        assert env_path.read_bytes() == f"A=1{sep}B=2{sep}REVIEW_MODEL=model-b{sep}".encode("utf-8"), repr(sep)

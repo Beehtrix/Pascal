@@ -97,7 +97,7 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
         if out and not out[-1].endswith(
             ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
         ):
-            out[-1] += "\n"
+            out[-1] += last_terminator
         out.append(f"REVIEW_MODEL={model}{last_terminator}" if out[:-1] or raw_pieces else f"REVIEW_MODEL={model}\n")
     path.parent.mkdir(parents=True, exist_ok=True)
     # mkstemp creates 0600; preserve the existing file's mode so other
