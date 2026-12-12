@@ -586,3 +586,30 @@ def test_non_hermes_pin_without_local_key_still_refuses(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="not in the Hermes model set"):
         Settings.from_env(model="model-a")
 
+
+
+def test_readme_config_table_lists_live_delivery_vars():
+    """Regression #811: the README Configuration table omitted nine
+    live vars — the GitHub App creds, provider keys, PASCAL_PLATFORM,
+    the GitLab trio, and REVIEW_DRY_RUN (the live-posting safety
+    switch). Each must appear as a table row. PASCAL_PLATFORM's
+    `github` default is also stated in the table."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    for var in (
+        "GITHUB_APP_ID",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        "GITHUB_WEBHOOK_SECRET",
+        "OPENROUTER_API_KEY",
+        "NVIDIA_API_KEY",
+        "PASCAL_PLATFORM",
+        "GITLAB_TOKEN",
+        "GITLAB_API_URL",
+        "REVIEW_DRY_RUN",
+    ):
+        assert f"| `{var}` |" in text, var
+    platform_row = next(
+        line for line in text.splitlines() if line.startswith("| `PASCAL_PLATFORM`")
+    )
+    assert "github" in platform_row.split("|")[2]
