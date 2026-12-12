@@ -327,6 +327,16 @@ class ProviderCostBounds:
     high_context_threshold: int | None = None
     high_context_prompt_multiplier: Decimal = Decimal("1")
     high_context_completion_multiplier: Decimal = Decimal("1")
+    # The prompt size the pre-send reservation prices. For a direct route
+    # this is the serialized prompt bound, and ``max_prompt_tokens`` is the
+    # same value. For an OpenRouter route the two differ on purpose:
+    # ``max_prompt_tokens`` is the maximum stated capacity across the
+    # eligible endpoints (the attestation bound a generation record is
+    # validated against), while the reservation prices the actual prompt
+    # bound — pricing 1M tokens of stated capacity would refuse every
+    # modestly-capped review before sending (#768). ``None`` prices the
+    # reservation at ``max_prompt_tokens``.
+    reserve_prompt_tokens: int | None = None
 
     def rates_for_prompt_tokens(self, prompt_tokens: int) -> tuple[Decimal, Decimal]:
         if (
@@ -367,11 +377,14 @@ class ProviderCostBounds:
             or max_completion_tokens <= 0
         ):
             raise ValueError("max_completion_tokens must be a positive integer")
-        prompt_rate, completion_rate = self._conservative_rates(
+        reserve_tokens = (
             self.max_prompt_tokens
+            if self.reserve_prompt_tokens is None
+            else self.reserve_prompt_tokens
         )
+        prompt_rate, completion_rate = self._conservative_rates(reserve_tokens)
         return (
-            prompt_rate * self.max_prompt_tokens
+            prompt_rate * reserve_tokens
             + completion_rate * max_completion_tokens
         )
 
@@ -830,6 +843,7 @@ def provider_cost_bounds(
     provider_slug: str,
     api_key: str,
     allowed_providers=(),
+    messages: list[dict] | None = None,
 ) -> ProviderCostBounds:
     """Conservative price/token bounds for everything a provider pin may serve.
 
@@ -838,6 +852,8 @@ def provider_cost_bounds(
     the maximum input and output rates and maximum stated prompt capacity among
     every healthy endpoint for that exact model/provider. Any eligible endpoint
     with missing prices or capacity makes the route unpriceable under a hard cap.
+    When ``messages`` is given, the reservation prices their serialized
+    prompt bound instead of the stated capacity (#768).
     """
     if not is_openrouter(base_url):
         raise UnpriceableRoute("route has no supported pricing catalog")
@@ -909,10 +925,24 @@ def provider_cost_bounds(
             "eligible provider variants have no common completion limit parameter"
         )
     price_policy_id, quantization = openrouter_attestation_identity()
+    max_prompt_tokens = max(item[2] for item in possible)
+    # The reservation prices the actual prompt, not the stated capacity:
+    # capacity is the attestation bound a settled generation record is
+    # validated against, but reserving a 1M-token capacity would refuse
+    # every modestly capped review before sending (#768). The serialized
+    # bound is a conservative over-estimate of the real prompt tokens, so
+    # settling from the generation record still breaches (and refuses)
+    # if the actual charge somehow exceeds what was reserved.
+    reserve_prompt_tokens = None
+    if messages is not None:
+        reserve_prompt_tokens = min(
+            _serialized_prompt_bound(messages, "OpenRouter"), max_prompt_tokens
+        )
     return ProviderCostBounds(
         prompt_rate=max(item[0] for item in possible),
         completion_rate=max(item[1] for item in possible),
-        max_prompt_tokens=max(item[2] for item in possible),
+        max_prompt_tokens=max_prompt_tokens,
+        reserve_prompt_tokens=reserve_prompt_tokens,
         completion_limit_parameter=limit_parameter,
         price_policy_id=price_policy_id,
         # A provider pin selects the upstream, not a quantization, and the
