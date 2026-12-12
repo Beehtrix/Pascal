@@ -585,3 +585,4 @@ def test_non_hermes_pin_without_local_key_still_refuses(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="not in the Hermes model set"):
         Settings.from_env(model="model-a")
+
