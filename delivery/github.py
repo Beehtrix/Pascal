@@ -615,7 +615,19 @@ class GitHubApp:
                 not isinstance(c, dict) for c in result
             ):
                 raise ValueError("GitHub returned invalid review comments")
-            comments.extend(result)
+            # Normalize body to str (#805, the #700 list_reviews
+            # twin): the reaction-feedback poll keys on
+            # (path, line, body), so a raw non-string body (a list
+            # is unhashable) would crash it outside its guard.
+            comments.extend(
+                {
+                    **c,
+                    "body": c.get("body")
+                    if isinstance(c.get("body"), str)
+                    else "",
+                }
+                for c in result
+            )
             if len(result) < 100:
                 return comments
         raise ValueError("pull request exceeds the supported 3000-comment page bound")

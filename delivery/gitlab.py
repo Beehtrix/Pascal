@@ -505,7 +505,12 @@ class GitLabClient:
                     "id": note.get("id"),
                     "path": path,
                     "line": line,
-                    "body": note.get("body") or "",
+                                        # Non-string bodies normalize to "" (#805, the
+                    # #700 list_reviews twin): a list body is
+                    # unhashable in the worker's reaction-poll key.
+                    "body": note.get("body")
+                    if isinstance(note.get("body"), str)
+                    else "",
                     # GitLab reaction summaries live behind a separate
                     # award endpoint; v1 polls no reactions (see module doc).
                     "reactions": {},
