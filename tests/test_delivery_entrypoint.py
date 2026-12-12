@@ -327,6 +327,10 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
     env["PYTHON"] = str(fake_python)
     env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
     env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    # #838: shrink the sibling-teardown grace so the test does not
+    # burn the production 10s in real time; the script defaults to
+    # 10 when TERM_GRACE_S is unset/invalid.
+    env["TERM_GRACE_S"] = "1"
 
     proc = subprocess.Popen(
         ["sh", str(ENTRYPOINT)],
@@ -337,7 +341,7 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
     try:
         started = time.time()
         try:
-            rc = proc.wait(timeout=30)
+            rc = proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             raise AssertionError(
                 "entrypoint hung in sibling teardown (no SIGKILL escalation)"
@@ -346,8 +350,11 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
         assert rc == 42, f"expected server's 42, got {rc}"
         # The worker ignores TERM, so exit is impossible before the
         # grace expires and the KILL lands — and must not hang past it.
-        assert elapsed >= 9, f"teardown finished in {elapsed:.1f}s, before the grace"
-        assert elapsed < 25, f"teardown took {elapsed:.1f}s"
+        # Server child sleeps 2s before dying and the 1s grace then
+        # runs out before the KILL — anything faster than ~2s means
+        # teardown skipped the grace entirely.
+        assert elapsed >= 2, f"teardown finished in {elapsed:.1f}s, before the grace"
+        assert elapsed < 10, f"teardown took {elapsed:.1f}s"
         err = proc.stderr.read()
         assert "webhook server exited mid-run (exit 42)" in err
     finally:
