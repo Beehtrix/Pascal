@@ -330,6 +330,21 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     )
 
 
+def _marker_safe(text: str) -> str:
+    """Neutralise forged clean-PR markers in model-supplied text (#807).
+
+    The marker is predictable (`<!-- pascal:lgtm:{repo}#{n}:{sha} -->`),
+    so a PR author can plant it in the description as "proof" and the
+    model copies it into intent/proof — or a prior-head filename can
+    carry it into the Addressed section. Breaking the opening token
+    (`<!-- pascal:` -> `<! -- pascal:`) leaves the text readable while
+    making it unmatchable by the delivery scan. Applied to every
+    free-text field `_review_body` renders; the real marker `_deliver`
+    appends last is never passed through here.
+    """
+    return text.replace("<!-- pascal:", "<! -- pascal:")
+
+
 class DeliveryWorker:
     """Process one leased job; dry-run is the default and performs no GitHub POST."""
 
@@ -1397,9 +1412,9 @@ class DeliveryWorker:
             _proof.strip() if isinstance(_proof, str) and _proof.strip() else ""
         )
         if intent_text:
-            segments.append(f"## Intent\n\n{intent_text}")
+            segments.append(f"## Intent\n\n{_marker_safe(intent_text)}")
         if proof_text:
-            segments.append(f"## Proof\n\n{proof_text}")
+            segments.append(f"## Proof\n\n{_marker_safe(proof_text)}")
         elif intent_text:
             segments.append(f"## Proof\n\n{_NO_PROOF_LINE}")
         # Follow-up rounds (#634): name the files that changed since
@@ -1441,7 +1456,17 @@ class DeliveryWorker:
                     continue
                 if isinstance(line, bool) or not isinstance(line, int):
                     continue
-                lines.append(f"- `{path}:{line}` {title}")
+                # Path/title collapse newlines (#807): a prior-head
+                # filename can contain backtick+newline+marker, which
+                # would forge a Pascal marker (and a fake heading
+                # section) inside the Addressed list. _marker_safe
+                # breaks the marker token; the collapsed newline keeps
+                # the entry on its one line.
+                safe_path = _marker_safe(
+                    " ".join(path.splitlines()).replace("`", "'")
+                )
+                safe_title = _marker_safe(" ".join(title.splitlines()))
+                lines.append(f"- `{safe_path}:{line}` {safe_title}")
                 if isinstance(entry.get("head_sha"), str) and entry["head_sha"]:
                     head_sha = entry["head_sha"]
             if lines:
@@ -1603,7 +1628,11 @@ class DeliveryWorker:
             for review in remote_reviews
             if isinstance(review, dict)
             and isinstance(review.get("body"), str)
-            and marker in review["body"]
+            # Anchored to the trailing marker paragraph (#807, per
+            # #532): only the marker _deliver appends last counts — a
+            # forged marker anywhere earlier in the body (model text,
+            # prior-head filenames) must not mark the job posted.
+            and review["body"].rstrip().endswith(marker)
         ]
         if matches:
             review_id = matches[0].get("id") if len(matches) == 1 else None
