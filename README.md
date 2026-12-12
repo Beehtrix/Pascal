@@ -258,6 +258,10 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `REVIEW_MIN_CONFIDENCE` | 0.7 | Gate threshold (0–1) |
 | `REVIEW_ALLOW_NITS` | false | Allow nit-picking comments |
 | `REVIEW_REPO_CONTEXT` | false | Fetch surrounding source of changed files (contents API, head SHA) as prompt context |
+| `OPENROUTER_API_KEY` | — | Key for the OpenRouter route (primary in the chain) |
+| `NVIDIA_API_KEY` | — | Key for the NVIDIA route (`z-ai/glm-5.3-flash`) |
+| `LOCAL_API_KEY` | — | Any non-empty string enabling the local route (see Local Model Setup) |
+| `REVIEW_LOCAL_BASE_URL` | http://localhost:8080/v1 | Local route endpoint (Ollama/vLLM/llama.cpp) |
 | `REVIEW_VERIFY` | false | Adversarial verification pass over findings (separate model call per review) |
 | `REVIEW_VERIFY_EXEC_CMD` | — | Optional operator check command run in an ephemeral workspace during verification; output is evidence only, never auto-approval. NOT a security sandbox (runs with worker UID + network) — enable only for trusted repos (env-only, never repo config) |
 | `REVIEW_PASS_MODE` | single | `single` \| `per_file` \| `experts` (specialist deep mode: correctness/security/performance passes, findings must be agreed by ≥2 specialists) |
@@ -272,6 +276,13 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `REVIEW_CACHE_DIR` | data/cache | On-disk response cache directory |
 | `REVIEW_CACHE_MAX_FILES` | 1000 | Response-cache prune cap (oldest evicted on write) |
 | `REVIEW_CACHE_MAX_AGE_DAYS` | 30 | Response-cache prune age (entries older than this are deleted on write) |
+| `GITHUB_APP_ID` | — | GitHub App id (worker, required on the GitHub platform) |
+| `GITHUB_APP_PRIVATE_KEY_PATH` | — | Path to the GitHub App private key (worker) |
+| `GITHUB_WEBHOOK_SECRET` | — | Webhook signing secret (server refuses to start without it) |
+| `PASCAL_PLATFORM` | github | Delivery platform: `github` \| `gitlab` (must match on server and worker) |
+| `GITLAB_TOKEN` | — | GitLab API token (required when `PASCAL_PLATFORM=gitlab`) |
+| `GITLAB_API_URL` | https://gitlab.com/api/v4 | GitLab API base URL |
+| `REVIEW_DRY_RUN` | false | `true` = review and store but never post; unset/false posts live (fail-closed parse) |
 
 ### Dashboard UI
 
