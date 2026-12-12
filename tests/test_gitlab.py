@@ -570,3 +570,34 @@ def test_list_reviews_normalizes_nonstring_bodies():
         {"id": 11, "body": ""},
     ]
     assert all(isinstance(r["body"], str) for r in out)
+
+
+def test_gitlab_webhook_unsupported_kind_no_uuid_is_ignored(tmp_path):
+    """Regression #806: GitLab checked X-Gitlab-Event-UUID before the
+    object_kind ignore, so an unsupported event without the UUID
+    header got (400, missing_delivery_id) while the GitHub twin
+    ignores unsupported events first (202 ignored). The delivery-id
+    check must sit below every ignore path — but still before
+    enqueue, so a queueable MR without a UUID still 400s."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+
+    def send(payload, uuid=None):
+        headers = {"X-Gitlab-Token": "secret"}
+        if uuid is not None:
+            headers["X-Gitlab-Event-UUID"] = uuid
+        return handle_gitlab_webhook(
+            headers, json.dumps(payload).encode(), "secret", store
+        )
+
+    # Unsupported kinds: ignored even with no UUID header.
+    assert send({"object_kind": "push"}) == (202, {"status": "ignored"})
+    assert send({"object_kind": "issue"}) == (202, {"status": "ignored"})
+    # Non-MR action and draft MR are ignore paths too.
+    assert send(_mr_payload(action="close")) == (202, {"status": "ignored"})
+    assert send(_mr_payload(draft=True)) == (202, {"status": "ignored"})
+    # A queueable MR without the UUID still refuses before enqueue.
+    assert send(_mr_payload()) == (400, {"status": "missing_delivery_id"})
+    # And with the UUID it queues as before.
+    assert send(_mr_payload(), uuid="evt-1") == (202, {"status": "queued"})
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.head_sha == "a" * 40
