@@ -534,3 +534,55 @@ def test_env_example_precision_gate_names_no_cli_override():
     assert "CLI flags override" not in text
     assert "review.toml" in text
 
+
+def test_local_model_pin_resolves_to_local_route(tmp_path, monkeypatch):
+    """Regression: starting the local worker with LOCAL_API_KEY set and
+    REVIEW_MODEL naming a local model (model-a) raised "not in the
+    Hermes model set" — the documented local route was commented out
+    of ROUTES and _resolve_routes never consulted LOCAL_API_KEY.
+    A non-Hermes pin with a local key configured must resolve to the
+    local route (REVIEW_LOCAL_BASE_URL override honored)."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    monkeypatch.setenv("REVIEW_MODEL", "model-a")
+    monkeypatch.setenv("REVIEW_LOCAL_BASE_URL", "http://localhost:11434/v1")
+
+    s = Settings.from_env()
+
+    assert s.model == "model-a"
+    assert s.base_url == "http://localhost:11434/v1"
+    assert s.api_key == "local-key"
+    assert s.routes[0].provider == "local"
+    assert len(s.routes) == 1
+
+
+def test_local_auto_model_uses_local_default_base_url(tmp_path, monkeypatch):
+    """REVIEW_MODEL=auto (documented local selection) with LOCAL_API_KEY
+    set resolves to the local route at DEFAULT_LOCAL_BASE_URL."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    monkeypatch.setenv("REVIEW_MODEL", "auto")
+
+    s = Settings.from_env()
+
+    assert s.routes[0].provider == "local"
+    assert s.base_url == config.DEFAULT_LOCAL_BASE_URL
+    assert s.api_key == "local-key"
+
+
+def test_non_hermes_pin_without_local_key_still_refuses(tmp_path, monkeypatch):
+    """Guard: the local escape requires LOCAL_API_KEY — a typo'd pin
+    with no local key configured still fails loudly."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("LOCAL_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+
+    with pytest.raises(ValueError, match="not in the Hermes model set"):
+        Settings.from_env(model="model-a")
+

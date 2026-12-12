@@ -228,6 +228,32 @@ class Route:
         return self.models[0]
 
 
+def _local_route(model: str | None = None) -> Route | None:
+    """The documented local route, when LOCAL_API_KEY is set.
+
+    The local endpoint is operator-hosted (Ollama/vLLM/llama.cpp on the
+    reviewer's own machine or Docker host), so its model ids are not in
+    the Hermes set and cannot be: LOCAL_API_KEY + REVIEW_LOCAL_BASE_URL
+    (default DEFAULT_LOCAL_BASE_URL) name the endpoint, and REVIEW_MODEL
+    names whatever model it serves ("auto" when unpinned). Without the
+    key there is no local route — a keyless local pin is refused loudly
+    rather than silently billed to a cloud provider.
+    """
+    api_key = os.environ.get("LOCAL_API_KEY", "").strip()
+    if not api_key:
+        return None
+    base_url = (
+        os.environ.get("REVIEW_LOCAL_BASE_URL", "").strip()
+        or DEFAULT_LOCAL_BASE_URL
+    )
+    return Route(
+        provider="local",
+        base_url=base_url,
+        models=((model or "auto").strip() or "auto",),
+        api_key=api_key,
+    )
+
+
 def _keyed_routes() -> list[Route]:
     """Every ROUTES entry whose key env var is set — the usable chain.
 
@@ -295,6 +321,13 @@ def _resolve_routes(
     if model:
         entry = next((s for s in ROUTES if model in _models_of(s)), None)
         if entry is None:
+            # Local escape: an operator-hosted endpoint names its own
+            # models, which are deliberately outside the Hermes set.
+            # LOCAL_API_KEY + REVIEW_MODEL=auto (or any local model id)
+            # selects that route; without the key the pin still refuses.
+            local = _local_route(model)
+            if local is not None:
+                return (local, *keyed)
             all_models = [m for s in ROUTES for m in _models_of(s)]
             raise ValueError(
                 f"REVIEW_MODEL={model!r} is not in the Hermes model set "
@@ -311,9 +344,12 @@ def _resolve_routes(
         return (keyed_match, *rest)
 
     if not keyed:
+        local = _local_route()
+        if local is not None:
+            return (local,)
         raise ValueError(
             "no route in the Hermes model set has a key — set one of "
-            + ", ".join(sorted({s.key_env for s in ROUTES}))
+            + ", ".join(sorted({s.key_env for s in ROUTES} | {"LOCAL_API_KEY"}))
             + " in the project .env"
         )
     return tuple(keyed)

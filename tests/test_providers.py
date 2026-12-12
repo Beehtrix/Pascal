@@ -1322,3 +1322,20 @@ def test_cap_docs_name_worst_row_not_cheapest_endpoint():
         assert "cheapest eligible endpoint" not in text, name
         assert "cheapest candidate" not in text, name
         assert "worst" in text, name
+
+
+def test_local_route_cost_bounds_cover_docker_hostnames():
+    """Regression: the documented Docker local setup points
+    REVIEW_BASE_URL at http://host.docker.internal:8080/v1, but the
+    free local bound only accepted http://localhost: hosts, so a
+    budgeted local review refused as unpriceable."""
+    messages = [{"role": "user", "content": "hi"}]
+    for base_url in (
+        "http://localhost:8080/v1",
+        "http://localhost:11434/v1",
+        "http://host.docker.internal:8080/v1",
+        "http://host.docker.internal:11434/v1",
+    ):
+        bounds = providers.direct_cost_bounds("local", base_url, "model-a", messages)
+        assert bounds.maximum_charge(1024) == 0
+        assert bounds.price_policy_id == "local-free-local-model"
