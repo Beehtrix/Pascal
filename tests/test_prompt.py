@@ -12,6 +12,7 @@ from engine.prompt import (
     _truncate,
     build_messages,
     build_messages_v15,
+    build_messages_v16,
 )
 
 
@@ -517,3 +518,19 @@ def test_v16_prompt_instructs_intent_and_proof():
     assert '"proof"' in SYSTEM_V16
     assert "never invent" in SYSTEM_V16.lower()
     assert "No proof attached" in SYSTEM_V16
+
+
+def test_v16_followup_intent_scoped_to_update_diff():
+    """Regression #810: the v16 schema requests intent/proof, never a
+    summary field — the follow-up instruction appended under
+    update_diff must scope the intent field (not "the summary
+    field"), and must still ship only on follow-up rounds."""
+    files = [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}]
+    update = [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    first = build_messages_v16("t", "b", files)
+    assert "instead summarize" not in first[0]["content"]
+    follow = build_messages_v16("t", "b", files, update_diff=update)
+    assert "instead summarize" in follow[0]["content"]
+    assert "For the summary field" not in follow[0]["content"]
+    assert "intent field" in follow[0]["content"]
+    assert "update_diff" in follow[0]["content"]
