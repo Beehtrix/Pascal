@@ -498,3 +498,26 @@ def test_settings_rejects_bool_numeric_knobs(tmp_path, monkeypatch, field, bad):
         replace(settings, **{field: good})  # real numbers still pass
     with pytest.raises(ValueError, match=f"{field} must be finite"):
         replace(settings, **{field: bad})
+
+
+def test_env_example_model_examples_name_served_models():
+    """Regression #771: .env.example advertised kimi-k3 / nemotron-3-ultra
+    examples that the router refuses as not in the Hermes model set.
+    The parentheticals must name models the active ROUTES serve."""
+    from pathlib import Path
+
+    from engine.config import ROUTES, _models_of
+
+    text = (Path(__file__).resolve().parent.parent / ".env.example").read_text()
+    served_by_key = {
+        spec.key_env: set(_models_of(spec)) for spec in ROUTES
+    }
+    for key_env, served in served_by_key.items():
+        for line in text.splitlines():
+            if key_env in line and "(" in line:
+                for token in line.split("(", 1)[-1].split(")")[0].split(","):
+                    token = token.strip().rstrip(".")
+                    if token:
+                        assert token in served, (line, token)
+    assert "kimi-k3" not in text
+    assert "nemotron" not in text
