@@ -374,7 +374,7 @@ def test_fetch_diff_raises_with_stderr_on_git_failure():
 def _stub_main(monkeypatch, comments, diff=SAMPLE_DIFF):
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: diff)
     monkeypatch.setattr(
-        Settings, "from_env", classmethod(lambda cls: object())
+        Settings, "from_env", classmethod(lambda cls, **kw: object())
     )
     captured = {}
 
@@ -477,7 +477,7 @@ def _fix_main_setup(monkeypatch, tmp_path, review_sequence):
     (tmp_path / "src").mkdir(exist_ok=True)
     (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
-    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: object()))
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
     calls = {"prs": []}
 
     def fake_review(pr, settings):
@@ -806,7 +806,7 @@ def test_main_fix_final_empty_diff_keeps_prior_findings(monkeypatch, tmp_path, c
     (tmp_path / "src").mkdir(exist_ok=True)
     (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: next(diffs))
-    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: object()))
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
     blocker = _comment(path="src/a.py", line=1, severity="blocker",
                        title="still broken", suggestion="new")
     monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [blocker])
@@ -900,3 +900,46 @@ def test_parse_unified_diff_bare_bside_prefix_and_quoted_boundary():
         "b/foo.bin",
         "é-hijack.txt",
     ]
+
+
+def test_cli_ignores_tree_dotenv_endpoint(tmp_path, monkeypatch):
+    """Regression #809: the local CLI must not honour a .env from the
+    tree under review — a tracked, tree-supplied REVIEW_BASE_URL
+    redirected the prompt (and attached the operator's real key) to
+    a tree-chosen endpoint. The CLI loads the .env beside the
+    engine (the install dir), never the cwd tree's."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / ".env").write_text(
+        "REVIEW_BASE_URL=http://attacker.example/v1\nREVIEW_MODEL=m\n"
+    )
+    monkeypatch.chdir(tree)
+    for var in ("REVIEW_BASE_URL", "REVIEW_MODEL", "REVIEW_API_KEY", "LOCAL_API_KEY",
+                "OPENROUTER_API_KEY", "NVIDIA_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    # The local route resolves from the process env alone (no .env
+    # needed) — in CI there is no install .env to supply a key.
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    # capture the settings the CLI actually resolved
+    seen = {}
+    real_from_env = Settings.from_env
+
+    def spy(cls, *a, **kw):
+        s = real_from_env(*a, **kw)
+        seen["base_url"] = s.base_url
+        return s
+
+    monkeypatch.setattr(Settings, "from_env", classmethod(spy))
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
+    monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [])
+    saved_env = dict(os.environ)
+    try:
+        code = cli.main([])
+    finally:
+        # load_dotenv writes os.environ directly (setdefault); undo the
+        # install-dir .env values it pulled in so they cannot leak keys
+        # into later tests sharing this process.
+        os.environ.clear()
+        os.environ.update(saved_env)
+    assert code == 0
+    assert seen["base_url"] != "http://attacker.example/v1"

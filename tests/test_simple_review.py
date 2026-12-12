@@ -20,7 +20,7 @@ def test_main_settings_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     pr_file = tmp_path / "pr.jsonl"
     pr_file.write_text('{"title": "t", "files": []}\n')
 
-    def boom():
+    def boom(**kw):
         raise ValueError("REVIEW_TIMEOUT_S must be a number, got 'banana'")
 
     monkeypatch.setattr(simple_review.Settings, "from_env", staticmethod(boom))
