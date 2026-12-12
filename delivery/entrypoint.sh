@@ -98,7 +98,16 @@ set +e
 # grace to exit, then SIGKILL — a worker mid-review can defer TERM for
 # minutes (#561), and an unbounded wait would hang container exit with
 # /healthz down and the restart policy never firing.
-TERM_GRACE_S=10
+# TERM_GRACE_S (seconds) bounds the TERM->KILL escalation per child.
+# Production default 10; env-overridable so the entrypoint test can
+# shrink it instead of burning the real 10s in every CI run (#838).
+# Anything that is not a non-negative integer falls back to 10 —
+# an operator typo must never silently zero the grace (immediate
+# SIGKILL of a mid-review worker) or hang teardown unboundedly.
+case "${TERM_GRACE_S:-10}" in
+    ''|*[!0-9]*) TERM_GRACE_S=10 ;;
+    *) TERM_GRACE_S="${TERM_GRACE_S:-10}" ;;
+esac
 _reap() {
     # _reap PID — TERM, bounded grace (zombie counts as exited), KILL, reap.
     kill "$1" 2>/dev/null || true
