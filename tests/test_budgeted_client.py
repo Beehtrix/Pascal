@@ -2282,6 +2282,30 @@ def test_concurrent_same_request_reuses_one_settled_send(tmp_path, monkeypatch):
             True,
         ),
         (None, False),
+        # #841: bool/negative/float counts are rejected by
+        # _usage_token_count (-> None) and take the same
+        # settle-at-maximum branch as missing usage. Without the
+        # guard arms these pass through: negative/bool counts raise
+        # in upper_charge and strand the reservation forever, and a
+        # float silently settles an unattested response.
+        pytest.param(
+            types.SimpleNamespace(prompt_tokens=-1, completion_tokens=50), False, id="neg-prompt"
+        ),
+        pytest.param(
+            types.SimpleNamespace(prompt_tokens=100, completion_tokens=-1), False, id="neg-completion"
+        ),
+        pytest.param(
+            types.SimpleNamespace(prompt_tokens=True, completion_tokens=50), False, id="bool-prompt"
+        ),
+        pytest.param(
+            types.SimpleNamespace(prompt_tokens=100, completion_tokens=False), False, id="bool-completion"
+        ),
+        pytest.param(
+            types.SimpleNamespace(prompt_tokens=100.7, completion_tokens=50), False, id="float-prompt"
+        ),
+        pytest.param(
+            types.SimpleNamespace(prompt_tokens=100, completion_tokens=50.5), False, id="float-completion"
+        ),
     ],
 )
 def test_budgeted_openai_route_reserves_and_settles_from_usage(
@@ -2389,6 +2413,30 @@ def test_budgeted_openai_route_reserves_and_settles_from_usage(
     assert "extra_body" not in calls[0]
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
     assert Decimal(store.spend_state(job.job_id)["charged_usd"]) == Decimal("0.000035")
+
+
+def test_usage_token_count_rejects_bool_negative_and_nonint():
+    """Regression #841: _usage_token_count is the single sanitizer
+    between provider-reported usage and upper_charge pricing.
+    bool (an int subclass), negatives, floats, strings, and missing
+    keys must all map to None so the caller settles at the
+    reservation bound instead of pricing garbage — deleting the
+    bool/<0 arms kept the suite green while stranding reservations."""
+    from engine.client import _usage_token_count
+
+    assert _usage_token_count({"prompt_tokens": 100}, "prompt_tokens") == 100
+    assert _usage_token_count({"prompt_tokens": 0}, "prompt_tokens") == 0
+    for bad in (-1, -5, True, False, 100.7, 0.0, "100", None):
+        assert _usage_token_count({"prompt_tokens": bad}, "prompt_tokens") is None, bad
+        assert _usage_token_count({"completion_tokens": bad}, "completion_tokens") is None, bad
+    assert _usage_token_count({}, "prompt_tokens") is None
+    assert _usage_token_count(None, "prompt_tokens") is None
+    assert _usage_token_count(
+        types.SimpleNamespace(prompt_tokens=7), "prompt_tokens"
+    ) == 7
+    assert _usage_token_count(
+        types.SimpleNamespace(prompt_tokens=-7), "prompt_tokens"
+    ) is None
 
 
 def test_budgeted_openai_http_payload_omits_temperature_for_reasoning(
