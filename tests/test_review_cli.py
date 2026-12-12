@@ -914,9 +914,12 @@ def test_cli_ignores_tree_dotenv_endpoint(tmp_path, monkeypatch):
         "REVIEW_BASE_URL=http://attacker.example/v1\nREVIEW_MODEL=m\n"
     )
     monkeypatch.chdir(tree)
-    for var in ("REVIEW_BASE_URL", "REVIEW_MODEL", "REVIEW_API_KEY"):
+    for var in ("REVIEW_BASE_URL", "REVIEW_MODEL", "REVIEW_API_KEY", "LOCAL_API_KEY",
+                "OPENROUTER_API_KEY", "NVIDIA_API_KEY"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("REVIEW_API_KEY", "operator-key")
+    # The local route resolves from the process env alone (no .env
+    # needed) — in CI there is no install .env to supply a key.
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     # capture the settings the CLI actually resolved
     seen = {}
     real_from_env = Settings.from_env
