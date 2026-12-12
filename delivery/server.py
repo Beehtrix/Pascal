@@ -584,9 +584,30 @@ def create_server(
                 status, value = 500, {"status": "handler_error"}
             self._send(status, value)
 
-        def log_message(self, format: str, *args) -> None:
+        def log_request(self, code="-", size="-") -> None:
+            # #753: keep the request line; the old log_message kept only
+            # args[1] (the status), making every entry identical.
             # Request bodies, signatures, and credentials are never logged.
-            logger.info("webhook HTTP %s", args[1] if len(args) > 1 else "request")
+            logger.info("webhook %s %s", self.requestline, code)
+
+        def log_error(self, format, *args) -> None:
+            # send_error routes here with (code, message) args; log the
+            # formatted message with its real status instead of letting
+            # reason text land in a status slot (#753).
+            try:
+                text = format % args
+            except Exception:
+                text = format
+            logger.info("webhook %s %s", self.requestline, text)
+
+        def log_message(self, format, *args) -> None:
+            # Fallback sink for any other stdlib caller: never guess a
+            # status out of positional args (#753).
+            try:
+                text = format % args
+            except Exception:
+                text = format
+            logger.info("webhook %s %s", self.requestline, text)
 
     return _DeliveryHTTPServer((host, port), Handler)
 
