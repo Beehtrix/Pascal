@@ -369,7 +369,19 @@ def configure_logging() -> None:
     )
 
 
-def load_dotenv(path: str | Path = ".env") -> None:
+def _install_dotenv_path() -> Path:
+    """The .env beside the engine package — the Pascal install dir.
+
+    The local CLIs run with cwd = the tree under review, so their
+    .env must anchor here, never to the cwd tree: a tracked,
+    tree-supplied .env setting REVIEW_BASE_URL redirected the
+    prompt (and attached the operator's real key) to a tree-chosen
+    endpoint (#809).
+    """
+    return Path(__file__).resolve().parent.parent / ".env"
+
+
+def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None:
     """Load KEY=VALUE lines from .env into os.environ.
 
     Real environment variables always take precedence — including
@@ -377,8 +389,13 @@ def load_dotenv(path: str | Path = ".env") -> None:
     via the container/compose environment. A stale .env must never
     silently override it (#50). Code-level defaults are unaffected:
     unset keys simply fall through to them at resolution time.
+
+    install_dir=True reads the .env beside the engine package (the
+    Pascal install) instead of the cwd-relative path — the local
+    CLIs' anchor (#809); the production worker/server keep the
+    cwd-relative default (their cwd is operator-controlled).
     """
-    p = Path(path)
+    p = _install_dotenv_path() if install_dir else Path(path)
     # is_file (not exists): a directory path passed by mistake no-ops
     # like a missing file instead of raising IsADirectoryError (#451).
     if not p.is_file():
@@ -507,8 +524,9 @@ class Settings:
         timeout_s: float | None = None,
         max_blended_rate: float | None = None,
         batch_wait_s: float | None = None,
+        dotenv_install_dir: bool = False,
     ) -> "Settings":
-        load_dotenv()
+        load_dotenv(install_dir=dotenv_install_dir)
         routes = _resolve_routes(
             model=model or os.environ.get("REVIEW_MODEL") or None,
             base_url=os.environ.get("REVIEW_BASE_URL") or None,

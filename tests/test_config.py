@@ -613,3 +613,23 @@ def test_readme_config_table_lists_live_delivery_vars():
         line for line in text.splitlines() if line.startswith("| `PASCAL_PLATFORM`")
     )
     assert "github" in platform_row.split("|")[2]
+
+
+def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
+    """Regression #809: load_dotenv() with install_dir=True reads the
+    .env beside the engine package (the Pascal install), never the
+    caller's cwd tree .env."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("REVIEW_BASE_URL=from-tree\n")
+    for var in ("REVIEW_BASE_URL", "REVIEW_MODEL", "REVIEW_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("REVIEW_API_KEY", "k")
+    # no .env beside the engine package in the test env (repo root may
+    # or may not have one): the tree value must not leak in either way.
+    saved_env = dict(os.environ)
+    try:
+        load_dotenv(install_dir=True)
+        assert os.environ.get("REVIEW_BASE_URL") != "from-tree"
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)

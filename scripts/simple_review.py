@@ -40,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error loading PR: {exc}", file=sys.stderr)
         return 1
     try:
-        settings = Settings.from_env()
+        settings = Settings.from_env(dotenv_install_dir=True)  # install .env, never the tree's (#809)
     except Exception as exc:  # noqa: BLE001 — same clean-error pattern as _load_pr
         print(f"Error loading settings: {exc}", file=sys.stderr)
         return 1

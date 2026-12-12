@@ -677,7 +677,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        settings = Settings.from_env()
+        settings = Settings.from_env(dotenv_install_dir=True)  # install .env, never the tree's (#809)
         comments = review_pr(pr, settings)
     except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
         print(f"Error reviewing diff: {exc}", file=sys.stderr)
@@ -719,7 +719,7 @@ def _run_fix_loop(args) -> int:
             break
         try:
             if settings is None:
-                settings = Settings.from_env()
+                settings = Settings.from_env(dotenv_install_dir=True)  # install .env, never the tree's (#809)
             comments = review_pr(pr, settings)
         except Exception as exc:  # noqa: BLE001 — CLI surface: report, exit nonzero
             print(f"Error reviewing diff: {exc}", file=sys.stderr)
