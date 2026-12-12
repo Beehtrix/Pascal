@@ -572,9 +572,15 @@ def test_apply_suggestions_skips_unwritable_file():
         target = root / "ro.py"
         target.write_text("old\n")
         target.chmod(0o444)
+        ino_before = target.stat().st_ino
         comments = [_comment(path="ro.py", line=1, title="x", suggestion="new")]
         try:
             assert cli.apply_suggestions(comments, root, allowed_paths={"ro.py"}) == []
+            # #808: temp+replace must not defeat the read-only bit —
+            # content, mode, and inode all stay untouched.
+            assert target.read_text() == "old\n"
+            assert target.stat().st_ino == ino_before
+            assert target.stat().st_mode & 0o777 == 0o444
         finally:
             target.chmod(0o644)
 
@@ -943,3 +949,31 @@ def test_cli_ignores_tree_dotenv_endpoint(tmp_path, monkeypatch):
         os.environ.update(saved_env)
     assert code == 0
     assert seen["base_url"] != "http://attacker.example/v1"
+
+
+def test_apply_suggestions_never_writes_through_hardlink():
+    """Regression #808: an allowed path hardlinked to a file outside
+    the tree passed every path check (hardlinks are not symlinks,
+    containment is lexical) and the in-place write landed on the
+    outside inode. The fix must land on a fresh inode inside the
+    allowed path (temp+replace), leaving the outside file untouched,
+    with the target's mode preserved."""
+    import os
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td) / "tree"
+        root.mkdir()
+        outside = _P(td) / "victim.txt"
+        outside.write_text("victim\nline2\n")
+        target = root / "hard.py"
+        os.link(outside, target)
+        os.chmod(target, 0o640)
+        comments = [_comment(path="hard.py", line=1, title="pwn", suggestion="PWNED")]
+        applied = cli.apply_suggestions(comments, root, allowed_paths={"hard.py"})
+        assert outside.read_text() == "victim\nline2\n"
+        assert target.read_text() == "PWNED\nline2\n"
+        assert os.stat(target).st_ino != os.stat(outside).st_ino
+        assert os.stat(target).st_mode & 0o777 == 0o640
+        assert applied == [{"path": "hard.py", "line": 1, "title": "pwn"}]

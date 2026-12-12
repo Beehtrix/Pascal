@@ -36,8 +36,10 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -331,6 +333,15 @@ def apply_suggestions(
     by `allowed_paths`, but resolving follows symlinks, so writing
     through one would overwrite its target — which may lie outside
     `allowed_paths` and outside the re-review diff's surface.
+
+    Writes land via temp+replace on a fresh inode in the target's
+    directory, never in-place (#808): an in-place truncate/write
+    follows hardlinks, so an allowed path hardlinked to a file
+    outside the tree would overwrite that outside inode (hardlinks
+    are not symlinks and pass every lexical check). Replace keeps
+    the edit inside the allowed path, preserves the target's mode
+    (mkstemp creates 0600), and is atomic like every other writer
+    in the tree.
     """
     root_path = Path(root).resolve()
     candidates = sorted(
@@ -411,9 +422,46 @@ def apply_suggestions(
                     {"path": path, "line": comment.line, "title": comment.title}
                 )
         if file_applied:
+            data = ("\ufeff" if has_bom else "") + "\n".join(lines)
+            # Temp+replace on a fresh inode (#808): an in-place write
+            # would follow a hardlink to an outside inode. mkstemp
+            # creates 0600, so restore the target's mode before the
+            # rename; fsync file, then parent dir (best-effort after
+            # the commit), mirroring delivery/server.py (#754).
+            # A read-only target is skipped first: rename would
+            # otherwise succeed in a writable dir and defeat the
+            # read-only bit (the old in-place write failed on it).
             try:
-                data = ("\ufeff" if has_bom else "") + "\n".join(lines)
-                target.write_bytes(data.encode("utf-8"))
+                existing_mode = stat.S_IMODE(target.stat().st_mode)
+                if not existing_mode & stat.S_IWUSR:
+                    continue
+                fd, tmp = tempfile.mkstemp(
+                    dir=target.parent, prefix=target.name + ".", suffix=".tmp"
+                )
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(data.encode("utf-8"))
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.chmod(tmp, existing_mode)
+                    os.replace(tmp, target)
+                except BaseException:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                try:
+                    dir_fd = os.open(target.parent, os.O_RDONLY)
+                except OSError:
+                    pass
+                else:
+                    try:
+                        os.fsync(dir_fd)
+                    except OSError:
+                        pass  # best-effort: the rename already committed
+                    finally:
+                        os.close(dir_fd)
             except OSError:
                 continue  # unwritable target: skip like the read path
             applied.extend(file_applied)
