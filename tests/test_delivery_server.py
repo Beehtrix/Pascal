@@ -453,3 +453,25 @@ def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
         env_path.write_bytes(f"A=1{sep}B=2".encode("utf-8"))
         _set_env_model(env_path, "model-b")
         assert env_path.read_bytes() == f"A=1{sep}B=2{sep}REVIEW_MODEL=model-b{sep}".encode("utf-8"), repr(sep)
+
+
+def test_set_env_model_fsyncs_file_before_replace_and_dir_after(tmp_path, monkeypatch):
+    """Regression #754: _set_env_model must flush+fsync the temp file
+    before os.replace (like engine/cache.py) and fsync the parent
+    directory after, so the rename is durable, not just atomic."""
+    import delivery.server as server_module
+
+    calls = []
+    real_fsync = server_module.os.fsync
+
+    def counting_fsync(fd):
+        calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(server_module.os, "fsync", counting_fsync)
+    env_path = tmp_path / ".env"
+    env_path.write_text("OTHER=keep\nREVIEW_MODEL=model-a\n")
+    server_module._set_env_model(env_path, "model-b")
+    assert env_path.read_text() == "OTHER=keep\nREVIEW_MODEL=model-b\n"
+    # File fsync (>=1) before replace + directory fsync after replace.
+    assert len(calls) >= 2, calls
