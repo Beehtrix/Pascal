@@ -2415,6 +2415,64 @@ def test_budgeted_openai_route_reserves_and_settles_from_usage(
     assert Decimal(store.spend_state(job.job_id)["charged_usd"]) == Decimal("0.000035")
 
 
+def test_safe_provider_error_context_filters_dirty_fields():
+    """Regression #840: providers control their error payloads, so
+    type/code/param are only exposed when bounded ASCII identifiers.
+    The context string lands in logs and persisted not_sent_proof;
+    replacing the filter with a bare isinstance check kept the
+    suite green while embedding newlines and 200-char runs verbatim."""
+    from engine.client import _safe_provider_error_context
+
+    class FakeErr(Exception):
+        status_code = 429
+        type = "bad\nFAKE LOG LINE"
+        code = "x" * 200
+        param = "ok-param"
+
+    assert _safe_provider_error_context(FakeErr("secret message")) == (
+        "FakeErr status=429 param=ok-param"
+    )
+    class CleanErr(Exception):
+        status_code = 402
+        type = "invalid_request_error"
+        code = "rate_limit_exceeded"
+        param = "ok-param"
+
+    assert _safe_provider_error_context(CleanErr("402 Payment Required")) == (
+        "CleanErr status=402 type=invalid_request_error "
+        "code=rate_limit_exceeded param=ok-param"
+    )
+    for dirty in ("has space", "café", "", "x" * 81, "a/b", "a:b", "tab\tchar", 429, None):
+        class DirtyErr(Exception):
+            status_code = 429
+            type = dirty
+            code = dirty
+            param = dirty
+
+        rendered = _safe_provider_error_context(DirtyErr("boom"))
+        assert rendered == "DirtyErr status=429", (dirty, rendered)
+        assert "\n" not in rendered
+    for bad_status in (True, False, 99, 600, 999, "429", None, 429.0):
+        class BadStatusErr(Exception):
+            status_code = bad_status
+
+        assert _safe_provider_error_context(BadStatusErr("boom")) == "BadStatusErr", bad_status
+    # Boundary values are kept: exactly 80 chars, dot/underscore/dash.
+    class BoundaryErr(Exception):
+        status_code = 100
+        type = "a" * 80
+        code = "v1.2_err-x"
+        param = "p"
+
+    assert _safe_provider_error_context(BoundaryErr("boom")) == (
+        "BoundaryErr status=100 type=" + "a" * 80 + " code=v1.2_err-x param=p"
+    )
+    class TopStatusErr(Exception):
+        status_code = 599
+
+    assert _safe_provider_error_context(TopStatusErr("boom")) == "TopStatusErr status=599"
+
+
 def test_usage_token_count_rejects_bool_negative_and_nonint():
     """Regression #841: _usage_token_count is the single sanitizer
     between provider-reported usage and upper_charge pricing.
