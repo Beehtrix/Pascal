@@ -688,7 +688,8 @@ def _call_budgeted_route(
         raise providers.UnpriceableRoute("budgeted model request must pin a provider")
     if is_openrouter:
         bounds = providers.provider_cost_bounds(
-            route.base_url, model, slug, route.api_key or "", route.allowed_providers
+            route.base_url, model, slug, route.api_key or "", route.allowed_providers,
+            messages=messages,
         )
     else:
         bounds = providers.direct_cost_bounds(

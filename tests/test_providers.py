@@ -1279,3 +1279,30 @@ def test_catalog_single_flight_does_not_serialize_distinct_models(monkeypatch):
         assert elapsed < 0.8, f"distinct model blocked behind slow fetch: {elapsed:.2f}s"
     finally:
         thread.join(timeout=10)
+
+
+def test_provider_reserve_prices_actual_prompt_not_capacity(monkeypatch):
+    """Regression #768: the budgeted OpenRouter reserve priced the
+    prompt at maximum stated capacity (1M tokens) instead of the
+    actual serialized prompt, deterministically refusing under cap."""
+    eps = [_ep("Pinned", "0.00000059", "0.00000001",
+               context_length=1_000_000, max_prompt_tokens=1_000_000,
+               supported_parameters=["max_completion_tokens"])]
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: eps)
+    messages = [{"role": "user", "content": "hello"}]
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k", messages=messages)
+    # Capacity stays the attestation bound...
+    assert bounds.max_prompt_tokens == 1_000_000
+    # ...but the reserve prices the actual prompt bound, not capacity.
+    assert bounds.reserve_prompt_tokens is not None
+    assert bounds.reserve_prompt_tokens < 100_000
+    reserve = bounds.maximum_charge(2048)
+    assert reserve < Decimal("0.01"), reserve
+    # The reserve prompt term is exactly the serialized bound priced at
+    # the worst-row prompt rate — not the 1M capacity charge ($0.59).
+    assert reserve == (
+        (bounds.prompt_rate * bounds.reserve_prompt_tokens)
+        + bounds.completion_rate * 2048
+    )
+    assert reserve < bounds.prompt_rate * 1_000_000 / 100
