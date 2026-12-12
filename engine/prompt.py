@@ -1101,6 +1101,17 @@ _FOLLOWUP_SUMMARY_INSTRUCTION = (
     "full PR diff."
 )
 
+# v16's envelope has no summary field — its intent field carries the
+# PR-shape description (#810), so the follow-up scope names intent.
+_FOLLOWUP_INTENT_INSTRUCTION = (
+    "\n\nThis is a follow-up review: the payload also includes an "
+    "update_diff entry with only the changes since the previously "
+    "reviewed head. For the intent field, instead summarize "
+    "only what changed in update_diff (the latest commit(s)); do "
+    "not re-summarize the whole PR. Findings still anchor to the "
+    "full PR diff."
+)
+
 
 def build_messages_v15(
     title: str,
@@ -1141,12 +1152,12 @@ def build_messages_v16(
 ) -> list[dict]:
     """v16: v15 envelope plus structured intent/proof (#659). Same
     payload shaping; the system instructs extract-never-invent proof
-    and the follow-up summary scope (#634) still applies when an
+    and the follow-up intent scope (#634) still applies when an
     update_diff is supplied."""
     messages = build_messages(title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts, update_diff=update_diff)
     system = SYSTEM_V16
     if update_diff:
-        system += _FOLLOWUP_SUMMARY_INSTRUCTION
+        system += _FOLLOWUP_INTENT_INSTRUCTION
     messages[0] = {"role": "system", "content": system}
     return messages
 
