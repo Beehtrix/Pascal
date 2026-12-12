@@ -486,3 +486,48 @@ def test_set_env_model_fsyncs_file_before_replace_and_dir_after(tmp_path, monkey
     # Ordering is the durability contract: file fsync before the rename,
     # directory fsync after it.
     assert events == ["fsync:file", "replace", "fsync:dir"], events
+
+
+def test_access_log_includes_request_line_and_splits_error_path(tmp_path):
+    """Regression #753: log_message kept only args[1] (the status),
+    discarding the request line, and send_error's reason text landed
+    in the status slot ('webhook HTTP Unsupported method ...')."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = Capture(level=logging.INFO)
+    logger = server_module.logger
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    try:
+        # Accepted request (404): log must carry the request line.
+        _get(server, "/no-such-path")
+        # HEAD has no do_HEAD -> send_error(501) path.
+        import http.client as _hc
+
+        conn = _hc.HTTPConnection("127.0.0.1", server.server_port)
+        conn.request("HEAD", "/healthz")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 501
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        server.server_close()
+    joined = "\n".join(records)
+    assert "GET /no-such-path" in joined, records
+    assert "501" in joined, records
+    # Reason text must not sit in the status slot on its own line.
+    assert not any(
+        r.strip() == "webhook HTTP Unsupported method ('HEAD')" for r in records
+    ), records
+    assert "HEAD /healthz" in joined, records
