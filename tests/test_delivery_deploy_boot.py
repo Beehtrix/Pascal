@@ -7,6 +7,7 @@ so a Docker deploy can trust the shell wrapper without a Docker host.
 
 import http.client
 import threading
+from pathlib import Path
 from typing import cast
 
 from delivery.github import GitHubApp
@@ -16,6 +17,10 @@ from delivery.worker import DeliveryWorker
 from engine.config import Settings
 
 SECRET = "webhook-secret-for-tests"
+# #837: anchor repo-file reads at the repository root so the file
+# passes from any invocation cwd (IDE runners, parent-dir pytest),
+# not just from the repo root.
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _serve(store):
@@ -27,9 +32,7 @@ def _serve(store):
 
 def test_dockerfile_runs_nonroot_with_deps_split():
     """Regression #58: selective COPY, non-root USER, no pytest in image."""
-    from pathlib import Path
-
-    dockerfile = Path("Dockerfile").read_text()
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
     assert not any(
         line.strip().startswith("COPY . .")
         for line in dockerfile.splitlines()
@@ -43,11 +46,11 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     assert lines.index("USER pascal") < lines.index(
         'ENTRYPOINT ["sh", "delivery/entrypoint.sh"]'
     )
-    assert "pytest" not in Path("requirements.txt").read_text()
-    assert "pytest" in Path("requirements-dev.txt").read_text()
+    assert "pytest" not in (REPO_ROOT / "requirements.txt").read_text()
+    assert "pytest" in (REPO_ROOT / "requirements-dev.txt").read_text()
     # httpx2 is likewise test-only (#112): fakes in test_budgeted_client.
-    assert "httpx2" not in Path("requirements.txt").read_text()
-    assert "httpx2" in Path("requirements-dev.txt").read_text()
+    assert "httpx2" not in (REPO_ROOT / "requirements.txt").read_text()
+    assert "httpx2" in (REPO_ROOT / "requirements-dev.txt").read_text()
 
 
 def test_both_loopback_curls_bypass_proxy():
@@ -56,11 +59,9 @@ def test_both_loopback_curls_bypass_proxy():
     must bypass any http_proxy from the environment, or a proxied
     deployment routes the health probe to the proxy and fails
     against a healthy server."""
-    from pathlib import Path
-
-    dockerfile = Path("Dockerfile").read_text()
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
     assert 'curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:' in dockerfile
-    entrypoint = Path("delivery/entrypoint.sh").read_text()
+    entrypoint = (REPO_ROOT / "delivery/entrypoint.sh").read_text()
     assert 'curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:' in entrypoint
 
 
