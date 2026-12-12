@@ -581,8 +581,6 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         logger.warning("gitlab webhook rejected: invalid_token")
         return 401, {"status": "invalid_token"}
     delivery_id = normalized.get("x-gitlab-event-uuid", "") or "unknown"
-    if delivery_id == "unknown":
-        return 400, {"status": "missing_delivery_id"}
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -597,6 +595,12 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         return 202, {"status": "ignored"}
     if attrs.get("draft") is True or attrs.get("work_in_progress") is True:
         return 202, {"status": "ignored"}
+    # Delivery-id check below every ignore path (#806), mirroring the
+    # GitHub twin (delivery/webhook.py): unsupported events 202
+    # ignored even without a delivery header, while a queueable MR
+    # with no X-Gitlab-Event-UUID still refuses (400) before enqueue.
+    if delivery_id == "unknown":
+        return 400, {"status": "missing_delivery_id"}
     project = payload.get("project")
     diff_refs = attrs.get("diff_refs") if isinstance(attrs.get("diff_refs"), dict) else {}
     repo = project.get("path_with_namespace") if isinstance(project, dict) else None
