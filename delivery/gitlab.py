@@ -204,6 +204,17 @@ class GitLabClient:
         )
         if not isinstance(result, dict) or not isinstance(result.get("diffs"), list):
             raise ValueError("GitLab returned an invalid compare record")
+        # compare_timeout (#804): GitLab flags a timed-out compare
+        # whose diffs array "might be incomplete" (files silently
+        # cut, individual diffs possibly empty). Returning the
+        # partial list as the authoritative increment would scope
+        # the follow-up summary to a lie; raise instead and let the
+        # worker's compare-failure fallback use full-PR scope.
+        # Strict True only (the JSON boolean shape): a False/missing
+        # flag — or a non-bool oddity from a hand-rolled payload —
+        # follows the normal mapping below unchanged.
+        if result.get("compare_timeout") is True:
+            raise ValueError("GitLab compare result incomplete (compare_timeout)")
         if any(not isinstance(d, dict) for d in result["diffs"]):
             raise ValueError("GitLab returned an invalid compare record")
         return self._diffs_to_files(result["diffs"])

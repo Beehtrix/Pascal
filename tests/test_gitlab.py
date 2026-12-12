@@ -544,6 +544,43 @@ def test_compare_pull_files_maps_diffs_between_refs():
         assert raised, bad
 
 
+def test_compare_pull_files_refuses_incomplete_timeout_result():
+    """Regression #804: GitLab flags timed-out compares with
+    compare_timeout; the diffs array may then be incomplete (files
+    silently cut), so returning it as the authoritative "changes
+    since last review" increment is wrong. Strict-True only: a
+    False/missing flag maps as before, and the worker's compare
+    failure fallback (full-PR scope) takes over on the raise."""
+    import pytest
+
+    diff = {
+        "new_path": "src/a.py", "old_path": "src/a.py",
+        "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
+    }
+    timed_out = _client([("/repository/compare", {
+        "compare_timeout": True,
+        "diffs": [diff],
+    })])
+    with pytest.raises(ValueError, match="incomplete"):
+        timed_out.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+    # Even an empty diffs list is not authoritative when timed out.
+    timed_out_empty = _client([("/repository/compare", {
+        "compare_timeout": True,
+        "diffs": [],
+    })])
+    with pytest.raises(ValueError, match="incomplete"):
+        timed_out_empty.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+    for flag in (False, None, 1, "yes"):
+        client = _client([("/repository/compare", {
+            "compare_timeout": flag,
+            "diffs": [diff],
+        })])
+        files = client.compare_pull_files("g/p", 7, 1, "b" * 40, "a" * 40)
+        assert files == [
+            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"}
+        ], flag
+
+
 def test_list_reviews_normalizes_nonstring_bodies():
     """Regression #700: truthy non-string note bodies (12345, a list
     carrying the marker, a missing body) must not pass through
