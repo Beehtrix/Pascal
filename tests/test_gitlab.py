@@ -601,3 +601,36 @@ def test_gitlab_webhook_unsupported_kind_no_uuid_is_ignored(tmp_path):
     assert send(_mr_payload(), uuid="evt-1") == (202, {"status": "queued"})
     claim = store.claim_next(worker_id="w")
     assert claim is not None and claim.head_sha == "a" * 40
+
+
+def test_list_review_comments_normalizes_nonstring_bodies():
+    """Regression #805: truthy non-string note bodies (a list, an int)
+    must not pass through list_review_comments raw — the platform
+    contract is {id, path, line, body:str, reactions}, and the
+    worker's reaction poll builds wanted.get((path, line, body)), so
+    an unhashable list body raises TypeError outside the poll's
+    best-effort guard and burns the job's attempts. Mirrors the
+    #700 normalization in list_reviews."""
+    pos = {"new_path": "a.py", "new_line": 3}
+    discussions = [
+        {"notes": [
+            {"id": 5, "body": ["x"], "position": pos},
+            {"id": 6, "body": 12345, "position": pos},
+            {"id": 7, "position": pos},
+            {"id": 8, "body": "real finding", "position": pos},
+            {"id": 9, "body": None, "position": pos},
+            {"id": 10, "body": "sys", "system": True, "position": pos},
+            {"id": 11, "body": "no position"},
+            "not-a-dict",
+        ]},
+    ]
+    client = _client([("merge_requests/7/discussions", discussions)])
+    out = client.list_review_comments("o/r", 7, 1)
+    assert out == [
+        {"id": 5, "path": "a.py", "line": 3, "body": "", "reactions": {}},
+        {"id": 6, "path": "a.py", "line": 3, "body": "", "reactions": {}},
+        {"id": 7, "path": "a.py", "line": 3, "body": "", "reactions": {}},
+        {"id": 8, "path": "a.py", "line": 3, "body": "real finding", "reactions": {}},
+        {"id": 9, "path": "a.py", "line": 3, "body": "", "reactions": {}},
+    ]
+    assert all(isinstance(c["body"], str) for c in out)

@@ -496,7 +496,8 @@ def test_create_issue_comment_and_list_review_comments(tmp_path, monkeypatch):
         "POST", "/repos/owner/repo/issues/17/comments", {"body": "hello"},
     )
     comments = app.list_review_comments("owner/repo", 17, 3)
-    assert comments == [{"id": 99, "reactions": {"+1": 2}}]
+    # Missing body normalizes to "" (#805, the #700 list_reviews twin).
+    assert comments == [{"id": 99, "reactions": {"+1": 2}, "body": ""}]
     assert calls[1][0] == "GET" and "/pulls/17/comments?" in calls[1][1]
     with pytest.raises(ValueError, match="body"):
         app.create_issue_comment("owner/repo", 17, 3, "  ")
@@ -685,3 +686,38 @@ def test_list_reviews_normalizes_nonstring_bodies(tmp_path):
         {"id": 12, "body": ""},
     ]
     assert all(isinstance(r["body"], str) for r in out)
+
+
+def test_list_review_comments_normalizes_nonstring_bodies(tmp_path):
+    """Regression #805 (GitHub twin): list_review_comments must
+    normalize body to str (else "") like list_reviews (#700) and the
+    GitLab adapter — raw pass-through of truthy non-strings (a list
+    body is unhashable) crashes the worker's reaction-feedback poll
+    outside its best-effort guard."""
+    path, _ = _key_file(tmp_path)
+    comments = [
+        {"id": 5, "body": ["x"], "reactions": {"+1": 2}},
+        {"id": 6, "body": 12345},
+        {"id": 7},
+        {"id": 8, "body": "real finding"},
+        {"id": 9, "body": None},
+        {"id": 10, "body": {"nested": True}},
+    ]
+
+    class FakeOpener:
+        def open(self, request, timeout=None):
+            return _Response(comments)
+
+    app = GitHubApp(app_id="1", private_key_path=path)
+    app._opener = FakeOpener()
+    app.installation_token = lambda _installation_id: "tok"
+    out = app.list_review_comments("o/r", 7, 1)
+    assert out == [
+        {"id": 5, "body": "", "reactions": {"+1": 2}},
+        {"id": 6, "body": ""},
+        {"id": 7, "body": ""},
+        {"id": 8, "body": "real finding"},
+        {"id": 9, "body": ""},
+        {"id": 10, "body": ""},
+    ]
+    assert all(isinstance(c["body"], str) for c in out)
