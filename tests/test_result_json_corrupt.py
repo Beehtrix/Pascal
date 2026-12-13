@@ -34,9 +34,11 @@ def test_corrupt_result_json_readers_never_raise(tmp_path, raw):
     tolerantly through every reader instead of crashing raw."""
     store, job_id = _seed_corrupt(tmp_path, raw)
     # get_review_result: non-dict sentinel -> _resume's #1076 guard
-    # terminal-blocks instead of retry-burning attempts.
+    # terminal-blocks instead of retry-burning attempts. (The deep
+    # parametrize parses successfully on very deep-recursion-limit
+    # interpreters as a list — still a non-dict sentinel.)
     prior = store.get_review_result(job_id)
-    assert prior["result"] is None
+    assert not isinstance(prior["result"], dict)
     assert prior["state"] == "posted"
     # Comment readers degrade to empty.
     assert store.latest_review_comments("owner/repo", 17) == []
