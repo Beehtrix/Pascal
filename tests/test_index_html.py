@@ -62,6 +62,8 @@ console.log(JSON.stringify({ clickThrew, text: button.textContent }));
     assert data["clickThrew"] is None
     assert data["text"] == "Copy"
 
+
+def test_quick_start_copy_fallback_selects_text_when_clipboard_api_fails():
     """Regression #613: without navigator.clipboard (insecure origin)
     or on denial, the handler only swapped the button text to
     "Press Ctrl+C" but selected nothing — so Ctrl+C copied nothing
