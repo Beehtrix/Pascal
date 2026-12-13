@@ -1490,6 +1490,23 @@ def test_recent_jobs_comments_limit_caps_list_but_keeps_true_count(tmp_path):
             raise AssertionError(f"comments_limit={bad!r} accepted")
 
 
+def test_block_review_result_rejects_wrong_marker(tmp_path):
+    """#916: block_review_result requires the caller's marker to match
+    the stored one — a wrong-marker call refuses and leaves the
+    live result untouched (not permanently unpostable)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+
+    with pytest.raises(SpendSettlementConflict, match="marker does not match"):
+        store.block_review_result(job.job_id, "WRONG", "why")
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+    # Control: the correct marker blocks.
+    assert store.block_review_result(job.job_id, "marker-1", "why") is True
+    assert store.get_review_result(job.job_id)["state"] == "blocked"
+
+
 def test_finish_rejects_non_terminal_state(tmp_path):
     """#919: finish() only accepts terminal states — 'queued' (or any
     other state) raises instead of resurrecting a claimed job for
