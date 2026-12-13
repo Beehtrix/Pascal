@@ -83,10 +83,16 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
 
 
 def cache_key(model: str, prompt_version: str, reasoning: str | None,
-              messages: list[dict]) -> str:
+              messages: list[dict], route: str = "") -> str:
+    # ``route`` (#982) distinguishes routes that would send different
+    # request kwargs for the same model+messages (base_url/provider and
+    # the resulting temperature/reasoning encoding). Empty route hashes
+    # exactly as legacy callers did, preserving existing entries.
     payload = json.dumps(messages, sort_keys=True)
-    return hashlib.sha1(
-        f"{model}::{prompt_version}::{reasoning}::{payload}".encode()).hexdigest()
+    seed = f"{model}::{prompt_version}::{reasoning}::{payload}"
+    if route:
+        seed = f"{seed}::{route}"
+    return hashlib.sha1(seed.encode()).hexdigest()
 
 
 def read(key: str) -> str | None:

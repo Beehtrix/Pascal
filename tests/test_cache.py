@@ -12,6 +12,16 @@ def _write_file(directory, name, mtime):
     return path
 
 
+def test_cache_key_route_identity_distinguishes_routes():
+    """Regression #982: different routes must not collide."""
+    msgs = [{"role": "user", "content": "hi"}]
+    legacy = cache.cache_key("m", "v1", None, msgs)
+    direct = cache.cache_key("m", "v1", None, msgs, route="openai|https://api.openai.com/v1|temp=None")
+    orr = cache.cache_key("m", "v1", None, msgs, route="openrouter|https://openrouter.ai/api/v1|temp=0")
+    assert legacy != direct != orr
+    assert cache.cache_key("m", "v1", None, msgs, route="") == legacy
+
+
 def test_prune_deletes_aged_and_overflow_oldest(tmp_path):
     now = 1_000_000.0
     fresh = _write_file(tmp_path, "fresh.json", now)
