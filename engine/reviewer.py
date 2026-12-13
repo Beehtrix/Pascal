@@ -323,7 +323,10 @@ def to_comment(d: dict) -> Comment | None:
         line=max(line, 0),
         severity=severity,
         category=str(d.get("category") or "correctness"),
-        title=str(d.get("title") or "untitled").strip(),
+        # Missing/blank title stays "" (#866): the old "untitled"
+        # fallback fabricated a shared title that dedupe and
+        # expert-agreement treated as genuine agreement.
+        title=str(d.get("title") or "").strip(),
         body=str(d.get("body") or "").strip(),
         confidence=min(max(confidence, 0.0), 1.0),
         reasoning=str(d.get("reasoning") or "").strip(),

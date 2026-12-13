@@ -388,3 +388,26 @@ def test_added_line_filter_rejects_non_int_lines_without_raising():
         "list-line",
     ]
     assert all(r["reason"] == "line_not_added" for r in rejected)
+
+
+def test_missing_title_findings_do_not_collapse_or_forge_agreement():
+    """Regression #866: title-less findings (title="") on distant
+    lines of the same file must neither collapse in dedupe via
+    the identical-title clause ("" == "") nor forge expert
+    agreement. Genuine identical real titles at distant lines
+    still agree (control, intended behavior)."""
+    from engine.gate import dedupe, filter_expert_agreement
+
+    # Dedupe: two title-less distant findings both survive.
+    a = _c(line=10, title="", confidence=0.9)
+    b = _c(line=200, title="", confidence=0.8)
+    assert len(dedupe([a, b])) == 2
+    # Expert agreement: title-less findings from two experts at
+    # distant lines do NOT agree (no quorum forged).
+    c = _c(line=10, title="", expert_origin="correctness")
+    d = _c(line=200, title="", expert_origin="security")
+    assert filter_expert_agreement([c, d], min_experts=2) == []
+    # Control: a genuine shared real title at distant lines agrees.
+    e = _c(line=10, title="same bug", expert_origin="correctness")
+    f = _c(line=200, title="Same Bug", expert_origin="security")
+    assert filter_expert_agreement([e, f], min_experts=2) == [e]
