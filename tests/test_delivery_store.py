@@ -1691,6 +1691,25 @@ def test_save_review_result_rejects_non_initial_state(tmp_path):
     assert store.get_review_result(job.job_id)["state"] == "ready"
 
 
+def test_mark_review_posted_rejects_wrong_marker(tmp_path):
+    """#915: mark_review_posted requires the caller's marker to match
+    the stored one — a wrong-marker call refuses instead of recording
+    the result posted under a foreign marker."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+
+    with pytest.raises(SpendSettlementConflict, match="marker does not match"):
+        store.mark_review_posted(job.job_id, "WRONG", 42)
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+    # Control: the correct marker marks posted.
+    assert store.mark_review_posted(job.job_id, "marker-1", 42) is True
+    result = store.get_review_result(job.job_id)
+    assert result["state"] == "posted"
+    assert result["review_id"] == 42
+
+
 def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     """#918: block_review_result's state allowlist refuses states
     other than ready/posting — a posted result (live GitHub review)
