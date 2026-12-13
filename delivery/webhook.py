@@ -211,7 +211,10 @@ def handle_webhook(
         logger.warning("webhook %s rejected: invalid_payload (enqueue)", delivery_id)
         return _response(400, "invalid_payload")
     except sqlite3.Error:
-        # Do not acknowledge work that was not durably queued; GitHub retries.
+        # Do not acknowledge work that was not durably queued.
+        # NOTE: GitHub does NOT automatically redeliver failed
+        # deliveries — scripts/redeliver.py (cron) resends them
+        # within GitHub's 3-day manual-redelivery window (#1237).
         logger.error("webhook %s queue_unavailable", delivery_id, exc_info=True)
         return _response(503, "queue_unavailable")
 
