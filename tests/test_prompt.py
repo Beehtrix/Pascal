@@ -570,6 +570,24 @@ def test_non_string_linked_and_memory_fields_drop_not_str_coerce():
     assert "['a', 'b']" not in msgs[1]["content"]
 
 
+def test_build_messages_expert_rejects_unknown_category():
+    """Regression #937: build_messages_expert's unknown-category
+    guard (`if expert_category not in EXPERT_SYSTEMS: raise
+    ValueError`) was unpinned — deleting it (mutation to `if
+    False:`) escaped a bare KeyError instead, suite green. All
+    existing callers use valid categories, so pin both sides:
+    unknown raises ValueError naming the category, a known
+    category still builds."""
+    import pytest
+
+    from engine.prompt import build_messages_expert
+
+    with pytest.raises(ValueError, match="Unknown expert category: bogus-cat"):
+        build_messages_expert("t", "b", [], "bogus-cat")
+    msgs = build_messages_expert("t", "b", [], "security")
+    assert [m["role"] for m in msgs] == ["system", "user"]
+
+
 def test_rules_payload_skips_empty_text_entries():
     """Regression #939: _rules_payload's `if entry["text"]:` guard —
     replacing it with `if True:` injects text='' rule entries into
