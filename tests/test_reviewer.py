@@ -777,3 +777,27 @@ def test_verify_out_of_range_index_malformed(monkeypatch, caplog):
     assert titles == ["KeepMe"]
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
+
+
+def test_parse_findings_v7_discards_nonverbatim_evidence_quote():
+    """#925: a v7 finding whose evidence_quote is absent from the
+    supplied source is discarded by the parser (verbatim guard)."""
+    pr = {"files": [{"path": "a.py",
+                     "patch": "@@ -0,0 +1 @@\n+real source line\n",
+                     "context": ""}]}
+
+    def finding(ev):
+        return {"path": "a.py", "line": 1, "confidence": 0.9,
+                "evidence_quote": ev}
+
+    # Verbatim quote survives.
+    ok = reviewer.parse_findings_v7(json.dumps([finding("real source line")]), pr)
+    assert [d["evidence_quote"] for d in ok] == ["real source line"]
+    # Absent quote is discarded.
+    assert reviewer.parse_findings_v7(
+        json.dumps([finding("quote not in source")]), pr) == []
+    # Mixed: only the verbatim finding survives.
+    mixed = reviewer.parse_findings_v7(
+        json.dumps([finding("quote not in source"),
+                    finding("real source line")]), pr)
+    assert [d["evidence_quote"] for d in mixed] == ["real source line"]
