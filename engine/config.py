@@ -162,7 +162,9 @@ ROUTES: list[RouteSpec] = [
 # by model id. An explicit route outside ROUTES is still honored — it is the
 # documented escape hatch for a one-off experiment; with no model pinned it
 # inherits the endpoint's ROUTES candidate (or the chain head's) (#746).
-DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
+# Local model base URL. Override with REVIEW_LOCAL_BASE_URL env var.
+# Defaults to Ollama's default port (11434) /v1 path, but many users run
+# vLLM/llama.cpp on 8080. Can be set to any OpenAI-compatible endpoint.
 # Local fallback route: an operator-hosted OpenAI-compatible endpoint
 # (Ollama/vLLM/llama.cpp/a local gateway). When LOCAL_API_KEY is set, the
 # local route is appended AFTER every cloud route in the chain, so a run
@@ -170,8 +172,6 @@ DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
 # fail — it never shadows a working cloud route. Override the endpoint
 # with REVIEW_LOCAL_BASE_URL and the model with REVIEW_MODEL (default
 # "auto", which such gateways commonly accept as "route me").
-# Defaults to Ollama's default port (11434) /v1 path, but many users run
-# vLLM/llama.cpp on 8080. Can be set to any OpenAI-compatible endpoint.
 DEFAULT_LOCAL_BASE_URL = "http://localhost:8080/v1"
 # Set REVIEW_LOCAL_FALLBACK=0|false|off|no to opt out; any other value
 # (including unset) keeps the fallback on. Parsing is exact-match on the
