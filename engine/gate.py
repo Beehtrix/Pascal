@@ -61,6 +61,16 @@ _COMBINED_HUNK = re.compile(
 )
 
 
+def _hunk_start(match) -> int | None:
+    """int() of a hunk-start capture, None on an over-long digit run
+    (#1239): a >4300-digit start raises ValueError from Python's
+    int-string limit — treat it as an unparseable header (the
+    existing fail-closed arm) instead of escaping the gate."""
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
 def changed_right_lines(patch: str | None) -> set[int]:
     """Return new-side added lines from a unified diff patch.
 
@@ -76,12 +86,12 @@ def changed_right_lines(patch: str | None) -> set[int]:
     for line in patch.splitlines():
         if line.startswith("@@@"):
             match = _COMBINED_HUNK.match(line)
-            right_line = int(match.group(1)) if match else None
+            right_line = _hunk_start(match) if match else None
             combined = right_line is not None
             continue
         if line.startswith("@@"):
             match = _HUNK.match(line)
-            right_line = int(match.group(1)) if match else None
+            right_line = _hunk_start(match) if match else None
             combined = False
             continue
         if right_line is None or line.startswith("\\"):
