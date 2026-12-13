@@ -772,6 +772,26 @@ def test_installation_token_refuses_missing_token_in_response(tmp_path, monkeypa
         assert 3 not in app._tokens  # nothing cached
 
 
+def test_get_file_contents_rejects_non_base64_encoding_with_valid_b64(tmp_path, monkeypatch):
+    """Regression #957: the `encoding != "base64"` guard was masked —
+    the existing case used invalid-b64 "abc", which returns None via
+    decode failure anyway. With VALID base64 content, only the guard
+    itself rejects encoding="text"; deleting it returns decoded text."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        return {
+            "type": "file",
+            "encoding": "text",
+            "content": base64.b64encode(b"hello").decode(),
+            "size": 5,
+        }
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    assert app.get_file_contents("owner/repo", "src/a.py", "a" * 40, 3) is None
+
 
 def test_create_status_rejects_missing_or_empty_context(tmp_path, monkeypatch):
     """Regression #959: create_status requires a non-empty string
