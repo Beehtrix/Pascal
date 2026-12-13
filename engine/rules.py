@@ -237,7 +237,12 @@ def parse_rule_file(source: str, text: str) -> Rule:
     paths: tuple[str, ...] = ()
     severity: str | None = None
     body = text
-    lines = text.splitlines()
+    # Split on "\n" only (never splitlines(), which also breaks on
+    # VT/FF/FS/NEL/U+2028/U+2029 and would silently rewrite those bytes
+    # inside frontmatter-bearing rule bodies to "\n" — #1041, third site
+    # of the #755/#294 class). Body is sliced out of the original text so
+    # every non-"\n" separator survives byte-for-byte.
+    lines = text.split("\n")
     if lines and lines[0].strip() == "---":
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
         if end is not None:
