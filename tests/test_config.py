@@ -811,3 +811,25 @@ def test_settings_expert_categories_drops_blank_entries(tmp_path, monkeypatch):
     # Control: a blank entry alongside two real categories is dropped.
     ok = Settings(**base, expert_categories=("correctness", " ", "security"))
     assert ok.expert_categories == ("correctness", "security")
+
+
+def test_readme_prerequisites_list_all_required_permissions():
+    """Regression #888: the Quick Start Prerequisites line omitted
+    Commit statuses and Issues, which the detailed permission list
+    below requires and the adapters call (create_status,
+    create_issue_comment) — an operator following the first summary
+    alone creates an under-permissioned app."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    prereq = next(
+        line for line in text.splitlines() if line.startswith("- A GitHub App with **")
+    )
+    for permission in (
+        "**Pull requests: Read & Write**",
+        "**Contents: Read**",
+        "**Commit statuses: Read & Write**",
+        "**Issues: Read & Write**",
+        "**Webhooks: Active**",
+    ):
+        assert permission in prereq, permission
