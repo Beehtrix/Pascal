@@ -60,6 +60,35 @@ _server_exited() {
     _pid_exited "$SERVER_PID"
 }
 
+# Teardown helper (#588 review): TERM the sibling, give it a bounded
+# grace to exit, then SIGKILL — a worker mid-review can defer TERM for
+# minutes (#561), and an unbounded wait would hang container exit with
+# /healthz down and the restart policy never firing.
+# TERM_GRACE_S (seconds) bounds the TERM->KILL escalation per child.
+# Production default 10; env-overridable so the entrypoint test can
+# shrink it instead of burning the real 10s in every CI run (#838).
+# Anything that is not a non-negative integer falls back to 10 —
+# an operator typo must never silently zero the grace (immediate
+# SIGKILL of a mid-review worker) or hang teardown unboundedly.
+# Parsed BEFORE the health loop so the health-timeout path gets the
+# same bounded grace+KILL escalation (#1000).
+case "${TERM_GRACE_S:-10}" in
+    ''|*[!0-9]*) TERM_GRACE_S=10 ;;
+    *) TERM_GRACE_S="${TERM_GRACE_S:-10}" ;;
+esac
+_reap() {
+    # _reap PID — TERM, bounded grace (zombie counts as exited), KILL, reap.
+    kill "$1" 2>/dev/null || true
+    _i=0
+    while [ "$_i" -lt "$TERM_GRACE_S" ]; do
+        _pid_exited "$1" && break
+        sleep 1
+        _i=$((_i + 1))
+    done
+    kill -9 "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+}
+
 i=0
 while ! curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-8765}/healthz >/dev/null 2>&1; do
     if _server_exited; then
@@ -79,7 +108,7 @@ while ! curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-
     i=$((i + 1))
     if [ "$i" -ge 30 ]; then
         echo "webhook server did not become healthy; exiting" >&2
-        kill "$SERVER_PID" 2>/dev/null || true
+        _reap "$SERVER_PID"
         exit 1
     fi
     sleep 1
@@ -94,32 +123,6 @@ WORKER_PID=$!
 # restart from. Now whichever child exits first tears the container
 # down with that child's code, after reaping the sibling.
 set +e
-# Teardown helper (#588 review): TERM the sibling, give it a bounded
-# grace to exit, then SIGKILL — a worker mid-review can defer TERM for
-# minutes (#561), and an unbounded wait would hang container exit with
-# /healthz down and the restart policy never firing.
-# TERM_GRACE_S (seconds) bounds the TERM->KILL escalation per child.
-# Production default 10; env-overridable so the entrypoint test can
-# shrink it instead of burning the real 10s in every CI run (#838).
-# Anything that is not a non-negative integer falls back to 10 —
-# an operator typo must never silently zero the grace (immediate
-# SIGKILL of a mid-review worker) or hang teardown unboundedly.
-case "${TERM_GRACE_S:-10}" in
-    ''|*[!0-9]*) TERM_GRACE_S=10 ;;
-    *) TERM_GRACE_S="${TERM_GRACE_S:-10}" ;;
-esac
-_reap() {
-    # _reap PID — TERM, bounded grace (zombie counts as exited), KILL, reap.
-    kill "$1" 2>/dev/null || true
-    _i=0
-    while [ "$_i" -lt "$TERM_GRACE_S" ]; do
-        _pid_exited "$1" && break
-        sleep 1
-        _i=$((_i + 1))
-    done
-    kill -9 "$1" 2>/dev/null || true
-    wait "$1" 2>/dev/null || true
-}
 # Portable supervision: poll both children (no `wait -n` — not POSIX
 # and absent in some sh builds) and reap whichever exits first.
 CHILD_RC=0
