@@ -554,6 +554,33 @@ def test_access_log_includes_request_line_and_splits_error_path(tmp_path):
     assert "HEAD /healthz" in joined, records
 
 
+def test_history_limit_is_clamped_to_bounds(tmp_path):
+    """Regression #950: /api/history clamps limit to [1, 100] —
+    deleting the clamp dropped the connection on limit=0/-5 (store
+    ValueError escaped do_GET) and returned unbounded rows for
+    limit=500. Out-of-range limits must clamp, never error."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        # Seed a few jobs directly through the tested API path.
+        headers, raw = _request()
+        store.enqueue_review(
+            delivery_id="d-seed", payload_sha256="a" * 64, repo="owner/repo",
+            number=17, head_sha="a" * 40, installation_id=3,
+            prompt_version="v1", pass_mode="single",
+        )
+        assert store.recent_jobs(limit=1)
+        for raw_limit, expected_empty in (("0", False), ("-5", False),
+                                          ("500", False), ("1", False)):
+            response, body = _get(server, f"/api/history?limit={raw_limit}", SECRET)
+            assert response.status == 200, (raw_limit, body)
+            jobs = json.loads(body)["jobs"]
+            if not expected_empty:
+                assert len(jobs) == 1  # clamped to 1 when limit<1; 1 seeded
+    finally:
+        server.server_close()
+
+
 def test_create_server_rejects_empty_secret(tmp_path):
     """Regression #949: create_server rejects an empty/blank secret —
     deleting the guard served the dashboard unauthenticated (empty

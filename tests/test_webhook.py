@@ -225,6 +225,26 @@ def test_comment_command_ignores_malformed_user_shapes(tmp_path):
     assert len(store.pending_commands()) == 1
 
 
+def test_comment_event_ignores_missing_or_nondict_comment(tmp_path):
+    """Regression #954: the `isinstance(comment, dict)` guard in
+    _handle_comment_event is load-bearing — deleting it crashes
+    (AttributeError on 'NoneType') on a signed payload whose `comment`
+    key is absent. Missing/non-dict comments must return 202 ignored."""
+    store = DeliveryStore(tmp_path / "q.db")
+    base = _comment_payload()
+    variants = []
+    no_comment = dict(base)
+    del no_comment["comment"]
+    variants.append(no_comment)
+    for bad in (None, "text", 123, ["x"]):
+        v = dict(base)
+        v["comment"] = bad
+        variants.append(v)
+    for payload in variants:
+        headers, raw = _request(payload, event="issue_comment")
+        assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+
+
 def test_pull_request_store_error_returns_503_queue_unavailable(tmp_path, monkeypatch):
     """Regression #953: the `except sqlite3.Error -> 503 queue_unavailable`
     branch on the PR path is load-bearing — deleting it lets the store
