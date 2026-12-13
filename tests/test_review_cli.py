@@ -1048,10 +1048,8 @@ def test_apply_suggestions_surfaces_non_enametoolong_oserror(tmp_path, monkeypat
     by the blanket `except OSError: continue` that under-reported
     what --fix did."""
     import errno
-    import os as _os
 
     (tmp_path / "a.py").write_text("old line\n")
-    real_mkstemp = cli.tempfile.mkstemp
 
     def _boom(*args, **kwargs):
         raise OSError(errno.EACCES, "Permission denied")
