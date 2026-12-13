@@ -75,10 +75,13 @@ the GitHub API and an LLM provider.
   and extra capability fields in model JSON (`action`, `fork`,
   `command`, …) are inert by construction.
 - **No fork / PR-create / write surface.** The only POSTs in the
-  review path are: LLM batch submission, GitHub installation-token
-  mint, review create, commit status, issue comment; GitLab MR note,
-  MR discussion, MR approve, status. `tests/test_capability_boundary.py`
-  pins this allowlist — a new endpoint fails CI until deliberately
+  review path are: SDK `chat.completions.create` to the configured
+  route endpoint (the per-review model call), LLM batch submission,
+  GitHub installation-token mint, review create, commit status,
+  issue comment; GitLab MR note, MR discussion, MR approve, status.
+  `tests/test_capability_boundary.py` pins this allowlist — the raw
+  HTTP POSTs by endpoint and the SDK `chat.completions.create` call
+  sites by count — a new endpoint fails CI until deliberately
   allowlisted with justification.
 - **Execution is operator-only.** The verify check runner uses an
   argv list (no shell), a scrubbed environment, and process-group
