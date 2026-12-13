@@ -282,6 +282,7 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `PASCAL_PLATFORM` | github | Delivery platform: `github` \| `gitlab` (must match on server and worker) |
 | `GITLAB_TOKEN` | — | GitLab API token (required when `PASCAL_PLATFORM=gitlab`) |
 | `GITLAB_API_URL` | https://gitlab.com/api/v4 | GitLab API base URL |
+| `TERM_GRACE_S` | 10 | Container entrypoint SIGTERM→SIGKILL grace in seconds (Docker only; invalid values fall back to 10) |
 | `REVIEW_DRY_RUN` | false | `true` = review and store but never post; unset/false posts live (fail-closed parse) |
 
 ### Dashboard UI
