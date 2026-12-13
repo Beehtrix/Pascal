@@ -1488,3 +1488,21 @@ def test_recent_jobs_comments_limit_caps_list_but_keeps_true_count(tmp_path):
             pass
         else:
             raise AssertionError(f"comments_limit={bad!r} accepted")
+
+
+def test_finish_rejects_non_terminal_state(tmp_path):
+    """#919: finish() only accepts terminal states — 'queued' (or any
+    other state) raises instead of resurrecting a claimed job for
+    reclaim by another worker."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    queued = _enqueue(store)
+    claim = store.claim_next(worker_id="worker-a", now=100, lease_seconds=100)
+    assert claim.job_id == queued.job_id
+
+    for bad_state in ("queued", "processing", "bogus", ""):
+        with pytest.raises(ValueError, match="terminal state"):
+            store.finish(queued.job_id, claim.lease_token, now=110, state=bad_state)
+    # The rejections left the lease intact: a terminal finish works
+    # and the job is not reclaimable afterwards.
+    assert store.finish(queued.job_id, claim.lease_token, now=120, state="blocked") is True
+    assert store.claim_next(worker_id="worker-b", now=200, lease_seconds=10) is None
