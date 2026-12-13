@@ -1738,3 +1738,78 @@ def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     store.save_review_result(ready_job.job_id, "marker-r", {"comments": []})
     assert store.block_review_result(ready_job.job_id, "marker-r", "why") is True
     assert store.get_review_result(ready_job.job_id)["state"] == "blocked"
+
+
+def test_save_review_result_wraps_serialization_errors_as_value_error(tmp_path):
+    """Regression #856: save_review_result validated only the
+    top-level dict, then let json.dumps leak raw TypeError
+    (mixed int/str keys on sort, Decimal/set/object values)
+    and RecursionError (3000-deep nesting). The store contract
+    is ValueError for malformed input: all unserializable
+    results now raise ValueError and persist nothing.
+    (Mutation-verified: unwrapping the dumps re-raises
+    TypeError/RecursionError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    deep = {}
+    cursor = deep
+    for _ in range(3000):
+        cursor["n"] = {}
+        cursor = cursor["n"]
+    bad_results = [
+        {1: "a", "b": 2},                    # mixed keys: sort TypeError
+        {"v": Decimal("1.0")},              # Decimal: not serializable
+        {"v": {1, 2}},                      # set: not serializable
+        {"v": object()},                    # object: not serializable
+        {"v": deep},                        # RecursionError on encode
+    ]
+    for i, bad in enumerate(bad_results):
+        with pytest.raises(ValueError):
+            store.save_review_result(job.job_id, f"marker-856-{i}", bad)
+    # Circular references already raised ValueError (control).
+    circular = {}
+    circular["self"] = circular
+    with pytest.raises(ValueError):
+        store.save_review_result(job.job_id, "marker-856-circ", circular)
+    # Nothing was persisted by any rejected call.
+    with pytest.raises(KeyError):
+        store.get_review_result(job.job_id)
+    # Control: a well-formed result still saves.
+    assert store.save_review_result(job.job_id, "marker-856-ok", {"ok": True})
+
+
+def test_settle_attempt_int_key_details_replay_idempotently(tmp_path):
+    """Regression #856 (settle replay trap): settling with
+    int-keyed details {7: "seven"} succeeded once (JSON coerces
+    keys to "7"), but the idempotent replay merged the raw int
+    key against the stored str key and crashed on sort.
+    Detail keys are normalized to their stored (str) form
+    before merging, so the replay returns False; unserializable
+    detail values raise ValueError, not TypeError.
+    (Mutation-verified: skipping normalization crashes the
+    replay; unwrapping dumps leaks TypeError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-856", "0.40") is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-856", "0.20", details={7: "seven"}
+    ) is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-856", "0.20", details={7: "seven"}
+    ) is False
+    assert store.spend_attempts(job.job_id)[0]["details"] == {"7": "seven"}
+    # Unserializable details values are ValueError on settle.
+    assert store.reserve_attempt(job.job_id, "attempt-856b", "0.10") is True
+    with pytest.raises(ValueError):
+        store.settle_attempt(
+            job.job_id, "attempt-856b", "0.10", details={"v": Decimal("1")}
+        )
+    # The failed settle left the reservation intact and settleable;
+    # mixed int/str keys normalize to their stored str form (#856).
+    assert store.settle_attempt(
+        job.job_id, "attempt-856b", "0.10", details={1: "a", "b": 2}
+    ) is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-856b", "0.10", details={1: "a", "b": 2}
+    ) is False

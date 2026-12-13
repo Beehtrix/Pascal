@@ -76,6 +76,36 @@ def _loads_spend_details(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _dumps_json(obj) -> str:
+    """Canonical JSON for persisted rows (#856).
+
+    The store contract is ValueError for malformed input, but a
+    bare json.dumps leaks TypeError (mixed int/str keys on sort,
+    Decimal/set/object values) and RecursionError (deep
+    nesting). Map those onto the documented ValueError;
+    circular references already raise ValueError natively."""
+    try:
+        return json.dumps(
+            obj, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, RecursionError) as exc:
+        raise ValueError("value is not JSON serializable") from exc
+
+
+def _normalize_detail_keys(details: dict) -> dict:
+    """Coerce detail keys to their stored (JSON str) form (#856).
+
+    JSON turns int keys into strings on write, so a replay that
+    merges raw int keys against the stored str-keyed row compares
+    unequal and crashes sorting the mixed dict. Normalizing the
+    incoming keys before merging makes first calls and replays
+    see one key space."""
+    return {
+        key if isinstance(key, str) else str(key): value
+        for key, value in details.items()
+    }
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_jobs (
     job_id          TEXT PRIMARY KEY,
@@ -1431,12 +1461,13 @@ class DeliveryStore:
             if row is None:
                 raise KeyError("unknown spend attempt")
             prior_details = _loads_spend_details(row[3])
-            details_json = json.dumps(
-                prior_details | details,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
+            try:
+                details_json = _dumps_json(
+                    prior_details | _normalize_detail_keys(details)
+                )
+            except ValueError:
+                conn.rollback()
+                raise
             if row[2] in {"settled", "breach"}:
                 if (
                     Decimal(row[1]) == actual
@@ -1495,18 +1526,13 @@ class DeliveryStore:
                     "response identity must precede settlement"
                 )
             prior_details = _loads_spend_details(row[1])
-            combined_details = prior_details | details
+            combined_details = prior_details | _normalize_detail_keys(details)
             if "generation_id" in prior_details:
                 if prior_details == combined_details:
                     conn.commit()
                     return False
                 raise SpendSettlementConflict("attempt response identity changed")
-            details_json = json.dumps(
-                combined_details,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
+            details_json = _dumps_json(combined_details)
             conn.execute(
                 "UPDATE spend_attempts SET details_json = ? "
                 "WHERE job_id = ? AND attempt_id = ? AND state = 'reserved'",
@@ -1708,9 +1734,7 @@ class DeliveryStore:
             raise ValueError("review result must be a JSON object")
         if state not in {"ready", "dry_run", "blocked"}:
             raise ValueError("initial result state must be ready, dry_run, or blocked")
-        result_json = json.dumps(
-            result, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
+        result_json = _dumps_json(result)
         now = time.time()
         conn = self._connect()
         try:
