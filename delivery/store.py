@@ -943,10 +943,14 @@ class DeliveryStore:
     ) -> bool:
         current = time.time() if now is None else _to_float(now)
         if (
-            not _is_finite(current)
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or not _is_finite(current)
             or not _is_finite(lease_seconds)
             or lease_seconds <= 0
         ):
+            # #853: type check first — Decimal/str leases pass _is_finite
+            # or crash later on `current + lease_seconds`.
             raise ValueError(
                 "renewal time and lease must be finite; lease must be positive"
             )
@@ -1716,7 +1720,9 @@ class DeliveryStore:
             raise ValueError("review marker is required")
         if not isinstance(result, dict):
             raise ValueError("review result must be a JSON object")
-        if state not in {"ready", "dry_run", "blocked"}:
+        if not isinstance(state, str) or state not in {"ready", "dry_run", "blocked"}:
+            # #853: isinstance first — `x not in {...}` hashes x, so an
+            # unhashable state raised raw TypeError, not ValueError.
             raise ValueError("initial result state must be ready, dry_run, or blocked")
         result_json = json.dumps(
             result, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -2000,9 +2006,10 @@ class DeliveryStore:
             or source_comment_id <= 0
         ):
             raise ValueError("source comment id must be a positive integer")
-        if source_kind is not None and source_kind not in {
-            "issue_comment", "pull_request_review_comment",
-        }:
+        if source_kind is not None and (
+            not isinstance(source_kind, str)
+            or source_kind not in {"issue_comment", "pull_request_review_comment"}
+        ):
             raise ValueError("unknown source comment kind")
         command_id = uuid.uuid4().hex
         with closing(self._connect()) as conn:

@@ -1810,3 +1810,47 @@ def test_webhook_deliveries_received_at_index_covers_prune(tmp_path):
         conn.close()
     assert "SCAN webhook_deliveries" not in plan
     assert "idx_webhook_deliveries_received" in plan
+
+
+def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
+    """#853: `x not in {...}` hashes x, so unhashable enum values raised
+    raw TypeError instead of the established ValueError at
+    save_review_result(state) and record_command(source_kind); and
+    renew_lease(lease_seconds=Decimal) crashed on
+    `current + lease_seconds` like claim_next did pre-#267. All three
+    must take the ValueError surface; hashable controls already did.
+    (Mutation-verified per leg.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(
+        store, number=853, head_sha="c" * 40, delivery_id="delivery-853"
+    )
+    for bad_state in ([], {}, {"ready"}):
+        with pytest.raises(ValueError):
+            store.save_review_result(
+                job.job_id, f"marker-853-{len(str(bad_state))}", {}, state=bad_state
+            )
+    with pytest.raises(ValueError):
+        store.save_review_result(job.job_id, "marker-853-int", {}, state=123)
+    base = dict(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+    )
+    with pytest.raises(ValueError):
+        store.record_command(**base, source_kind=["issue_comment"])
+    with pytest.raises(ValueError):
+        store.record_command(**base, source_kind={"a": 1})
+    with pytest.raises(ValueError):
+        store.record_command(**base, source_kind=123)
+    with pytest.raises(ValueError):
+        store.renew_lease(
+            job.job_id, "tok", now=100.0, lease_seconds=Decimal("10")
+        )
+    with pytest.raises(ValueError):
+        store.renew_lease(
+            job.job_id, "tok", now=100.0, lease_seconds="10"
+        )
+    # Valid control: a real int/float lease still renews (False: the job
+    # was never claimed, so no live lease row matches).
+    assert store.renew_lease(job.job_id, "tok", now=100.0, lease_seconds=60.0) is False
