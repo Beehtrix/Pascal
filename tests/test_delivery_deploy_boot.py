@@ -39,6 +39,34 @@ def test_create_server_rejects_whitespace_only_secret(tmp_path):
         _cs(store=store, secret="   ", port=0)
 
 
+def test_create_server_padded_secret_matches_stripped_hmac(tmp_path):
+    """Regression #976: padded secret normalized so stripped signer matches."""
+    import hashlib
+    import hmac as _hmac
+    import http.client as _hc
+    import json as _json
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server = create_server(store=store, secret="  webhook-secret-for-tests  ", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        body = _json.dumps({"action": "opened", "pull_request": {
+            "number": 1, "title": "x", "html_url": "https://example.invalid/1",
+            "head": {"sha": "abc"}, "base": {"ref": "main"},
+            "user": {"login": "octocat"}}}).encode()
+        sig = "sha256=" + _hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
+        conn = _hc.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+        conn.request("POST", "/webhook", body=body, headers={
+            "X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "d976",
+            "X-Hub-Signature-256": sig})
+        resp = conn.getresponse()
+        assert resp.status in (200, 202)
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_dockerfile_runs_nonroot_with_deps_split():
     """Regression #58: selective COPY, non-root USER, no pytest in image."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()
