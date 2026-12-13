@@ -706,6 +706,8 @@ def test_gitlab_webhook_oversized_body_rejected_before_token_and_parse(tmp_path)
     assert handle_gitlab_webhook(headers, oversized, "secret", store) == (
         413, {"status": "body_too_large"},
     )
+
+
 def test_gitlab_webhook_non_latin1_token_rejected_401_not_crash(tmp_path):
     """Regression #961: a token header that cannot latin-1-encode
     (e.g. "secret€") must 401 invalid_token — the try/except around
@@ -718,3 +720,23 @@ def test_gitlab_webhook_non_latin1_token_rejected_401_not_crash(tmp_path):
         401, {"status": "invalid_token"},
     )
     assert store.claim_next(worker_id="w") is None
+
+
+def test_gitlab_list_directory_404_returns_empty_and_non404_propagates():
+    """Regression #960: list_directory maps HTTPError(404) to [] —
+    deleting the try/except wrapper propagates the 404 instead
+    (deposit-path exploration of nonexistent dirs). Non-404 errors
+    still propagate."""
+    ref = "a" * 40
+    not_found = urllib.error.HTTPError(
+        "https://gitlab.example/api", 404, "Not Found", {}, None
+    )
+    client = _client([("/repository/tree", not_found)])
+    assert client.list_directory("group/proj", "missing/dir", ref, 42) == []
+
+    server_error = urllib.error.HTTPError(
+        "https://gitlab.example/api", 500, "Server Error", {}, None
+    )
+    client = _client([("/repository/tree", server_error)])
+    with pytest.raises(urllib.error.HTTPError):
+        client.list_directory("group/proj", "missing/dir", ref, 42)

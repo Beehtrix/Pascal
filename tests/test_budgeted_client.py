@@ -3111,6 +3111,118 @@ def test_legacy_journal_fallback_no_duplicate_when_canonical_carries_suffix(monk
     ) == ("m/x-20260826",)
 
 
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        pytest.param("prompt_tokens", id="missing-prompt"),
+        pytest.param("completion_tokens", id="missing-completion"),
+    ],
+)
+def test_budgeted_openai_recovers_missing_usage_max_basis_journal(
+    tmp_path, monkeypatch, missing
+):
+    """Regression #1035: a direct-OpenAI journal written with the
+    reservation-maximum basis BECAUSE usage was missing (interrupted
+    before its settle landed) must recover: recovery settles at the
+    journalled maximum (bounded by the durable reservation) and
+    refuses the review — instead of rejecting the journal for its
+    missing token count and stranding the attempt reserved forever.
+    Each missing count is exercised independently."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id=f"openai-recovery-maxbasis-{missing}",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=8,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        reasoning="medium",
+        routes=(route,),
+    )
+    sends = []
+    usage = types.SimpleNamespace(prompt_tokens=100, completion_tokens=50)
+    setattr(usage, missing, None)
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            sends.append(kwargs)
+            return types.SimpleNamespace(
+                id="chatcmpl-openai-maxbasis",
+                model="gpt-6-luna",
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(content="[]")
+                    )
+                ],
+                usage=usage,
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    real_settle = store.settle_attempt
+    settle_calls = []
+
+    def fail_first_settle(attempt_id, amount, *, details=None):
+        # The live path journals the max-basis response, then settles;
+        # interrupt exactly there so recovery must do the settling.
+        settle_calls.append(amount)
+        raise OSError("simulated interruption after response journal")
+
+    monkeypatch.setattr(store, "settle_attempt", fail_first_settle)
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "reserved"
+    assert attempt["details"]["cost_basis"] == (
+        client_mod.RESERVATION_MAXIMUM_COST_BASIS
+    )
+    assert attempt["details"]["attestation_valid"] is False
+    assert attempt["details"][missing] is None
+    journalled_maximum = Decimal(attempt["details"]["actual_cost_usd"])
+    assert journalled_maximum <= Decimal(attempt["reserved_usd"])
+
+    monkeypatch.setattr(store, "settle_attempt", real_settle)
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+    assert len(sends) == 1  # recovery never resends
+    settled = store.spend_attempts(job.job_id)[0]
+    assert settled["state"] == "settled"
+    assert Decimal(settled["actual_usd"]) == journalled_maximum
+    assert settled["details"]["attestation_valid"] is False
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
 def test_budgeted_openai_recovers_truncated_journal_at_usage_charge_and_refuses(
     tmp_path, monkeypatch
 ):

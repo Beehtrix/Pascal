@@ -189,6 +189,114 @@ def test_rules_for_files_filters_by_globs_and_keeps_pathless_rules():
     assert [r.source for r in rules_for_files(rules, [{"filename": "README.md"}])] == ["c.md"]
 
 
+def _rules_for_files_reference(rules, files):
+    """The pre-#943 implementation, verbatim — except path matching
+    goes through fnmatch directly, not Rule.applies_to, so a
+    mutation in the shared matcher/pre-filter moves only the
+    implementation under test, not this oracle."""
+    import fnmatch
+
+    paths = [
+        f.get("filename") or f.get("path")
+        for f in files
+        if isinstance(f.get("filename") or f.get("path"), str)
+    ]
+    return [
+        r
+        for r in rules
+        if not r.paths or any(fnmatch.fnmatch(p, g) for p in paths for g in r.paths)
+    ]
+
+
+@pytest.mark.parametrize(
+    "rule_paths,file_dicts",
+    [
+        # Prefix-bucketed and suffix-bucketed rules, mixed.
+        (
+            [("src/db/**",), ("*.py",), ("*.sql",), ()],
+            [{"filename": "src/db/q.sql"}, {"path": "main.py"}],
+        ),
+        # No file matches any scoped rule.
+        (
+            [("nomatch-a/*.py", "nomatch-b/*.py"), ("*.zz",), ()],
+            [{"filename": f"src/m{i}/f{i}.py"} for i in range(5)],
+        ),
+        # The matching glob is NOT the first: a pre-filter derived
+        # from any single glob (instead of the common run) drops it.
+        (
+            [("a/x.py", "b/y.py"), ("c/z.py", "d/w.py")],
+            [{"filename": "b/y.py"}, {"filename": "d/w.py"}],
+        ),
+        # Unbucketed rules (glob can match at any position): `*`,
+        # and a mid-glob literal with stars on both sides.
+        (
+            [("*",), ("*mid*",), ("*.py",)],
+            [{"filename": "xmidy.txt"}, {"filename": "a.py"}],
+        ),
+        # Character-class globs end the literal runs.
+        (
+            [("[a-c].txt",), ("src/[0-9].py",), ("x[]a].zz",)],
+            [{"filename": "b.txt"}, {"filename": "src/5.py"}, {"filename": "x]a].zz"}],
+        ),
+        # Unterminated `[` is a literal (fnmatch.translate), so the
+        # run continues past it.
+        (
+            [("[abc",), ("pre[post*.py",)],
+            [{"filename": "[abc"}, {"filename": "pre[post!.py"}],
+        ),
+        # Empty glob and empty filename: extraction drops `""` via
+        # the `or` fallthrough exactly as before (#943 equivalence).
+        (
+            [("",), ("*.py",)],
+            [{"filename": ""}, {"filename": "", "path": "a.py"}],
+        ),
+        # No files at all: only pathless rules survive.
+        ([("*.py",), ()], []),
+        # Duplicate paths and non-string filename fallthrough.
+        (
+            [("*.py",), ("src/**",)],
+            [
+                {"filename": "a.py"},
+                {"filename": "a.py"},
+                {"filename": None, "path": "src/x.py"},
+                {"filename": 42},
+            ],
+        ),
+    ],
+)
+def test_rules_for_files_matches_reference_implementation(rule_paths, file_dicts):
+    """#943: the bucketed/inverted scan must select exactly the
+    rules the old rules-outer comprehension selected, in order."""
+    from engine.rules import Rule
+
+    rules = [
+        Rule(source=f"r{i}.md", text="t", paths=paths)
+        for i, paths in enumerate(rule_paths)
+    ]
+    assert [r.source for r in rules_for_files(rules, file_dicts)] == [
+        r.source for r in _rules_for_files_reference(rules, file_dicts)
+    ]
+
+
+def test_rules_for_files_no_match_at_documented_caps():
+    """#943: at the documented caps (50 rules + 3 auto files, 100
+    globs each, 3000-file bound) a no-match directory-scoped rule
+    set must select nothing — the inverted scan with the literal
+    pre-filter answers without the full rules-x-files regex scan."""
+    from engine.rules import Rule
+
+    rules = [
+        Rule(
+            source=f"r{i}.md",
+            text="t",
+            paths=tuple(f"nomatch-dir-{i}-{j}/*.py" for j in range(100)),
+        )
+        for i in range(53)
+    ]
+    files = [{"filename": f"src/mod-{k}/file_{k}.py"} for k in range(3000)]
+    assert rules_for_files(rules, files) == []
+
+
 class FakeRulesGitHub:
     def __init__(self, files, listing=None, fail_paths=()):
         self.files = files

@@ -19,7 +19,9 @@ def _parse_category_thresholds() -> dict | None:
     """Parse REVIEW_CATEGORY_THRESHOLDS env var as JSON mapping category->threshold.
     
     Example: '{"style": 0.3, "formatting": 0.3, "correctness": 0.5, "security": 0.5}'
-    Returns None if not set or empty.
+    Returns None if not set or empty. Individual invalid entries are
+    skipped with a warning (fail-closed per entry): one mistyped key
+    must not silently discard every valid threshold (#948).
     """
     raw = os.environ.get("REVIEW_CATEGORY_THRESHOLDS")
     if not raw or not raw.strip():
@@ -28,11 +30,19 @@ def _parse_category_thresholds() -> dict | None:
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             return None
-        # Validate all values are floats in [0, 1]
+        thresholds: dict[str, float] = {}
         for k, v in parsed.items():
-            if not isinstance(v, (int, float)) or not (0 <= v <= 1):
-                return None
-        return {str(k): float(v) for k, v in parsed.items()}
+            # Skip (loudly) any entry that is not a real number in
+            # [0, 1] — booleans (#370), strings, out-of-range numbers —
+            # rather than discarding the whole mapping (#948).
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 <= v <= 1):
+                logging.getLogger(__name__).warning(
+                    "REVIEW_CATEGORY_THRESHOLDS: skipping invalid entry %r=%r "
+                    "(must be a number in [0, 1])", k, v,
+                )
+                continue
+            thresholds[str(k)] = float(v)
+        return thresholds or None
     except (json.JSONDecodeError, ValueError):
         return None
 
@@ -165,7 +175,18 @@ ROUTES: list[RouteSpec] = [
 # Local model base URL. Override with REVIEW_LOCAL_BASE_URL env var.
 # Defaults to Ollama's default port (11434) /v1 path, but many users run
 # vLLM/llama.cpp on 8080. Can be set to any OpenAI-compatible endpoint.
+# Local fallback route: an operator-hosted OpenAI-compatible endpoint
+# (Ollama/vLLM/llama.cpp/a local gateway). When LOCAL_API_KEY is set, the
+# local route is appended AFTER every cloud route in the chain, so a run
+# falls back to it only when OpenRouter/NVIDIA (and any other keyed route)
+# fail — it never shadows a working cloud route. Override the endpoint
+# with REVIEW_LOCAL_BASE_URL and the model with REVIEW_MODEL (default
+# "auto", which such gateways commonly accept as "route me").
 DEFAULT_LOCAL_BASE_URL = "http://localhost:8080/v1"
+# Set REVIEW_LOCAL_FALLBACK=0|false|off|no to opt out; any other value
+# (including unset) keeps the fallback on. Parsing is exact-match on the
+# lowered/stripped value so typos fail toward the documented behavior.
+_LOCAL_FALLBACK_DISABLED = frozenset({"0", "false", "off", "no"})
 
 # Cost guardrail: a route whose known cheapest blended rate exceeds this is
 # refused instead of billed. Units are $ per million tokens (the display unit
@@ -225,6 +246,17 @@ class Route:
     def model(self) -> str:
         """Primary model id — a group's first configured candidate."""
         return self.models[0]
+
+
+def _local_fallback_enabled() -> bool:
+    """Whether the local route may trail the cloud chain as a fallback.
+
+    On unless REVIEW_LOCAL_FALLBACK explicitly disables it (0/false/
+    off/no). Read at resolution time (not import) so env/.env changes
+    in tests and long-lived processes are honored.
+    """
+    raw = os.environ.get("REVIEW_LOCAL_FALLBACK", "").strip().lower()
+    return raw not in _LOCAL_FALLBACK_DISABLED
 
 
 def _local_route(model: str | None = None) -> Route | None:
@@ -340,7 +372,12 @@ def _resolve_routes(
                 f"({entry.key_env}) is not set in the project .env — refusing to run keyless."
             )
         rest = [r for r in keyed if r is not keyed_match]
-        return (keyed_match, *rest)
+        pinned = [keyed_match, *rest]
+        if _local_fallback_enabled():
+            local = _local_route()
+            if local is not None:
+                pinned.append(local)
+        return tuple(pinned)
 
     if not keyed:
         local = _local_route()
@@ -351,7 +388,18 @@ def _resolve_routes(
             + ", ".join(sorted({s.key_env for s in ROUTES} | {"LOCAL_API_KEY"}))
             + " in the project .env"
         )
-    return tuple(keyed)
+    # Local fallback (#local-fallback): with LOCAL_API_KEY configured, the
+    # operator-hosted endpoint trails the whole cloud chain — reached only
+    # when every keyed cloud route fails. It is never primary, never
+    # promoted by REVIEW_MODEL selection above, and REVIEW_MODEL naming a
+    # local model still resolves *to* it via the local escape. Opt out
+    # with REVIEW_LOCAL_FALLBACK=0|false|off|no.
+    chain = list(keyed)
+    if _local_fallback_enabled():
+        local = _local_route()
+        if local is not None:
+            chain.append(local)
+    return tuple(chain)
 
 
 def configure_logging() -> None:

@@ -21,6 +21,7 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
+from engine.gate import file_path_key
 from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
@@ -198,7 +199,7 @@ def _label_names(pull: dict) -> set[str]:
 
 
 def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
-    path = file.get("filename") or file.get("path") if isinstance(file, dict) else None
+    path = file_path_key(file)
     return isinstance(path, str) and any(fnmatch.fnmatch(path, g) for g in globs)
 
 
@@ -1398,8 +1399,8 @@ class DeliveryWorker:
         for f in files:
             if not isinstance(f, dict):
                 continue
-            name = f.get("filename") or f.get("path")
-            if not isinstance(name, str) or not name:
+            name = file_path_key(f)
+            if not name:
                 continue
             patch_text = f.get("patch")
             clean.append({
@@ -1612,6 +1613,23 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
         result = prior["result"]
+        if not isinstance(result, dict):
+            # Corrupt-row guard (#1076): `get_review_result` returns
+            # whatever JSON parsed — a legacy/hand-seeded/migrated row
+            # with an array or string payload crashed `.get` below and
+            # every reclaim retried as transient instead of blocking.
+            # Terminal-block it, mirroring the dry-run-recovery branch
+            # above; a dict payload proceeds normally.
+            self.store.block_review_result(
+                claim.job_id, prior["marker"], "stored review result is not an object"
+            )
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "corrupt stored review result",
+            }
         if not result.get("comments") and result.get("rejected_comments"):
             # Mirror the live path (#66): findings existed but were all
             # gated/rejected — post nothing, and never APPROVE a PR the
