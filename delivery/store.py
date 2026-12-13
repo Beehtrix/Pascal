@@ -76,6 +76,97 @@ def _loads_spend_details(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _dumps_json(obj) -> str:
+    """Canonical JSON for persisted rows (#856).
+
+    The store contract is ValueError for malformed input, but a
+    bare json.dumps leaks TypeError (mixed int/str keys on sort,
+    Decimal/set/object values) and RecursionError (deep
+    nesting). Map those onto the documented ValueError;
+    circular references already raise ValueError natively."""
+    try:
+        return json.dumps(
+            obj, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, RecursionError) as exc:
+        raise ValueError("value is not JSON serializable") from exc
+
+
+def _normalize_detail_keys(details: dict) -> dict:
+    """Coerce detail keys to their stored (JSON str) form (#856),
+    recursively.
+
+    JSON turns int keys into strings on write, so a replay that
+    merges raw int keys against the stored str-keyed row compares
+    unequal and crashes sorting the mixed dict. Nested dict values
+    had the same trap one level down: `{"meta": {7: "x"}}` sorted
+    against the stored `{"meta": {"7": "x"}}` row raised TypeError
+    at the first dumps. Normalizing the whole incoming structure
+    makes first calls and replays see one key space. Circular
+    structures are left to _dumps_json to reject as ValueError;
+    the memo preserves identity so a self-reference stays a cycle
+    instead of recursing forever."""
+    memo: dict[int, object] = {}
+
+    def json_key(key):
+        # Restrict coercion to the key forms JSON itself accepts
+        # (str/int/float/bool/None, #856 review): int -> "7",
+        # float -> "1.5", bool -> "true"/"false", None -> "null",
+        # matching what _dumps_json would store. Any other key
+        # type is left untouched so _dumps_json rejects it as the
+        # documented ValueError instead of silently stringifying
+        # garbage shapes like (1, 2) -> "(1, 2)" or Decimal -> "1.5".
+        if isinstance(key, str):
+            return key
+        if isinstance(key, bool):
+            return "true" if key else "false"
+        if key is None:
+            return "null"
+        if isinstance(key, int):
+            return str(key)
+        if isinstance(key, float):
+            # allow_nan=False like _dumps_json: non-finite float
+            # keys (NaN/Inf) raise the documented ValueError here
+            # instead of being stored as "NaN"/"Infinity" forms
+            # that a non-finite value or save_review_result key
+            # would reject (#856 review).
+            return json.dumps(key, allow_nan=False)
+        return key
+
+    def walk(value):
+        if isinstance(value, dict):
+            seen = memo.get(id(value))
+            if seen is not None:
+                return seen
+            out: dict = {}
+            memo[id(value)] = out
+            for key, item in value.items():
+                out[json_key(key)] = walk(item)
+            return out
+        if isinstance(value, list):
+            seen_list = memo.get(id(value))
+            if seen_list is not None:
+                return seen_list
+            out_list: list = []
+            memo[id(value)] = out_list
+            out_list.extend(walk(item) for item in value)
+            return out_list
+        if isinstance(value, tuple):
+            # Tuples persist as JSON arrays and reload as lists, so
+            # normalize to list: an identical record_attempt_response
+            # replay carrying a tuple value then compares equal to
+            # the stored row instead of raising
+            # SpendSettlementConflict (#856 review).
+            return [walk(item) for item in value]
+        return value
+
+    try:
+        return walk(details)
+    except RecursionError as exc:
+        # Deep nesting blew the walk's stack before _dumps_json
+        # could map it; surface the documented ValueError instead
+        # of leaking the raw RecursionError (#856 review).
+        raise ValueError("value is not JSON serializable") from exc
 # SQLite INTEGER is signed 64-bit; larger ints raise OverflowError
 # at bind time instead of the documented ValueError (#855).
 _SQLITE_INT64_MAX = 2**63 - 1
@@ -1465,12 +1556,13 @@ class DeliveryStore:
             if row is None:
                 raise KeyError("unknown spend attempt")
             prior_details = _loads_spend_details(row[3])
-            details_json = json.dumps(
-                prior_details | details,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
+            try:
+                details_json = _dumps_json(
+                    prior_details | _normalize_detail_keys(details)
+                )
+            except ValueError:
+                conn.rollback()
+                raise
             if row[2] in {"settled", "breach"}:
                 if (
                     Decimal(row[1]) == actual
@@ -1531,18 +1623,13 @@ class DeliveryStore:
                     "response identity must precede settlement"
                 )
             prior_details = _loads_spend_details(row[1])
-            combined_details = prior_details | details
+            combined_details = prior_details | _normalize_detail_keys(details)
             if "generation_id" in prior_details:
                 if prior_details == combined_details:
                     conn.commit()
                     return False
                 raise SpendSettlementConflict("attempt response identity changed")
-            details_json = json.dumps(
-                combined_details,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
+            details_json = _dumps_json(combined_details)
             conn.execute(
                 "UPDATE spend_attempts SET details_json = ? "
                 "WHERE job_id = ? AND attempt_id = ? AND state = 'reserved'",
@@ -1758,9 +1845,7 @@ class DeliveryStore:
             raise ValueError("initial result state must be ready, dry_run, or blocked")
         if not isinstance(job_id, str):
             raise KeyError("unknown review job")
-        result_json = json.dumps(
-            result, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
+        result_json = _dumps_json(result)
         now = time.time()
         conn = self._connect()
         try:
