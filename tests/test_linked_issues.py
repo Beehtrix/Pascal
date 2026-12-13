@@ -45,6 +45,14 @@ def test_parse_linked_issue_numbers_caps_at_fetch_limit():
     assert parse_linked_issue_numbers(text) == [1, 2, 3, 4, 5]
 
 
+def test_parse_linked_issue_numbers_skips_zero_issue_number():
+    # Regression #941: the number>0 guard — #0 is not a real issue;
+    # deleting the guard returns [0] for "Closes #0".
+    assert parse_linked_issue_numbers("Closes #0") == []
+    assert parse_linked_issue_numbers("Closes #0 and #2") == [2]
+    assert parse_linked_issue_numbers("Fixes #1, #0") == [1]
+
+
 class FakeIssueGitHub:
     def __init__(self, issues):
         self.issues = issues
