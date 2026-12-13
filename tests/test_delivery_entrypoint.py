@@ -457,3 +457,67 @@ def test_entrypoint_health_wait_bypasses_proxy(tmp_path):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+
+
+def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
+    """Regression #1000: the health-wait timeout path TERM-killed the
+    server and exited immediately — no wait, no grace/KILL escalation —
+    orphaning a TERM-ignoring server. It must reuse _reap (bounded
+    TERM_GRACE_S, then KILL, then wait)."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 7\n")
+    fake_curl.chmod(0o755)
+    # Server ignores TERM and loops; only the _reap KILL escalation
+    # after TERM_GRACE_S can reap it. Records its PID for the orphan check.
+    pidfile = tmp_path / "server.pid"
+    alive_marker = tmp_path / "server.alive"
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        f"echo $$ > {pidfile}\n"
+        "trap '' TERM\n"
+        f"touch {alive_marker}\n"
+        "while :; do sleep 1; done\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "1"
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        started = time.time()
+        try:
+            rc = proc.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(
+                "entrypoint hung on the health-timeout path (no bounded reap)"
+            ) from None
+        elapsed = time.time() - started
+        assert rc == 1, f"expected 1, got {rc}"
+        # 30 failed curls (~30 sleeps) + the 1s grace, then exit. Without
+        # the reap the exit is immediate at ~29s and the server survives.
+        assert elapsed >= 29, f"exited in {elapsed:.1f}s, before the grace"
+        assert elapsed < 60, f"took {elapsed:.1f}s"
+        err = proc.stderr.read()
+        assert "did not become healthy" in err
+        # The TERM-ignoring server must not survive as an orphan.
+        server_pid = int(pidfile.read_text().strip())
+        assert _wait_until(lambda: not _pid_alive(server_pid), timeout_s=5), (
+            "TERM-ignoring server orphaned on the health-timeout path"
+        )
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
