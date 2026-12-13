@@ -1095,8 +1095,10 @@ def _journalled_inline_spend_facts(identity: dict) -> dict:
 
     served_models = raw.get("served_models")
     if isinstance(served_models, list):
+        # Strip entries (#863): legacy journals stored raw names;
+        # rebuilt facts must equal the normalized live facts.
         models = [
-            entry
+            entry.strip()
             for entry in served_models
             if isinstance(entry, str) and entry.strip()
         ]

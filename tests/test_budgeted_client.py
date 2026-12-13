@@ -3642,3 +3642,23 @@ def test_review_budget_reserve_refuses_non_finite_or_negative_maximum_charge():
     assert budget.reserve("attempt-2", Decimal("0")) is True
     assert budget.reserve("attempt-3", Decimal("1.5")) is True
     assert ledger.calls == [Decimal("0"), Decimal("1.5")]
+
+
+def test_journalled_inline_facts_strip_served_models_entries():
+    """Regression #863 (rebuild leg): _journalled_inline_spend_facts
+    stripped selected_model but kept raw served_models entries,
+    so facts rebuilt from a legacy (raw) journal differed from
+    the normalized live facts. Rebuild now strips entries too,
+    making live/journalled/rebuilt facts byte-identical.
+    (Mutation-verified: keeping raw entries re-fails this test.)
+    """
+    identity = {"inline_spend_facts": {
+        "selected_model": "  m/x-dated  ",
+        "served_models": ["  m/x-dated  ", "other/m ", "  ", 42],
+        "provider_name": "ProviderX",
+        "inline_prompt_tokens": 10,
+        "inline_completion_tokens": 20,
+    }}
+    facts = client_mod._journalled_inline_spend_facts(identity)
+    assert facts["selected_model"] == "m/x-dated"
+    assert facts["served_models"] == ["m/x-dated", "other/m"]
