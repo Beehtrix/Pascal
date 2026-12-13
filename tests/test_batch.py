@@ -625,3 +625,36 @@ def test_create_claim_and_record_fsync_file_and_directory(
     assert len(calls) > after_create
     data = json.loads((tmp_path / "data" / "batch" / "kfsync.json").read_text())
     assert data["batch_id"] == "batch-abc"
+
+
+def _completed_truncated(key):
+    return (200, {"data": {"status": "completed", "results": [{
+        "custom_id": key, "error": None,
+        "response": {"status_code": 200, "body": {"choices": [{
+            "finish_reason": "length",
+            "message": {"content": "partial"}}]}}}]}})
+
+
+def test_batch_length_truncated_answer_not_cached_claim_kept(tmp_path, monkeypatch):
+    """Regression #1034: a finish_reason=length batch answer is a
+    partial review, not a success — call() must not cache it (the
+    ordinary cache would serve cut-off JSON forever) and must keep
+    the claim (the batch billed; a resubmit would double-pay)."""
+    monkeypatch.chdir(tmp_path)
+    _install(monkeypatch, [_submitted("b-len"), _completed_truncated(KEY)])
+    with pytest.raises(batch.BatchError, match="truncated"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert cache.read(KEY) is None
+    assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_reconcile_length_truncated_answer_not_cached_claim_kept(tmp_path, monkeypatch):
+    """#1034 (reconcile twin): standalone reconciliation must not file
+    a truncated answer into the cache either; the claim is kept for a
+    later pass and nothing is reported filed."""
+    monkeypatch.chdir(tmp_path)
+    _claim_file(tmp_path, KEY, "b-len-reconcile")
+    _install(monkeypatch, [_completed_truncated(KEY)])
+    assert batch.reconcile(OR, "k") == []
+    assert cache.read(KEY) is None
+    assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
