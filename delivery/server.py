@@ -21,6 +21,16 @@ from .webhook import MAX_BODY_BYTES, handle_webhook
 logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/github/webhook"
 _MAX_ACTIVE_REQUESTS = 32
+# Total pre-dispatch deadline (#869): the 10s socket timeout in
+# Handler.setup() is per-recv, so a client dripping bytes inside
+# an unfinished request line/headers kept resetting it and held
+# one of the _MAX_ACTIVE_REQUESTS slots forever (handlers are
+# not invoked until headers complete, so a body-read deadline
+# cannot cover this phase). The watchdog started in setup()
+# closes the connection if parse_request() has not completed
+# within this total budget; parse_request cancels it once the
+# headers are in.
+_HEADER_DEADLINE_S = 10.0
 
 
 class _DeliveryHTTPServer(ThreadingHTTPServer):
@@ -426,6 +436,39 @@ def create_server(
         def setup(self) -> None:
             super().setup()
             self.connection.settimeout(10.0)
+            # Total pre-dispatch deadline watchdog (#869): started
+            # here, cancelled by parse_request() once the request
+            # line + headers are parsed. On expiry the connection
+            # is shut down so the blocked readline/parse unwinds
+            # and the request slot is released.
+            self._header_watchdog = threading.Timer(
+                _HEADER_DEADLINE_S, self._expire_header_deadline
+            )
+            self._header_watchdog.daemon = True
+            self._header_watchdog.start()
+
+        def _expire_header_deadline(self) -> None:
+            try:
+                self.connection.shutdown(2)  # SHUT_RDWR
+            except OSError:
+                pass  # peer already gone
+
+        def parse_request(self) -> bool:
+            # The header block is read inside super().parse_request(),
+            # so the watchdog must stay armed until it RETURNS — only
+            # then are the headers complete (#869). Cancel in a
+            # finally so a raising parse (timeout/reset) cannot leave
+            # the Timer thread alive past the deadline, firing
+            # shutdown on an already-closed connection and, repeated
+            # over aborted connections, accumulating timer threads
+            # beyond the handler slots (#869 review). The per-recv
+            # socket timeout still guards the body read from here on.
+            try:
+                return super().parse_request()
+            finally:
+                watchdog = getattr(self, "_header_watchdog", None)
+                if watchdog is not None:
+                    watchdog.cancel()
 
         def _send(self, status: int, value: dict) -> None:
             raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
