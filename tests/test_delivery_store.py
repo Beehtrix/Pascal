@@ -1571,6 +1571,27 @@ def test_mark_review_posted_refuses_blocked_and_dry_run(tmp_path):
     assert store.get_review_result(ready_job.job_id)["state"] == "posted"
 
 
+def test_reserve_attempt_refused_under_closed_spend_cap(tmp_path):
+    """#911: reserve_attempt re-checks the bound shared cap at
+    reserve time — closing the cap after binding refuses new
+    reservations (closed-at-bind-time is checked elsewhere)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.register_spend_cap("cap-1", "1.00")
+    assert store.set_review_budget(
+        job.job_id, "0.50", spend_cap_id="cap-1") is True
+
+    # Control: reserving under the open cap works; settle it so the
+    # next reserve reaches the cap check, not the unresolved guard.
+    assert store.reserve_attempt(job.job_id, "before-close", "0.10") is True
+    assert store.settle_attempt(
+        job.job_id, "before-close", "0.05", details={"model": "m"}) is True
+
+    assert store.close_spend_cap("cap-1") is True
+    with pytest.raises(BudgetExceeded, match="shared spend cap is closed"):
+        store.reserve_attempt(job.job_id, "after-close", "0.10")
+
+
 def test_release_attempt_refuses_settled_attempt(tmp_path):
     """#909: release_attempt only works on an unresolved reservation —
     releasing a settled attempt refuses instead of erasing its
