@@ -79,6 +79,23 @@ def _loads_spend_details(raw) -> dict:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _loads_result_json(raw):
+    """Tolerant parse of persisted review_results.result_json (#1246).
+
+    Rows this process wrote are always well-formed (allow_nan=False
+    dumps), but legacy/hand-seeded/migrated rows need not be: invalid
+    syntax, deep nesting (RecursionError), and >4300-digit ints
+    (plain ValueError) all read as None — a non-dict sentinel. The
+    aggregate readers (review_metrics/finding_clusters/recent_jobs)
+    already skip non-dict payloads; the comment readers return
+    []/None; and get_review_result surfaces the sentinel into
+    _resume's #1076 guard, which terminal-blocks the corrupt row
+    instead of burning every attempt re-reading it. Never raises."""
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
 def _dumps_json(obj) -> str:
     """Canonical JSON for persisted rows (#856).
 
@@ -1910,7 +1927,7 @@ class DeliveryStore:
             raise KeyError("review result does not exist")
         return {
             "marker": row[0],
-            "result": json.loads(row[1]),
+            "result": _loads_result_json(row[1]),
             "state": row[2],
             "review_id": row[3],
             "reason": row[4],
@@ -2376,7 +2393,7 @@ class DeliveryStore:
             ).fetchone()
         if row is None:
             return []
-        result = json.loads(row[0])
+        result = _loads_result_json(row[0])
         comments = result.get("comments") if isinstance(result, dict) else None
         if not isinstance(comments, list):
             return []
@@ -2408,7 +2425,7 @@ class DeliveryStore:
             ).fetchone()
         if row is None:
             return None
-        result = json.loads(row[0])
+        result = _loads_result_json(row[0])
         if not isinstance(result, dict):
             return None
         return {"head_sha": row[1], "result": result}
@@ -2539,10 +2556,7 @@ class DeliveryStore:
             day_entry = daily.setdefault(day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"})
             day_entry["jobs"] += 1
             if result_state == "posted" and result_json:
-                try:
-                    result = json.loads(result_json)
-                except json.JSONDecodeError:
-                    result = {}
+                result = _loads_result_json(result_json)
                 comments = result.get("comments") if isinstance(result, dict) else None
                 if isinstance(comments, list):
                     for comment in comments:
@@ -2626,9 +2640,8 @@ class DeliveryStore:
         clusters: dict[tuple[str, str, str], dict] = {}
         severity_rank = {"blocker": 0, "major": 1, "minor": 2, "nit": 3}
         for repo_name, job_id, created_at, result_json in rows:
-            try:
-                result = json.loads(result_json)
-            except (json.JSONDecodeError, TypeError):
+            result = _loads_result_json(result_json)
+            if not isinstance(result, dict):
                 continue
             comments = result.get("comments") if isinstance(result, dict) else None
             if not isinstance(comments, list):
@@ -2786,10 +2799,7 @@ class DeliveryStore:
             comments: list[dict] = []
             comments_count = 0
             if row[10]:
-                try:
-                    result = json.loads(row[10])
-                except json.JSONDecodeError:
-                    result = {}
+                result = _loads_result_json(row[10])
                 raw = result.get("comments") if isinstance(result, dict) else None
                 if isinstance(raw, list):
                     parsed = [c for c in raw if isinstance(c, dict)]
