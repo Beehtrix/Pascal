@@ -1812,6 +1812,65 @@ def test_webhook_deliveries_received_at_index_covers_prune(tmp_path):
     assert "idx_webhook_deliveries_received" in plan
 
 
+def test_unbindable_identity_params_take_unknown_id_surface(tmp_path):
+    """Regression #854: job_id/attempt_id/command_id/lease-token
+    params bound straight into sqlite3 in 19 methods, so a list
+    raised sqlite3.ProgrammingError and a huge int OverflowError
+    instead of each method's unknown-id surface (False / KeyError
+    / [] / ValueError). Identity params now take that surface
+    up front when not str; real ids are unaffected (sibling
+    suites). #267/#677 exemplars spend_state / get_review_result
+    / spend_cap_state included — they still leaked too.
+    (Mutation-verified: removing a guard re-raises the raw
+    sqlite error at that site.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "1.00")
+    store.reserve_attempt(job.job_id, "att-854", "0.10")
+    bads = (["x"], 10**30)
+    for bad in bads:
+        # False-surface (lease/token commands)
+        assert store.renew_lease(bad, "tok") is False
+        assert store.renew_lease(job.job_id, bad) is False
+        assert store.finish(bad, "tok") is False
+        assert store.finish(job.job_id, bad) is False
+        assert store.claim_command(bad, "tok") is False
+        assert store.renew_command_claim(bad, "tok") is False
+        assert store.release_command(bad, "tok") is False
+        assert store.release_command("cmd-x", bad) is False
+        assert store.mark_command_processed(bad) is False
+        assert store.mark_command_processed("cmd-x", claim_token=bad) is False
+        # []-surface
+        assert store.spend_attempts(bad) == []
+        # KeyError-surface
+        for fn in (
+            lambda b=bad: store.set_review_budget(b, "0.10"),
+            lambda b=bad: store.settle_attempt(b, "att-854", "0.10", details={}),
+            lambda b=bad: store.settle_attempt(job.job_id, b, "0.10", details={}),
+            lambda b=bad: store.record_attempt_response(b, "att-854", details={"generation_id": "g"}),
+            lambda b=bad: store.record_attempt_response(job.job_id, b, details={"generation_id": "g"}),
+            lambda b=bad: store.spend_job_identity(b),
+            lambda b=bad: store.release_attempt(b, "att-854", proof="p"),
+            lambda b=bad: store.release_attempt(job.job_id, b, proof="p"),
+            lambda b=bad: store.save_review_result(b, "m854", {}),
+            lambda b=bad: store.begin_review_post(b, "m854"),
+            lambda b=bad: store.rearm_review_post(b, "m854", "tok", retry_after_s=1.0),
+            lambda b=bad: store.block_review_result(b, "m854", "r"),
+            lambda b=bad: store.mark_review_posted(b, "m854", 1),
+            lambda b=bad: store.get_review_result(b),
+            lambda b=bad: store.spend_cap_state(b),
+        ):
+            with pytest.raises(KeyError):
+                fn()
+        # ValueError-surface
+        with pytest.raises(ValueError):
+            store.reserve_attempt(bad, "att-854z", "0.10")
+        with pytest.raises(ValueError):
+            store.spend_state(bad)
+    # None claim_token on mark_command_processed stays valid.
+    assert store.mark_command_processed("cmd-x", claim_token=None) is False
+
+
 def test_int64_overflow_params_raise_value_error(tmp_path):
     """Regression #855 (follow-up to #266): the positive-int
     validators checked `> 0` with no upper bound, so values
