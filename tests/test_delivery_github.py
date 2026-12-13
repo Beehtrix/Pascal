@@ -382,6 +382,29 @@ def test_app_api_paginates_files_and_posts_one_review(tmp_path, monkeypatch):
     assert payload["comments"][0]["side"] == "RIGHT"
 
 
+def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatch):
+    """Regression #968: missing/None patch with additions+deletions>0
+    must fail closed, not pass through raw into a false-clean review;
+    patchless zero-count entries (binary) normalize to ""."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    payload = [
+        {"filename": "img.png", "status": "added", "additions": 0, "deletions": 0, "changes": 0},
+        {"filename": "big.py", "status": "modified", "additions": 50, "deletions": 2, "changes": 52, "patch": None},
+    ]
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: list(payload))
+    with pytest.raises(ValueError, match="omitted patch"):
+        app.list_pull_files("owner/repo", 17, 3)
+    # Zero-count patchless entries pass with patch normalized to "".
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(payload[0])])
+    out = app.list_pull_files("owner/repo", 17, 3)
+    assert out[0]["patch"] == ""
+    # String patches pass through untouched.
+    good = [{"filename": "a.py", "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n-a\n+b"}]
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(good[0])])
+    assert app.list_pull_files("owner/repo", 17, 3)[0]["patch"] == good[0]["patch"]
+
+
 def test_get_file_contents_decodes_base64_at_pinned_ref(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
