@@ -1218,7 +1218,11 @@ def test_openai_usage_cost_upper_bound_uses_actual_context_tier():
 
 
 def test_bounded_cache_put_clears_on_overflow():
-    """Regression #56: catalog caches are size-bounded."""
+    """Regression #1047: one new key at capacity evicts ONE entry, not all.
+
+    #56's clear-all bound discarded every warm entry on the 65th key,
+    forcing a refetch per key on the next pass; FIFO-by-insertion keeps
+    the bound while retaining the other 63 warm entries."""
     cache_dict: dict = {}
     for i in range(providers._MAX_CATALOG_CACHE_ENTRIES):
         providers._bounded_cache_put(
@@ -1226,19 +1230,23 @@ def test_bounded_cache_put_clears_on_overflow():
             providers._MAX_CATALOG_CACHE_ENTRIES,
         )
     assert len(cache_dict) == providers._MAX_CATALOG_CACHE_ENTRIES
-    # Next new key clears rather than growing past the bound.
+    # Next new key evicts exactly the oldest entry, never grows past bound.
     providers._bounded_cache_put(
         cache_dict, ("u", "overflow"), (0.0, []),
         providers._MAX_CATALOG_CACHE_ENTRIES,
     )
-    assert len(cache_dict) == 1
+    assert len(cache_dict) == providers._MAX_CATALOG_CACHE_ENTRIES
     assert ("u", "overflow") in cache_dict
-    # Updating an existing key never clears.
+    assert ("u", "m0") not in cache_dict  # oldest evicted
+    assert ("u", "m1") in cache_dict and ("u", "m63") in cache_dict
+    # Updating an existing key never evicts another key.
     providers._bounded_cache_put(
         cache_dict, ("u", "overflow"), (1.0, []),
         providers._MAX_CATALOG_CACHE_ENTRIES,
     )
     assert cache_dict[("u", "overflow")] == (1.0, [])
+    assert len(cache_dict) == providers._MAX_CATALOG_CACHE_ENTRIES
+    assert ("u", "m1") in cache_dict
 
 
 def test_provider_pin_single_flights_cold_catalog_fetch(monkeypatch):
