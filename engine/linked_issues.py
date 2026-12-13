@@ -94,7 +94,17 @@ def fetch_linked_issues(
     """
     if not numbers:
         return []
-    selected = list(numbers[:max_issues])
+    # Input hygiene (#1251): only real positive ints, deduped in
+    # order — bools (True == 1), floats and duplicates previously
+    # passed straight through, triple-charging the total budget.
+    seen: set[int] = set()
+    cleaned: list[int] = []
+    for n in numbers:
+        if isinstance(n, bool) or not isinstance(n, int) or n <= 0 or n in seen:
+            continue
+        seen.add(n)
+        cleaned.append(n)
+    selected = cleaned[:max_issues]
     if not selected:
         return []
 
