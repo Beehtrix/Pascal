@@ -2067,6 +2067,31 @@ class DeliveryStore:
             conn.commit()
             return cursor.rowcount > 0
 
+    def renew_command_claim(
+        self, command_id: str, claim_token: str, *, now: float | None = None
+    ) -> bool:
+        """Extend a live command claim's lease (#1077).
+
+        Token-checked and unprocessed-only, mirroring release_command:
+        a live handler renews on an interval so a slow handler cannot
+        lose its claim to another poller mid-flight (which then
+        executes the same command again and duplicates the effect).
+        Returns False when the claim is no longer ours (lost, released,
+        or already processed) — the caller stops renewing.
+        """
+        if not isinstance(claim_token, str) or not claim_token:
+            raise ValueError("command claim token is required")
+        current = time.time() if now is None else _to_float(now)
+        with closing(self._connect()) as conn:
+            cursor = conn.execute(
+                "UPDATE pascal_commands SET claimed_at = ? "
+                "WHERE command_id = ? AND processed_at IS NULL "
+                "AND claim_token = ?",
+                (current, command_id, claim_token),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+
     def release_command(self, command_id: str, claim_token: str) -> bool:
         """Release a failed attempt's claim so the next drain retries it."""
         with closing(self._connect()) as conn:
