@@ -53,6 +53,56 @@ def test_dockerfile_runs_nonroot_with_deps_split():
     assert "httpx2" in (REPO_ROOT / "requirements-dev.txt").read_text()
 
 
+def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
+    """Minimal matcher for the pattern shapes .dockerignore uses:
+    patterns without a slash anchor at the context root; `**/`
+    matches at any depth; `*` matches within one path segment;
+    a trailing `/` matches that directory and everything under it."""
+    import fnmatch
+
+    def matches(pat: str, target: str) -> bool:
+        if pat.endswith("/"):
+            pat = pat[:-1]
+            if "**" in pat:
+                return any(
+                    fnmatch.fnmatch(seg, pat[3:]) for seg in target.split("/")
+                )
+            return fnmatch.fnmatch(target.split("/")[0], pat)
+        if "**" in pat:
+            head, _, tail = pat.partition("**/")
+            segments = target.split("/")
+            if head:
+                if not target.startswith(head):
+                    return False
+                segments = target[len(head):].split("/")
+            return any(fnmatch.fnmatch(seg, tail) for seg in segments)
+        return len(target.split("/")) == len(pat.split("/")) and all(fnmatch.fnmatch(t, p) for t, p in zip(target.split("/"), pat.split("/")))
+
+    return any(matches(p.strip(), path) for p in patterns if p.strip() and not p.strip().startswith("#"))
+
+
+def test_dockerignore_excludes_nested_secrets_and_sqlite_sidecars():
+    """Regression #1008: patterns without a slash anchor at the
+    context root, so `.env`/`*.sqlite3` never matched nested copies
+    inside the explicitly COPYed trees (engine/, delivery/, scripts/)
+    — a dropped private key or .env under engine/ would ship in the
+    image. The any-depth `**/` forms must cover them, including
+    sqlite -wal/-shm sidecars."""
+    patterns = (REPO_ROOT / ".dockerignore").read_text().splitlines()
+    ignored = [
+        ".env", "engine/.env", "delivery/.env", "scripts/.env",
+        "engine/private.pem", "delivery/app.key", "scripts/id_rsa",
+        "engine/credentials.json", "delivery/delivery.sqlite3",
+        "engine/app.sqlite3-wal", "engine/app.sqlite3-shm",
+        "data/x.sqlite3", "engine/nested/deep/.env",
+    ]
+    for path in ignored:
+        assert _dockerignore_ignored(path, patterns), path
+    # Source files that ship must stay in-context.
+    for path in ("engine/config.py", "delivery/server.py", "scripts/review.py", "index.html"):
+        assert not _dockerignore_ignored(path, patterns), path
+
+
 def test_both_loopback_curls_bypass_proxy():
     """Regression #701 (+ #531 follow-up): both loopback curl probes —
     the Dockerfile HEALTHCHECK and the entrypoint's readiness wait —
