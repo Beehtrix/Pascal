@@ -694,3 +694,27 @@ def test_submit_202_without_batch_id_refuses_and_keeps_claim(tmp_path, monkeypat
     with pytest.raises(batch.BatchError, match="refusing to resubmit"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert len([c for c in fake.calls if c[0] == "POST"]) == 1
+
+
+def test_batch_call_rejects_string_provider_only(tmp_path, monkeypatch):
+    """Regression #865: provider_only="StreamLake" built the
+    payload pin char-by-char (['S','t','r',...]) — a string where
+    a sequence-of-strings is annotated must raise TypeError
+    before any submit; a real list still submits the pin intact
+    (control). (Mutation-verified: dropping the guard re-fails
+    this test with the char-split pin; nothing is submitted.)"""
+    import os
+
+    os.chdir(tmp_path)
+    fake = _install(monkeypatch, [_submitted(), _completed("k1")])
+    with pytest.raises(TypeError, match="provider_only"):
+        batch.call(OR, KEY, "model-x", "k1",
+                   {"messages": []}, provider_only="StreamLake", wait_s=1)
+    assert fake.calls == []  # nothing submitted
+    # Control: a real list pin submits verbatim.
+    fake2 = _install(monkeypatch, [_submitted(), _completed("k2")])
+    out = batch.call(OR, KEY, "model-x", "k2",
+                     {"messages": []}, provider_only=["StreamLake"], wait_s=1)
+    assert out == "batch-answer"
+    assert fake2.calls[0][2]["provider"] == {
+        "only": ["StreamLake"], "allow_fallbacks": False}

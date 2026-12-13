@@ -1705,6 +1705,47 @@ def test_upper_charge_rejects_out_of_bounds_usage():
     assert bounds.upper_charge(0, 0) == Decimal("0.000000")
 
 
+def test_endpoint_candidates_rejects_string_allowed_providers():
+    """Regression #865: allowed_providers="StreamLake" iterated
+    char-by-char into the approved set {'s','t','r',...} — no
+    slug matched, the legacy pin became None, and the call went
+    unpinned to any provider (allowlist fail-open). A str/bytes
+    where a sequence-of-strings is annotated must raise TypeError
+    before iteration; tuples/lists/sets/None keep working.
+    (Mutation-verified: dropping the guard re-fails this test.)"""
+    eps = [
+        _ep("StreamLake", "0.000001", "0.000001"),
+        _ep("Other", "0.000002", "0.000002"),
+    ]
+    for bad in ("StreamLake", b"StreamLake"):
+        with pytest.raises(TypeError, match="allowed_providers"):
+            providers._endpoint_candidates(eps, None, bad)
+    # Controls: real sequences restrict; empty/None unrestricted.
+    assert providers._endpoint_candidates(eps, None, ("StreamLake",)) == [
+        (1e-06, None, None, "StreamLake")
+    ]
+    assert providers._endpoint_candidates(eps, None, ["Other"]) == [
+        (2e-06, None, None, "Other")
+    ]
+    assert len(providers._endpoint_candidates(eps, None, ())) == 2
+    assert len(providers._endpoint_candidates(eps, None, None)) == 2
+
+
+def test_provider_cost_bounds_rejects_string_allowed_providers():
+    """Regression #865 (bounds site): provider_cost_bounds built
+    its approved set char-by-char from a string allowlist, so a
+    pinned slug never matched the char set and raised the wrong
+    error (or, with approved empty, skipped the check). Strings
+    raise TypeError before iteration. (Mutation-verified:
+    dropping the guard re-fails this test.)"""
+    for bad in ("StreamLake", b"StreamLake"):
+        with pytest.raises(TypeError, match="allowed_providers"):
+            providers.provider_cost_bounds(
+                "https://openrouter.ai/api/v1", "m", "StreamLake", "k",
+                allowed_providers=bad,
+            )
+
+
 def test_canonical_model_slug_returns_stripped_slug(monkeypatch):
     """Regression #863: canonical_model_slug returned a
     whitespace-padded canonical slug verbatim, so a clean

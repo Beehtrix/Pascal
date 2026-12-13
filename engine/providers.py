@@ -671,6 +671,18 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
     return chars // _CHARS_PER_TOKEN
 
 
+def _check_provider_sequence(value, name: str) -> None:
+    """Reject str/bytes where a sequence of provider slugs is
+    annotated (#865): iterating a string yields its characters,
+    silently degrading an allowlist into a char set (fail-open
+    pin) or a batch pin into single letters. Real sequences
+    (list/tuple/set) and None pass through untouched."""
+    if isinstance(value, (str, bytes)):
+        raise TypeError(
+            f"{name} must be a sequence of provider slugs, not a string"
+        )
+
+
 def _endpoint_candidates(endpoints, est_prompt_tokens: int | None = None,
                          allowed_providers=()
                          ) -> list[tuple[float, float | None, float | None, str]]:
@@ -692,6 +704,7 @@ def _endpoint_candidates(endpoints, est_prompt_tokens: int | None = None,
     slug (#452). Latency/throughput for tie-breaking come from the
     best row at that worst rate (fastest wins — ``_speed_key``).
     """
+    _check_provider_sequence(allowed_providers, "allowed_providers")
     approved = None
     if allowed_providers:
         approved = {
@@ -903,6 +916,7 @@ def provider_cost_bounds(
         raise UnpriceableRoute("route has no supported pricing catalog")
     if not isinstance(provider_slug, str) or not provider_slug.strip():
         raise UnpriceableRoute("route is not pinned to one provider")
+    _check_provider_sequence(allowed_providers, "allowed_providers")
     approved = {
         str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
     }
