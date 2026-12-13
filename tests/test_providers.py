@@ -867,6 +867,27 @@ def test_cost_bound_served_model_names_cover_the_free_tier_variant(monkeypatch):
 
     assert bounds.served_model_names == ("minimax/m3.1-flash-20261019:free",)
 
+def test_served_model_name_without_delimiter_contributes_no_name():
+    """#903: an endpoint whose catalog name has no " | " delimiter is
+    malformed — it contributes no served model name instead of crashing
+    the split in _served_model_name (one bad catalog row must not wedge
+    provider_cost_bounds)."""
+    assert providers._served_model_name({"name": "plainname"}) is None
+    assert providers._served_model_name({"name": "Provider|model-x"}) is None
+    assert providers._served_model_name({"name": ""}) is None
+    assert providers._served_model_name({"name": None}) is None
+    assert providers._served_model_name({"name": 5}) is None
+    assert providers._served_model_name({}) is None
+    assert providers._served_model_name({"name": "trail | "}) is None
+    # Controls: a delimited name yields the served model verbatim.
+    assert providers._served_model_name(
+        {"name": "Provider | model-x"}) == "model-x"
+    assert providers._served_model_name(
+        {"name": "Provider | m | extra"}) == "m | extra"
+    assert providers._served_model_name(
+        {"name": "Minimax | minimax/m3.1-flash-20261019:free"}
+    ) == "minimax/m3.1-flash-20261019:free"
+
 
 @pytest.mark.parametrize(
     "endpoint",
@@ -899,6 +920,45 @@ def test_cost_bound_requires_an_advertised_output_limit_parameter(monkeypatch):
         providers.provider_cost_bounds(
             "https://openrouter.ai/api/v1", "m/x", "Pinned", "k"
         )
+
+
+def test_cost_bound_refuses_endpoint_without_supported_parameter_list(monkeypatch):
+    """#902: an eligible endpoint whose supported_parameters is missing or
+    not a list of strings has no sound completion-limit list —
+    provider_cost_bounds refuses it as UnpriceableRoute instead of
+    crashing on set(supported) and escaping the route fallback loop."""
+    def endpoint_with(supported):
+        endpoint = _ep(
+            "Pinned", "0.000001", "0.000002", context_length=4000,
+            supported_parameters=supported)
+        if supported is _MISSING:
+            del endpoint["supported_parameters"]
+        return endpoint
+
+    class _Missing:
+        pass
+
+    _MISSING = _Missing()
+    for supported in (_MISSING, None, "max_completion_tokens",
+                      ("max_completion_tokens",), [5],
+                      ["max_completion_tokens", None]):
+        monkeypatch.setattr(
+            providers, "fetch_endpoints",
+            lambda *a, e=endpoint_with(supported): [e])
+        with pytest.raises(
+                providers.UnpriceableRoute,
+                match="no supported-parameter list"):
+            providers._catalog_cache.clear()
+            providers.provider_cost_bounds(
+                "https://openrouter.ai/api/v1", "m/x", "Pinned", "k")
+    # Control: a proper list prices and names its limit parameter.
+    monkeypatch.setattr(
+        providers, "fetch_endpoints",
+        lambda *a: [endpoint_with(["max_completion_tokens"])])
+    providers._catalog_cache.clear()
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k")
+    assert bounds.completion_limit_parameter == "max_completion_tokens"
 
 
 def test_cost_bound_uses_a_supported_token_limit_alias(monkeypatch):
@@ -1524,3 +1584,24 @@ def test_serialized_prompt_bound_rejects_empty_messages():
     # Control: non-empty messages bound.
     assert _serialized_prompt_bound(
         [{"role": "user", "content": "hi"}], "test-route") == 4256
+
+
+def test_upper_charge_rejects_out_of_bounds_usage():
+    """#905: upper_charge's bounds guard refuses usage outside the
+    priced route (over max_prompt_tokens, negative, bool, or non-int
+    tokens) instead of pricing it."""
+    from engine.providers import ProviderCostBounds
+
+    bounds = ProviderCostBounds(
+        Decimal("0.001"), Decimal("0.002"), 1000,
+        price_policy_id="test:p", quantization="not-reported")
+    for prompt_tokens, completion_tokens in (
+        (2000, 10), (1001, 0), (-1, 0), (0, -1),
+        (True, 0), (0, True), (2.5, 0), (0, 2.5),
+        ("100", 0), (0, "100"), (None, 0), (0, None),
+    ):
+        with pytest.raises(ValueError, match="outside the priced route bounds"):
+            bounds.upper_charge(prompt_tokens, completion_tokens)
+    # Controls: in-bounds usage prices at the route rates.
+    assert bounds.upper_charge(1000, 10) == Decimal("1.020000")
+    assert bounds.upper_charge(0, 0) == Decimal("0.000000")

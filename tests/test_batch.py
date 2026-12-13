@@ -436,6 +436,23 @@ def test_per_request_error_clears_claim(tmp_path, monkeypatch):
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_completed_result_with_empty_choices_clears_claim(tmp_path, monkeypatch):
+    """#901: our completed result with choices=[] ran and failed — the
+    empty-choices guard raises BatchRequestError so call() clears the
+    claim for one retry instead of stranding it behind an IndexError
+    that escapes _extract (call catches only BatchRequestError)."""
+    monkeypatch.chdir(tmp_path)
+    _install(monkeypatch, [
+        _submitted("b-8"),
+        (200, {"data": {"status": "completed", "results": [{
+            "custom_id": KEY, "error": None,
+            "response": {"status_code": 200, "body": {"choices": []}}}]}}),
+    ])
+    with pytest.raises(batch.BatchRequestError, match="no choices"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
 def test_completed_batch_missing_result_keeps_claim(tmp_path, monkeypatch):
     """A completed batch with no result for us is a state that must not
     trigger a resubmit — the batch billed."""
