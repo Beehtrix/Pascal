@@ -659,3 +659,68 @@ def test_set_env_model_refuses_model_with_line_breaks_or_quotes(tmp_path):
     assert env_path.read_text() == (
         "REVIEW_MODEL=gpt-6-luna\nREVIEW_API_KEY=real-key\n"
     )
+
+
+def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
+    """Regression #869: the 10s socket timeout is per-recv, so a
+    client dripping bytes inside an unfinished request line /
+    headers held one of the 32 unauthenticated slots forever
+    (handlers aren't even invoked until headers complete, so a
+    body-read deadline would not cover this phase). A total
+    pre-dispatch deadline now closes such a connection even
+    while bytes are still arriving; a fast complete request
+    still works (controls)."""
+    import time
+
+    import delivery.server as server_mod
+
+    monkeypatch.setattr(server_mod, "_HEADER_DEADLINE_S", 1.0)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        # Slow drip inside an unfinished header: 1 byte every 0.4s.
+        # Without the total deadline the per-recv timeout never
+        # fires and the slot is held indefinitely.
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(b"POST /github/webhook HTTP/1.1\r\nHost: 127.0.0")
+            sock.settimeout(1)
+            start = time.monotonic()
+            closed = False
+            drip = b".1\r\nX-GitHub-Event: pull\r\n"
+            idx = 0
+            while time.monotonic() - start < 8:
+                try:
+                    chunk = sock.recv(4096)
+                except socket.timeout:
+                    continue
+                except (ConnectionResetError, BrokenPipeError):
+                    closed = True
+                    break
+                if chunk == b"":
+                    closed = True
+                    break
+                if idx < len(drip):
+                    try:
+                        sock.sendall(drip[idx:idx + 1])
+                    except (ConnectionResetError, BrokenPipeError):
+                        closed = True
+                        break
+                    idx += 1
+                    time.sleep(0.4)
+            elapsed = time.monotonic() - start
+        assert closed, "slow-drip connection was never closed by the server"
+        # Closed at ~the deadline (1s), far inside the 8s drip window.
+        assert elapsed < 6, elapsed
+        assert store.claim_next(worker_id="w") is None  # nothing enqueued
+
+        # Control: a fast, complete request still works end to end.
+        headers, body = _request()
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_port
+        )
+        connection.request("POST", "/github/webhook", body=body, headers=headers)
+        response = connection.getresponse()
+        assert response.status == 202, response.read()
+        connection.close()
+    finally:
+        server.server_close()
