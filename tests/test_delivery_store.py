@@ -2260,3 +2260,24 @@ def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
     # Valid control: a real int/float lease still renews (False: the job
     # was never claimed, so no live lease row matches).
     assert store.renew_lease(job.job_id, "tok", now=100.0, lease_seconds=60.0) is False
+
+
+def test_normalize_detail_keys_shared_tuple_dag_is_linear():
+    """#1249: tuple arm had no memo, so shared tuples expanded 2**depth
+    under BEGIN IMMEDIATE; cyclic list->tuple->list must stay a cycle."""
+    import time
+    from delivery.store import _normalize_detail_keys
+    shared = (1, 2)
+    nested = shared
+    for _ in range(22):
+        nested = (nested, nested)
+    start = time.monotonic()
+    out = _normalize_detail_keys({"x": nested})
+    assert time.monotonic() - start < 1.0
+    # Shared structure is one object, not rebuilt copies.
+    assert out["x"][0] is out["x"][1]
+    cyc = []
+    tup = (cyc,)
+    cyc.append(tup)
+    out2 = _normalize_detail_keys({"x": tup})
+    assert out2["x"][0][0] is out2["x"]

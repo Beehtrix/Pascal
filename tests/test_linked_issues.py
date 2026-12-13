@@ -160,6 +160,17 @@ def test_fetch_linked_issues_deadline_returns_partial_results(monkeypatch):
     assert elapsed < 1.5, f"hung issue blocked the fetch for {elapsed:.2f}s"
 
 
+def test_fetch_linked_issues_validates_and_dedupes_numbers():
+    """#1251: bools/floats/duplicates must not reach get_issue or
+    triple-charge the total budget."""
+    calls = []
+    class Gh:
+        def get_issue(self, repo, number, installation_id):
+            calls.append(number)
+            return {"number": number, "title": "t", "body": "b"}
+    out = fetch_linked_issues(Gh(), "o/r", [True, 1.0, 2, 2, 0, -3, "3", 3], 1)
+    assert [e["number"] for e in out] == [2, 3]
+    assert sorted(calls) == [2, 3]
 def test_parse_linked_issue_numbers_huge_ref_never_raises():
     """Regression #1238: a >4300-digit reference raised ValueError
     from int() (Python's int-string limit), escaping the worker's
