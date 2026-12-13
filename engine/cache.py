@@ -39,7 +39,7 @@ def _env_positive_int(name: str, default: int) -> int:
 def cache_dir() -> Path:
     # expanduser (#583): REVIEW_CACHE_DIR=~/... must not create a
     # literal ./~/ cache in the cwd.
-    return Path(os.environ.get("REVIEW_CACHE_DIR") or "data/cache").expanduser()
+    return Path((os.environ.get("REVIEW_CACHE_DIR") or "").strip() or "data/cache").expanduser()
 
 
 def max_cache_files() -> int:

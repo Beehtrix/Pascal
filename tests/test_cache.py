@@ -12,6 +12,16 @@ def _write_file(directory, name, mtime):
     return path
 
 
+def test_cache_dir_whitespace_only_defaults(tmp_path, monkeypatch):
+    """Regression #978: REVIEW_CACHE_DIR=" " must default, not create " /"."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", "   ")
+    assert cache.cache_dir() == __import__('pathlib').Path("data/cache")
+    monkeypatch.setenv("REVIEW_CACHE_DIR", "  data/x  ")
+    assert cache.cache_dir() == __import__('pathlib').Path("data/x")
+    monkeypatch.setenv("REVIEW_CACHE_DIR", "")
+    assert cache.cache_dir() == __import__('pathlib').Path("data/cache")
+
+
 def test_prune_deletes_aged_and_overflow_oldest(tmp_path):
     now = 1_000_000.0
     fresh = _write_file(tmp_path, "fresh.json", now)
