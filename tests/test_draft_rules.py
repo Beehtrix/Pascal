@@ -67,20 +67,43 @@ def test_finding_clusters_threshold_and_repo_filter(tmp_path):
     assert store.finding_clusters(repo="other/repo", min_occurrences=1) == []
 
 
-def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
-    db_path = _seed(tmp_path)
-    out_dir = tmp_path / "drafts"
-    rc = draft_rules.main([
-        "--db", str(db_path), "--repo", "owner/repo", "--out-dir", str(out_dir),
-    ])
-    assert rc == 0
-    files = sorted(out_dir.glob("*.md"))
-    assert len(files) == 1
-    text = files[0].read_text()
-    assert 'paths: ["src/a.py"]' in text
-    assert "severity: major" in text
-    assert "Never auto-enabled" in text
-    assert str(files[0]) in capsys.readouterr().out
+def test_finding_clusters_parse_multiline_titles(tmp_path):
+    """Regression #991: titles spanning lines must cluster; ]/** inside
+    the title must not truncate it. (A ] inside the *category* is no
+    longer seeded here: the reader cannot distinguish it from a ] in
+    the title, so that half is fixed at the emitter — see
+    test_build_inline_comments_strips_bracket_from_category.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    bodies = [
+        # multiline title (#991 core)
+        "**[major/correctness] Title\nspanning lines**\n\nbody",
+        "**[major/correctness] Title\nspanning lines**\n\nbody",
+        # ] inside the title must not truncate it
+        "**[major/correctness] Guard items[0] access**\n\nbody",
+        "**[major/correctness] Guard items[0] access**\n\nbody",
+        # ** inside the title must not truncate it
+        "**[major/correctness] Forwarding **kwargs drops timeout**\n\nbody",
+        "**[major/correctness] Forwarding **kwargs drops timeout**\n\nbody",
+        # ** later in the body must not be taken as the title close
+        "**[major/correctness] Missing null check**\n\nSee arr[0] and **this**",
+        "**[major/correctness] Missing null check**\n\nSee arr[0] and **this**",
+    ]
+    comments = [
+        {"path": "src/a.py", "line": i + 1, "body": body}
+        for i, body in enumerate(bodies)
+    ]
+    _posted_result(store, delivery="m1", head="d" * 40, comments=comments)
+    db_path = tmp_path / "delivery.sqlite3"
+    clusters = DeliveryStore(db_path, read_only=True).finding_clusters(
+        repo="owner/repo", min_occurrences=2)
+    by_title = {c["title"]: c for c in clusters}
+    assert set(by_title) == {
+        "Title\nspanning lines",
+        "Guard items[0] access",
+        "Forwarding **kwargs drops timeout",
+        "Missing null check",
+    }
+    assert all(c["occurrences"] == 2 for c in clusters)
 
 
 def test_finding_clusters_rejects_bool_and_negative_lines(tmp_path):
@@ -101,6 +124,22 @@ def test_finding_clusters_rejects_bool_and_negative_lines(tmp_path):
     assert clusters["src/bool.py"]["last_line"] in (0, 44)
     assert clusters["src/bool.py"]["last_line"] is not True
     assert clusters["src/neg.py"]["last_line"] == 7
+
+
+def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
+    db_path = _seed(tmp_path)
+    out_dir = tmp_path / "drafts"
+    rc = draft_rules.main([
+        "--db", str(db_path), "--repo", "owner/repo", "--out-dir", str(out_dir),
+    ])
+    assert rc == 0
+    files = sorted(out_dir.glob("*.md"))
+    assert len(files) == 1
+    text = files[0].read_text()
+    assert 'paths: ["src/a.py"]' in text
+    assert "severity: major" in text
+    assert "Never auto-enabled" in text
+    assert str(files[0]) in capsys.readouterr().out
 
 
 def test_draft_rules_cli_limit_truncation_is_reported(tmp_path, capsys):

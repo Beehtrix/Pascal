@@ -71,7 +71,10 @@ def _loads_spend_details(raw) -> dict:
     with well-formed JSON."""
     try:
         parsed = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
+        # RecursionError (#1245): json.loads on deeply-nested JSON
+        # raises it (a RuntimeError, not a ValueError) — same tolerant
+        # {} here so one pathological row cannot wedge spend reads.
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -2599,7 +2602,9 @@ class DeliveryStore:
         if repo is not None:
             self._validate_command(repo)
         title_re = re.compile(
-            r"^\*\*\[(blocker|major|minor|nit)/[^\]]*\]\s*(.*?)\*\*\s*$"
+            r"^\*\*\[(blocker|major|minor|nit)/[^\]]*\][^\S\n]*"
+            r"((?:(?!\n\s*\n).)*?)\*\*[^\S\n]*(?=\n|\Z)",
+            re.DOTALL,
         )
         with closing(self._connect()) as conn:
             rows = conn.execute(
@@ -2626,8 +2631,17 @@ class DeliveryStore:
                 body = comment.get("body")
                 if not isinstance(path, str) or not path or not isinstance(body, str):
                     continue
-                first_line = body.splitlines()[0] if body else ""
-                match = title_re.match(first_line)
+                # Shared finding-line parse (#991): don't split on the
+                # first line (titles may contain newlines/form-feeds
+                # before the closing **). The category is read up to the
+                # first ] and the closing ** must end the title block
+                # (next line is blank or end-of-text, with only inline
+                # whitespace allowed after **), so a ] or ** inside the
+                # title itself does not truncate it. A ] *inside* the
+                # category is unrecoverable for the reader — that half
+                # is fixed at the emitter (#991/#212): build_inline_comments
+                # strips ] from the category it writes.
+                match = title_re.match(body)
                 if match is None:
                     continue
                 severity, title = match.group(1), match.group(2).strip()
