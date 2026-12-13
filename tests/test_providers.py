@@ -867,6 +867,27 @@ def test_cost_bound_served_model_names_cover_the_free_tier_variant(monkeypatch):
 
     assert bounds.served_model_names == ("minimax/m3.1-flash-20261019:free",)
 
+def test_served_model_name_without_delimiter_contributes_no_name():
+    """#903: an endpoint whose catalog name has no " | " delimiter is
+    malformed — it contributes no served model name instead of crashing
+    the split in _served_model_name (one bad catalog row must not wedge
+    provider_cost_bounds)."""
+    assert providers._served_model_name({"name": "plainname"}) is None
+    assert providers._served_model_name({"name": "Provider|model-x"}) is None
+    assert providers._served_model_name({"name": ""}) is None
+    assert providers._served_model_name({"name": None}) is None
+    assert providers._served_model_name({"name": 5}) is None
+    assert providers._served_model_name({}) is None
+    assert providers._served_model_name({"name": "trail | "}) is None
+    # Controls: a delimited name yields the served model verbatim.
+    assert providers._served_model_name(
+        {"name": "Provider | model-x"}) == "model-x"
+    assert providers._served_model_name(
+        {"name": "Provider | m | extra"}) == "m | extra"
+    assert providers._served_model_name(
+        {"name": "Minimax | minimax/m3.1-flash-20261019:free"}
+    ) == "minimax/m3.1-flash-20261019:free"
+
 
 @pytest.mark.parametrize(
     "endpoint",
