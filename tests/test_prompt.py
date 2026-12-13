@@ -646,3 +646,33 @@ def test_memory_payload_drops_negative_counts():
         assert _memory_payload([bad]) == []
     # Zero counts are valid controls.
     assert _memory_payload([dict(good, positive=0, negative=0)])[0]["positive"] == 0
+
+
+def test_payload_helpers_reject_non_iterable_containers():
+    """Regression #868: _linked_issues_payload, _memory_payload
+    and _contracts_payload guarded only `if not x: return []`
+    then iterated — a truthy non-iterable container (123, True)
+    raised TypeError out of build_messages*, killing the review
+    (reachable via the JSONL PR-record path). The container
+    itself must be type-checked: non-list/tuple -> [], matching
+    the entry-level guards already present. (Mutation-verified:
+    dropping any one guard re-raises for that helper.)"""
+    from engine.prompt import (
+        _contracts_payload,
+        _linked_issues_payload,
+        _memory_payload,
+    )
+
+    bad_containers = (123, True, 1.5, object())
+    for bad in bad_containers:
+        assert _linked_issues_payload(bad) == [], bad
+        assert _memory_payload(bad) == [], bad
+        assert _contracts_payload(bad) == [], bad
+    # Controls: absent/empty still [], a valid list still parses.
+    for helper in (_linked_issues_payload, _memory_payload, _contracts_payload):
+        assert helper(None) == []
+        assert helper([]) == []
+        assert helper(()) == []
+    assert _linked_issues_payload(
+        [{"number": 1, "title": "t", "body": "b"}]
+    ) == [{"number": 1, "title": "t", "body": "b"}]
