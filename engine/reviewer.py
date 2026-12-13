@@ -100,9 +100,12 @@ def _builder_parser(prompt_version: str):
     return build_messages, "v8"  # v8 parser tolerates findings without quotes
 
 
-def _parse_versioned(kind: str, text: str, pr: dict) -> list[dict]:
+def _parse_versioned(kind: str, text: str, pr: dict, files_override=None) -> list[dict]:
+    # files_override scopes the evidence-quote source to one batch
+    # (#944): parse against the batch's own files, not the whole PR.
+    parse_pr = {**pr, "files": files_override} if files_override is not None else pr
     if kind == "v7":
-        return parse_findings_v7(text, pr)
+        return parse_findings_v7(text, parse_pr)
     if kind == "v15":
         summary, findings, extras = parse_review_v15(text, pr)
         if summary and not pr.get("summary"):
@@ -111,7 +114,7 @@ def _parse_versioned(kind: str, text: str, pr: dict) -> list[dict]:
             if key in extras and key not in pr:
                 pr[key] = extras[key]
         return findings
-    return parse_findings_v8(text, pr)
+    return parse_findings_v8(text, parse_pr)
 
 
 def _review_files_batch(pr: dict, files: list[dict], settings: Settings, *, budget=None) -> list[Comment]:
@@ -121,7 +124,11 @@ def _review_files_batch(pr: dict, files: list[dict], settings: Settings, *, budg
     messages = build(pr.get("title", ""), pr.get("body") or "", files, rules=pr.get("rules"), linked_issues=pr.get("linked_issues"), memory=pr.get("feedback_memory"), contracts=pr.get("contracts"))
     kwargs = {"budget": budget} if budget is not None else {}
     text = chat(messages, settings, prompt_version, **kwargs)
-    comments = [c for c in (to_comment(d) for d in _parse_versioned(kind, text, pr)) if c is not None]
+    # Parse against the batch's own files (#944): the gate below already
+    # scopes to the batch, but the parse used the full pr — re-joining
+    # and scanning the entire PR source for every batch (quadratic),
+    # and on v7 accepting evidence quotes from outside the batch (#404).
+    comments = [c for c in (to_comment(d) for d in _parse_versioned(kind, text, pr, files_override=files)) if c is not None]
     comments, _ = filter_added_line_comments(comments, [f for f in files if f.get("patch")])
     comments = apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds, max_comments=getattr(settings, "max_comments", None))
     return sorted(comments, key=lambda c: c.sort_key())
