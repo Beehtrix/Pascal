@@ -1811,6 +1811,45 @@ def test_worker_renews_lease_during_long_review(tmp_path, monkeypatch):
     assert store.renewals >= 1
 
 
+def test_lease_renewal_retries_next_tick_after_transient_failure(tmp_path, monkeypatch):
+    """Regression #979: failure retries on next slice, not full interval."""
+    import threading
+    import time as _time
+    import types as _types
+    import delivery.worker as worker_mod
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    attempt_times = []
+    calls = {"n": 0}
+    def flaky_renew(job_id, lease_token, **kw):
+        calls["n"] += 1
+        attempt_times.append(_time.monotonic())
+        if calls["n"] <= 2:
+            raise RuntimeError("database is locked")
+        return True
+    store.renew_lease = flaky_renew
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, lease_seconds=1.2,
+    )
+    # interval = 0.4s; slice = min(0.4, _HEARTBEAT_REFRESH_S=30) = 0.4.
+    # Shrink heartbeat slice so retries distinguishable from interval.
+    monkeypatch.setattr(worker_mod, "_HEARTBEAT_REFRESH_S", 0.05)
+    claim = _types.SimpleNamespace(job_id="job-x", lease_token="tok")
+    stop = threading.Event()
+    thread = threading.Thread(target=worker._renew_lease_loop, args=(claim, stop), daemon=True)
+    thread.start()
+    # Wait until 3rd attempt (2 failures + success) lands
+    deadline = _time.monotonic() + 5
+    while calls["n"] < 3 and _time.monotonic() < deadline:
+        _time.sleep(0.02)
+    stop.set()
+    thread.join(timeout=5)
+    assert calls["n"] >= 3
+    # Retry gaps: with fix next_renewal = now+slice(0.05) -> gap1, gap2 << interval(0.4)
+    gaps = [attempt_times[i+1]-attempt_times[i] for i in range(len(attempt_times)-1)]
+    assert gaps and max(gaps[:2]) < 0.35, gaps
+
+
 def test_lease_renewal_loop_stops_at_max_total_age(tmp_path, monkeypatch):
     """Regression #67 review: hung reviews must let the lease expire."""
     import threading

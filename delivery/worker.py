@@ -515,7 +515,6 @@ class DeliveryWorker:
             self._record_heartbeat(worker_id, time.time())
             if time.monotonic() < next_renewal:
                 continue
-            next_renewal = time.monotonic() + interval
             if time.monotonic() >= deadline:
                 logger.warning(
                     "lease renewal giving up for job %s after max lease age; "
@@ -529,6 +528,10 @@ class DeliveryWorker:
                     lease_seconds=self.lease_seconds,
                 )
             except Exception as exc:  # noqa: BLE001 — retry next tick
+                # Retry on the next heartbeat slice, not a full
+                # interval later (#979): two transient failures must
+                # not guarantee lease loss at default settings.
+                next_renewal = time.monotonic() + slice_s
                 consecutive_failures += 1
                 if consecutive_failures >= 3:
                     # Persistent (not transient) failure: the lease will
@@ -545,6 +548,7 @@ class DeliveryWorker:
                     )
                 continue
             consecutive_failures = 0
+            next_renewal = time.monotonic() + interval
             if not renewed:
                 logger.warning("lease renewal lost for job %s", claim.job_id)
                 return
