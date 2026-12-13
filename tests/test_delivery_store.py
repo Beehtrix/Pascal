@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import json
 import sqlite3
-import sys
 
 import pytest
 
@@ -1833,32 +1833,35 @@ def test_save_review_result_wraps_serialization_errors_as_value_error(tmp_path):
     for i, bad in enumerate(bad_results):
         with pytest.raises(ValueError):
             store.save_review_result(job.job_id, f"marker-856-{i}", bad)
-    # Deep nesting: a fixed 3000-deep structure did NOT raise in
-    # CI (effective recursion budget there exceeds it), so pin
-    # against the live stack instead: temporarily cap the
-    # recursion limit just above the current depth and encode a
-    # 500-deep structure — deterministically RecursionError in
-    # any environment (2000 levels >> 100 headroom), which must
-    # surface as ValueError.
-    stack_depth = 0
-    frame = sys._getframe()
-    while frame is not None:
-        stack_depth += 1
-        frame = frame.f_back
-    old_limit = sys.getrecursionlimit()
-    sys.setrecursionlimit(stack_depth + 100)
-    try:
-        deep = {}
-        cursor = deep
-        for _ in range(2000):
+    # Deep nesting: a 2000-deep structure must surface RecursionError
+    # as ValueError. The depth is calibrated against the LIVE
+    # recursion limit via a local round-trip (depth at which a bare
+    # json.dumps of the same structure raises RecursionError), so the
+    # leg is deterministic in any environment: capped-limit tricks do
+    # not work because the CPython 3.12 C encoder ignores
+    # sys.setrecursionlimit (probed: depth-150 under limit=120 encodes
+    # fine), and a fixed extreme depth did not raise in CI either.
+    def _raises_recursion(depth):
+        probe = {}
+        cursor = probe
+        for _ in range(depth):
             cursor["n"] = {}
             cursor = cursor["n"]
-        with pytest.raises(ValueError):
-            store.save_review_result(
-                job.job_id, "marker-856-deep", {"v": deep}
-            )
-    finally:
-        sys.setrecursionlimit(old_limit)
+        try:
+            json.dumps({"v": probe}, sort_keys=True, allow_nan=False)
+        except RecursionError:
+            return True
+        return False
+    deep_depth = 50
+    while not _raises_recursion(deep_depth):
+        deep_depth *= 2
+    probe = {}
+    cursor = probe
+    for _ in range(deep_depth):
+        cursor["n"] = {}
+        cursor = cursor["n"]
+    with pytest.raises(ValueError):
+        store.save_review_result(job.job_id, "marker-856-deep", {"v": probe})
     # Circular references already raised ValueError (control).
     circular = {}
     circular["self"] = circular
