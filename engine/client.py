@@ -1056,7 +1056,21 @@ def _journalled_served_model_names(
     if isinstance(names, list) and all(isinstance(n, str) for n in names):
         return tuple(names)
     slug = providers.canonical_model_slug(base_url, requested_model, api_key)
-    return (slug,) if slug else ()
+    if not slug:
+        return ()
+    names_out = [slug]
+    # #1006: for a variant request (`:free`) the live canonical_slug
+    # drops the suffix the served model carries, so accept both the
+    # suffixed and unsuffixed forms (and vice versa if the canonical
+    # already carries the requested variant suffix).
+    if ":" in requested_model:
+        variant = requested_model.rsplit(":", 1)[1]
+        if variant:
+            suffix = f":{variant}"
+            alt = slug.removesuffix(suffix) if slug.endswith(suffix) else slug + suffix
+            if alt != slug:
+                names_out.append(alt)
+    return tuple(names_out)
 
 
 def _recover_budgeted_response(
