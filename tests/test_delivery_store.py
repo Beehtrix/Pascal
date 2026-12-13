@@ -1741,6 +1741,78 @@ def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     assert store.get_review_result(ready_job.job_id)["state"] == "blocked"
 
 
+def test_claim_next_rejects_non_list_dead_lettered_up_front(tmp_path):
+    """Regression #857 (follow-up to #401): a tuple/dict/str/int
+    dead_lettered out-param crashed with AttributeError on
+    .append mid-transaction, rolling back the dead-letter so
+    every later claim re-selected the exhausted job and crashed
+    again — the queue wedged. A non-list (non-None) dead_lettered
+    is now rejected with ValueError before any transaction, and
+    the exhausted job is untouched; a real list still dead-
+    letters (control via the sibling tests).
+    (Mutation-verified: dropping the validation re-raises
+    AttributeError and leaves the job processing.)"""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    for t in (100.0, 101.0, 102.0):
+        assert store.claim_next(
+            worker_id="w", now=t, lease_seconds=0.1, max_attempts=3,
+        ) is not None
+    for bad in ((), "x", 5, {"a": 1}):
+        with pytest.raises(ValueError, match="dead_lettered"):
+            store.claim_next(
+                worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
+                dead_lettered=bad,
+            )
+    with sqlite3.connect(path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "processing"  # untouched: no partial dead-letter
+    # Control: a real list dead-letters normally afterwards.
+    out = []
+    assert store.claim_next(
+        worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
+        dead_lettered=out,
+    ) is None
+    assert [d.job_id for d in out] == [job.job_id]
+
+
+def test_webhook_deliveries_received_at_index_covers_prune(tmp_path):
+    """Regression #858: the retention sweep DELETE full-scanned
+    webhook_deliveries (no received_at index existed; only the PK
+    autoindex), so sweep cost grew with total deliveries ever
+    received. The schema now carries
+    idx_webhook_deliveries_received(received_at) — created at
+    init for fresh AND existing DBs (CREATE INDEX IF NOT EXISTS
+    in _SCHEMA) — and the prune DELETE plans as a SEARCH on it.
+    (Mutation-verified: dropping the index line turns the plan
+    back into a SCAN and fails this test.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = sqlite3.connect(store.path)
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_webhook_deliveries_received'"
+        ).fetchone()
+        assert row is not None
+        assert "received_at" in row[0]
+        plan = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM webhook_deliveries "
+                "WHERE received_at < 1700000000.0 AND job_id IN "
+                "(SELECT job_id FROM review_jobs "
+                "WHERE state IN ('complete', 'blocked', 'failed'))"
+            )
+        )
+    finally:
+        conn.close()
+    assert "SCAN webhook_deliveries" not in plan
+    assert "idx_webhook_deliveries_received" in plan
+
+
 def test_save_review_result_wraps_serialization_errors_as_value_error(tmp_path):
     """Regression #856: save_review_result validated only the
     top-level dict, then let json.dumps leak raw TypeError

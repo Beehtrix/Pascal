@@ -131,6 +131,11 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     job_id         TEXT NOT NULL REFERENCES review_jobs(job_id),
     received_at    REAL NOT NULL
 );
+-- Prune sweep range-searches received_at (#858); without this the
+-- DELETE full-scans all deliveries ever received. IF NOT EXISTS
+-- migrates existing DBs at init like the other indexes.
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received
+    ON webhook_deliveries(received_at);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
     ON review_jobs(state, lease_until, created_at);
 CREATE TABLE IF NOT EXISTS review_budgets (
@@ -856,6 +861,11 @@ class DeliveryStore:
             or max_attempts <= 0
         ):
             raise ValueError("max_attempts must be a positive integer")
+        # #857: validate the out-param up front — an append-less
+        # dead_lettered would raise AttributeError mid-transaction
+        # and roll back the dead-letter, wedging the queue.
+        if dead_lettered is not None and not isinstance(dead_lettered, list):
+            raise ValueError("dead_lettered must be a list or None")
         current = time.time() if now is None else _to_float(now)
         if (
             not _is_finite(current)

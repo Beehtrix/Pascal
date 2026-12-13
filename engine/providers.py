@@ -234,7 +234,9 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
         data = payload.get("data") if isinstance(payload, dict) else None
         canonical = data.get("canonical_slug") if isinstance(data, dict) else None
         if isinstance(canonical, str) and canonical.strip():
-            slug = canonical
+            # Strip so a padded slug still matches clean
+            # generation-record model names (#863).
+            slug = canonical.strip()
     except Exception as e:  # noqa: BLE001 — resolution is best-effort
         logger.warning("canonical slug lookup failed for %s (%s)", model, e)
     if slug is not None:
@@ -593,9 +595,21 @@ def check_rate(rate: float | None, max_rate: float | None) -> None:
 
     ``None`` on either side means "no price known" or "no cap set" —
     an unmeasurable price never blocks a call (see failure policy).
+
+    A non-finite side refuses (#861): NaN compares false against
+    everything, so a NaN rate would ride the RPC past the cap and
+    a NaN cap would silently disable the gate. Non-finite data
+    never wins a comparison — it is refused here, at the choke
+    point, rather than filtered at compare time.
     """
     if rate is None or max_rate is None:
         return
+    if not math.isfinite(rate):
+        raise OverBudgetError(
+            f"cheapest blended rate {rate!r} is not finite — refusing")
+    if not math.isfinite(max_rate):
+        raise OverBudgetError(
+            f"MAX_BLENDED_RATE cap {max_rate!r} is not finite — refusing")
     if rate > max_rate:
         raise OverBudgetError(
             f"cheapest blended rate ${rate * 1e6:.2f}/Mtok exceeds "
@@ -1223,8 +1237,11 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
             available = endpoints.get("available")
             if isinstance(available, list):
                 entries = [entry for entry in available if isinstance(entry, dict)]
+                # Normalize at extraction (#863): strip each name so
+                # live, journalled, and rebuilt facts are
+                # byte-identical (the journal rebuild strips too).
                 models = [
-                    entry["model"]
+                    entry["model"].strip()
                     for entry in entries
                     if isinstance(entry.get("model"), str) and entry["model"].strip()
                 ]
@@ -1235,7 +1252,7 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
                 # upstream that was merely available.
                 selected = next(
                     (
-                        entry["model"]
+                        entry["model"].strip()
                         for entry in entries
                         if entry.get("selected") is True
                         and isinstance(entry.get("model"), str)
