@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import sqlite3
+import sys
 
 import pytest
 
@@ -1744,28 +1745,48 @@ def test_save_review_result_wraps_serialization_errors_as_value_error(tmp_path):
     """Regression #856: save_review_result validated only the
     top-level dict, then let json.dumps leak raw TypeError
     (mixed int/str keys on sort, Decimal/set/object values)
-    and RecursionError (3000-deep nesting). The store contract
+    and RecursionError (deep nesting). The store contract
     is ValueError for malformed input: all unserializable
     results now raise ValueError and persist nothing.
     (Mutation-verified: unwrapping the dumps re-raises
     TypeError/RecursionError.)"""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _enqueue(store)
-    deep = {}
-    cursor = deep
-    for _ in range(3000):
-        cursor["n"] = {}
-        cursor = cursor["n"]
     bad_results = [
         {1: "a", "b": 2},                    # mixed keys: sort TypeError
         {"v": Decimal("1.0")},              # Decimal: not serializable
         {"v": {1, 2}},                      # set: not serializable
         {"v": object()},                    # object: not serializable
-        {"v": deep},                        # RecursionError on encode
     ]
     for i, bad in enumerate(bad_results):
         with pytest.raises(ValueError):
             store.save_review_result(job.job_id, f"marker-856-{i}", bad)
+    # Deep nesting: a fixed 3000-deep structure did NOT raise in
+    # CI (effective recursion budget there exceeds it), so pin
+    # against the live stack instead: temporarily cap the
+    # recursion limit just above the current depth and encode a
+    # 500-deep structure — deterministically RecursionError in
+    # any environment (2000 levels >> 100 headroom), which must
+    # surface as ValueError.
+    stack_depth = 0
+    frame = sys._getframe()
+    while frame is not None:
+        stack_depth += 1
+        frame = frame.f_back
+    old_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(stack_depth + 100)
+    try:
+        deep = {}
+        cursor = deep
+        for _ in range(2000):
+            cursor["n"] = {}
+            cursor = cursor["n"]
+        with pytest.raises(ValueError):
+            store.save_review_result(
+                job.job_id, "marker-856-deep", {"v": deep}
+            )
+    finally:
+        sys.setrecursionlimit(old_limit)
     # Circular references already raised ValueError (control).
     circular = {}
     circular["self"] = circular
