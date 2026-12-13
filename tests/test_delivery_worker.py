@@ -3182,6 +3182,76 @@ def test_repo_context_unusable_rows_do_not_starve_valid_files(tmp_path, monkeypa
     assert "context" not in files[-1]     # smallest patch beyond the cap
 
 
+def test_attestation_invalid_when_spend_blocked_by_breach(tmp_path):
+    """#921: a valid settled attempt does NOT attest valid spend when
+    a second attempt breached — spend_state.blocked forces invalid."""
+    from types import SimpleNamespace
+
+    from delivery.store import BudgetExceeded
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    claim = SimpleNamespace(
+        job_id=job.job_id, repo="owner/repo", number=17,
+        head_sha="a" * 40, prompt_version=PROMPT_VERSION,
+    )
+    det = {
+        "model": "model-x", "provider": "ProviderX", "prompt_tokens": 10,
+        "completion_tokens": 4, "max_prompt_tokens": 1000,
+        "max_completion_tokens": 100,
+        "completion_limit_parameter": "max_completion_tokens",
+        "attestation_valid": True,
+    }
+    store.reserve_attempt(job.job_id, "good", "0.001")
+    store.record_attempt_response(
+        job.job_id, "good", {"generation_id": "g1", "response_content": "[]"})
+    store.settle_attempt(job.job_id, "good", "0.0005",
+                         details=dict(det, actual_cost_usd="0.0005"))
+    # Control: settled-only spend attests valid.
+    assert worker._attestation(claim)["valid"] is True
+    assert store.spend_state(job.job_id)["blocked"] is False
+
+    store.reserve_attempt(job.job_id, "overrun", "0.001")
+    store.record_attempt_response(
+        job.job_id, "overrun", {"generation_id": "g2", "response_content": "[]"})
+    with pytest.raises(BudgetExceeded):
+        store.settle_attempt(job.job_id, "overrun", "0.002",
+                             details=dict(det, actual_cost_usd="0.002"))
+    assert store.spend_state(job.job_id)["blocked"] is True
+    assert worker._attestation(claim)["valid"] is False
+
+
+def test_valid_spend_attempt_rejects_blank_model():
+    """#923: the non-empty-model conjunct refuses a spend settled
+    with model='' (and non-string models) instead of validating it."""
+    from delivery.worker import _valid_spend_attempt
+
+    assert _valid_spend_attempt(_valid_attempt_details()) is True
+    assert _valid_spend_attempt(_valid_attempt_details(model="")) is False
+    assert _valid_spend_attempt(_valid_attempt_details(model=5)) is False
+    assert _valid_spend_attempt(_valid_attempt_details(model=None)) is False
+
+
+def test_valid_spend_attempt_rejects_invalid_attestation():
+    """#922: the attestation_valid conjunct refuses attempts whose own
+    details say attestation is invalid (or missing / truthy-non-True),
+    even when every other field is valid."""
+    from delivery.worker import _valid_spend_attempt
+
+    assert _valid_spend_attempt(_valid_attempt_details()) is True
+    assert _valid_spend_attempt(
+        _valid_attempt_details(attestation_valid=False)) is False
+    assert _valid_spend_attempt(
+        _valid_attempt_details(attestation_valid=1)) is False
+    assert _valid_spend_attempt(
+        _valid_attempt_details(attestation_valid=None)) is False
+
+
 def test_attestation_invalid_with_outstanding_reservation(tmp_path):
     """#920: a valid settled attempt does NOT attest valid spend while
     a second reservation is still unresolved (reserved_usd != 0)."""
@@ -3218,29 +3288,3 @@ def test_attestation_invalid_with_outstanding_reservation(tmp_path):
     assert store.spend_state(job.job_id)["reserved_usd"] == "0.001"
     assert store.spend_state(job.job_id)["blocked"] is False
     assert worker._attestation(claim)["valid"] is False
-
-
-def test_valid_spend_attempt_rejects_blank_model():
-    """#923: the non-empty-model conjunct refuses a spend settled
-    with model='' (and non-string models) instead of validating it."""
-    from delivery.worker import _valid_spend_attempt
-
-    assert _valid_spend_attempt(_valid_attempt_details()) is True
-    assert _valid_spend_attempt(_valid_attempt_details(model="")) is False
-    assert _valid_spend_attempt(_valid_attempt_details(model=5)) is False
-    assert _valid_spend_attempt(_valid_attempt_details(model=None)) is False
-
-
-def test_valid_spend_attempt_rejects_invalid_attestation():
-    """#922: the attestation_valid conjunct refuses attempts whose own
-    details say attestation is invalid (or missing / truthy-non-True),
-    even when every other field is valid."""
-    from delivery.worker import _valid_spend_attempt
-
-    assert _valid_spend_attempt(_valid_attempt_details()) is True
-    assert _valid_spend_attempt(
-        _valid_attempt_details(attestation_valid=False)) is False
-    assert _valid_spend_attempt(
-        _valid_attempt_details(attestation_valid=1)) is False
-    assert _valid_spend_attempt(
-        _valid_attempt_details(attestation_valid=None)) is False
