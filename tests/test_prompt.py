@@ -534,3 +534,37 @@ def test_v16_followup_intent_scoped_to_update_diff():
     assert "For the summary field" not in follow[0]["content"]
     assert "intent field" in follow[0]["content"]
     assert "update_diff" in follow[0]["content"]
+
+
+def test_non_string_linked_and_memory_fields_drop_not_str_coerce():
+    """Regression #1045: non-string title/body/path/finding_title are
+    dropped at the prompt boundary, never str()-coerced into repr text
+    (['a','b'] must not reach the model as "['a', 'b']")."""
+    files = [{"path": "a.py", "patch": "+x=1"}]
+    msgs = build_messages(
+        "T", "B", files,
+        linked_issues=[
+            {"number": 7, "title": ["a", "b"], "body": {"x": 1}},
+            {"number": 8, "title": 123, "body": "ok"},
+            {"number": 9, "title": "real", "body": "genuine"},
+            {"number": 10, "title": None, "body": None},
+        ],
+        memory=[
+            {"path": ["a.py"], "finding_title": {"t": 2},
+             "signal": "confirmed-useful", "positive": 1, "negative": 0},
+            {"path": "a.py", "finding_title": 42,
+             "signal": "confirmed-useful", "positive": 1, "negative": 0},
+            {"path": "a.py", "finding_title": "real title",
+             "signal": "confirmed-useful", "positive": 1, "negative": 0},
+        ],
+    )
+    payload = _payload(msgs[1]["content"])
+    assert payload["linked_issues"] == [
+        {"number": 9, "title": "real", "body": "genuine"},
+        {"number": 10, "title": "", "body": ""},
+    ]
+    assert payload["feedback_memory"] == [
+        {"path": "a.py", "finding_title": "real title",
+         "signal": "confirmed-useful", "positive": 1, "negative": 0},
+    ]
+    assert "['a', 'b']" not in msgs[1]["content"]
