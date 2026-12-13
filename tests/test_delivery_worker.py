@@ -3191,3 +3191,18 @@ def test_valid_spend_attempt_rejects_blank_model():
     assert _valid_spend_attempt(_valid_attempt_details(model="")) is False
     assert _valid_spend_attempt(_valid_attempt_details(model=5)) is False
     assert _valid_spend_attempt(_valid_attempt_details(model=None)) is False
+
+
+def test_valid_spend_attempt_rejects_invalid_attestation():
+    """#922: the attestation_valid conjunct refuses attempts whose own
+    details say attestation is invalid (or missing / truthy-non-True),
+    even when every other field is valid."""
+    from delivery.worker import _valid_spend_attempt
+
+    assert _valid_spend_attempt(_valid_attempt_details()) is True
+    assert _valid_spend_attempt(
+        _valid_attempt_details(attestation_valid=False)) is False
+    assert _valid_spend_attempt(
+        _valid_attempt_details(attestation_valid=1)) is False
+    assert _valid_spend_attempt(
+        _valid_attempt_details(attestation_valid=None)) is False
