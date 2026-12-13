@@ -1490,6 +1490,58 @@ def test_recent_jobs_comments_limit_caps_list_but_keeps_true_count(tmp_path):
             raise AssertionError(f"comments_limit={bad!r} accepted")
 
 
+def test_block_review_result_rejects_wrong_marker(tmp_path):
+    """#916: block_review_result requires the caller's marker to match
+    the stored one — a wrong-marker call refuses and leaves the
+    live result untouched (not permanently unpostable)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+
+    with pytest.raises(SpendSettlementConflict, match="marker does not match"):
+        store.block_review_result(job.job_id, "WRONG", "why")
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+    # Control: the correct marker blocks.
+    assert store.block_review_result(job.job_id, "marker-1", "why") is True
+    assert store.get_review_result(job.job_id)["state"] == "blocked"
+
+
+def test_finish_rejects_non_terminal_state(tmp_path):
+    """#919: finish() only accepts terminal states — 'queued' (or any
+    other state) raises instead of resurrecting a claimed job for
+    reclaim by another worker."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    queued = _enqueue(store)
+    claim = store.claim_next(worker_id="worker-a", now=100, lease_seconds=100)
+    assert claim.job_id == queued.job_id
+
+    for bad_state in ("queued", "processing", "bogus", ""):
+        with pytest.raises(ValueError, match="terminal state"):
+            store.finish(queued.job_id, claim.lease_token, now=110, state=bad_state)
+    # The rejections left the lease intact: a terminal finish works
+    # and the job is not reclaimable afterwards.
+    assert store.finish(queued.job_id, claim.lease_token, now=120, state="blocked") is True
+    assert store.claim_next(worker_id="worker-b", now=200, lease_seconds=10) is None
+
+
+def test_begin_review_post_rejects_wrong_marker(tmp_path):
+    """#914: begin_review_post requires the caller's marker to match
+    the stored one — a wrong-marker call refuses instead of claiming
+    the single POST slot (state stays ready)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+
+    with pytest.raises(SpendSettlementConflict, match="marker does not match"):
+        store.begin_review_post(job.job_id, "WRONG")
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+    # Control: the correct marker claims the POST slot.
+    assert store.begin_review_post(job.job_id, "marker-1") is True
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+
 def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     """#918: block_review_result's state allowlist refuses states
     other than ready/posting — a posted result (live GitHub review)
@@ -1518,21 +1570,3 @@ def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     store.save_review_result(ready_job.job_id, "marker-r", {"comments": []})
     assert store.block_review_result(ready_job.job_id, "marker-r", "why") is True
     assert store.get_review_result(ready_job.job_id)["state"] == "blocked"
-
-
-def test_finish_rejects_non_terminal_state(tmp_path):
-    """#919: finish() only accepts terminal states — 'queued' (or any
-    other state) raises instead of resurrecting a claimed job for
-    reclaim by another worker."""
-    store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    queued = _enqueue(store)
-    claim = store.claim_next(worker_id="worker-a", now=100, lease_seconds=100)
-    assert claim.job_id == queued.job_id
-
-    for bad_state in ("queued", "processing", "bogus", ""):
-        with pytest.raises(ValueError, match="terminal state"):
-            store.finish(queued.job_id, claim.lease_token, now=110, state=bad_state)
-    # The rejections left the lease intact: a terminal finish works
-    # and the job is not reclaimable afterwards.
-    assert store.finish(queued.job_id, claim.lease_token, now=120, state="blocked") is True
-    assert store.claim_next(worker_id="worker-b", now=200, lease_seconds=10) is None
