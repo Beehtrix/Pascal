@@ -29,7 +29,7 @@
 
 ### 1. Prerequisites
 - Python 3.12+
-- A GitHub App with **Pull requests: Read & Write**, **Contents: Read**, **Webhooks: Active**
+- A GitHub App with **Pull requests: Read & Write**, **Contents: Read**, **Commit statuses: Read & Write**, **Issues: Read & Write**, **Webhooks: Active**
 - A local model server (Ollama, vLLM, llama.cpp) on `http://localhost:8765/v1` **or** an API key for a remote provider
 
 ### 2. Install
