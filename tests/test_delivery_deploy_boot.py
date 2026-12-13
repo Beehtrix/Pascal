@@ -76,7 +76,7 @@ def _dockerignore_ignored(path: str, patterns: list[str]) -> bool:
                     return False
                 segments = target[len(head):].split("/")
             return any(fnmatch.fnmatch(seg, tail) for seg in segments)
-        return fnmatch.fnmatch(target, pat)
+        return len(target.split("/")) == len(pat.split("/")) and all(fnmatch.fnmatch(t, p) for t, p in zip(target.split("/"), pat.split("/")))
 
     return any(matches(p.strip(), path) for p in patterns if p.strip() and not p.strip().startswith("#"))
 
