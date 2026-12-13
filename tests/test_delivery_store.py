@@ -1201,6 +1201,20 @@ def test_pre_pass_mode_migration_drops_stale_scratch_table(tmp_path):
     DeliveryStore(path)
 
 
+def test_pre_pass_mode_rebuild_drops_extra_old_columns(tmp_path):
+    """Regression #973: extra column in old table must not wedge rebuild."""
+    path = tmp_path / "extra.sqlite3"
+    _legacy_pre_pass_mode_db(path)
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE review_jobs ADD COLUMN future_col TEXT")
+    conn.execute("UPDATE review_jobs SET future_col = 'x'")
+    conn.commit(); conn.close()
+    store = DeliveryStore(path)  # must not raise OperationalError
+    claim = store.claim_next(worker_id="migration-check")
+    assert claim is not None and claim.job_id == "legacy-job"
+    DeliveryStore(path)  # reopen is a no-op
+
+
 def test_pre_pass_mode_migration_tolerates_preexisting_fk_orphans(tmp_path, caplog):
     """Regression #702: a pre-existing unrelated FK orphan must not
     fail the whole init; only orphans the rebuild itself introduces
