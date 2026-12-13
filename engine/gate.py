@@ -24,6 +24,25 @@ from pathlib import PurePosixPath
 from .schema import Comment
 
 NIT_CATEGORIES = {"style"}
+
+
+def file_path_key(file) -> str | None:
+    """Usable path for a payload file dict, or None (#1040, twin of #867).
+
+    Only a non-empty *string* ``filename`` may shadow ``path``; any
+    other ``filename`` value (truthy non-string such as an int, or an
+    empty string) defers to ``path``, and only a string ``path`` is
+    usable. The old ``file.get("filename") or file.get("path")`` picked
+    the first truthy value regardless of type, so a malformed
+    ``filename`` silently discarded a valid ``path``.
+    """
+    if not isinstance(file, dict):
+        return None
+    filename = file.get("filename")
+    if isinstance(filename, str) and filename:
+        return filename
+    path = file.get("path")
+    return path if isinstance(path, str) else None
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 # Combined (diff --cc) header: one -start,count per parent, then the
 # new side — `@@@ -1,2 -1,2 +1,3 @@@`. Body lines carry TWO prefix
@@ -107,8 +126,8 @@ def filter_added_line_comments(
     for file in files:
         if not isinstance(file, dict):
             continue
-        path = file.get("filename") or file.get("path")
-        if isinstance(path, str) and path:
+        path = file_path_key(file)
+        if path:
             patch = file.get("patch")
             if patch:
                 added_by_path[path] = changed_right_lines(patch)
