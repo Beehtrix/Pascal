@@ -2061,6 +2061,22 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
     assert store.record_attempt_response(
         job.job_id, "attempt-856r", response
     ) is False
+    # Tuple values persist as JSON arrays and reload as lists, so an
+    # identical tuple-valued replay must compare equal and return
+    # False instead of SpendSettlementConflict (#856 review).
+    # Fresh store: attempt-856r above is still reserved (record does
+    # not settle), which would block a new reserve on the same job.
+    tuple_store = DeliveryStore(tmp_path / "tuple.sqlite3")
+    tuple_job = _enqueue(tuple_store)
+    tuple_store.set_review_budget(tuple_job.job_id, "0.50")
+    assert tuple_store.reserve_attempt(tuple_job.job_id, "attempt-856t", "0.10") is True
+    tuple_response = {"generation_id": "gen-856t", "v": (1, 2)}
+    assert tuple_store.record_attempt_response(
+        tuple_job.job_id, "attempt-856t", tuple_response
+    ) is True
+    assert tuple_store.record_attempt_response(
+        tuple_job.job_id, "attempt-856t", tuple_response
+    ) is False
     # Circular nested details: documented ValueError, not a hang.
     circular: dict = {}
     circular["self"] = circular

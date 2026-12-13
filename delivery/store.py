@@ -152,7 +152,12 @@ def _normalize_detail_keys(details: dict) -> dict:
             out_list.extend(walk(item) for item in value)
             return out_list
         if isinstance(value, tuple):
-            return tuple(walk(item) for item in value)
+            # Tuples persist as JSON arrays and reload as lists, so
+            # normalize to list: an identical record_attempt_response
+            # replay carrying a tuple value then compares equal to
+            # the stored row instead of raising
+            # SpendSettlementConflict (#856 review).
+            return [walk(item) for item in value]
         return value
 
     try:
