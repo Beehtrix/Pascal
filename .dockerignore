@@ -4,8 +4,20 @@ __pycache__/
 .cache/
 data/
 .env
+**/.env
 .git/
 *.sqlite3
+# Patterns above without a slash anchor at the context root, so nested
+# copies inside the explicitly COPYed trees (engine/ delivery/ scripts/)
+# bypass them (#1008) — the **/ forms match at any depth, including
+# sqlite -wal/-shm sidecars and dropped secret keys.
+**/*.sqlite3
+**/*.sqlite3-wal
+**/*.sqlite3-shm
+**/*.pem
+**/*.key
+**/id_rsa*
+**/credentials.json
 # Runtime image copies only engine/ delivery/ scripts/ explicitly;
 # keep dev/eval/local artifacts out of the build context regardless.
 tests/
