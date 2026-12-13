@@ -6,8 +6,6 @@ from __future__ import annotations
 import json
 
 PROMPT_VERSION = "v16"  # v16: v15 envelope + structured intent/proof fields (#659); v15 remains dispatchable
-PROMPT_VERSION_V7 = "v7"
-PROMPT_VERSION_V8 = "v8"
 
 SYSTEM = """You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
@@ -903,7 +901,6 @@ Output ONLY a JSON array — no prose, no markdown fences:
 #
 # v14 is an A/B treatment vs v11 (baseline), not a default. Both key the
 # cache by PROMPT_VERSION so a v11 run and a v14 run never collide.
-PROMPT_VERSION_V14 = "v14"
 
 SYSTEM_V14 = """You are a senior code reviewer doing a MAXIMUM-BREADTH review of a pull request diff.
 
