@@ -312,9 +312,14 @@ tr:hover td{background:rgba(34,211,238,.05)}
     });
     return table;
   }
+  var loadSeq = 0;
   function load() {
+    // Sequence guard (#996): a slow first load must not overwrite a
+    // second load's fresher snapshot when responses reorder.
+    var seq = ++loadSeq;
     document.getElementById('error').textContent = '';
     api('/api/status').then(function (status) {
+      if (seq !== loadSeq) return null;
       var counts = document.getElementById('counts');
       counts.textContent = '';
       Object.keys(status.jobs).sort().forEach(function (state) {
@@ -336,6 +341,7 @@ tr:hover td{background:rgba(34,211,238,.05)}
       });
       return api('/api/history?limit=20');
     }).then(function (data) {
+      if (!data || seq !== loadSeq) return;
       var history = document.getElementById('history');
       history.textContent = '';
       data.jobs.forEach(function (job) {
@@ -355,6 +361,7 @@ tr:hover td{background:rgba(34,211,238,.05)}
         history.appendChild(details);
       });
     }).catch(function (err) {
+      if (seq !== loadSeq) return;
       document.getElementById('error').textContent = 'Failed to load: ' + err.message;
     });
   }

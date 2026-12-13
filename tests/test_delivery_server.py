@@ -414,6 +414,25 @@ def test_responses_hide_python_version_and_dashboard_is_unframeable(tmp_path):
         server.server_close()
 
 
+def test_dashboard_load_has_sequence_guard(tmp_path):
+    """Regression #996: stale load() resolutions must be ignored.
+
+    The dashboard HTML is served at '/'; assert the sequence-token
+    guard exists (a node DOM harness in the audit verified behavior;
+    here we pin the shipped guard text so it cannot silently regress).
+    """
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        _response, body = _get(server, "/")
+        html = body.decode() if isinstance(body, (bytes, bytearray)) else str(body)
+        assert "loadSeq" in html
+        assert "seq !== loadSeq" in html or "seq!==loadSeq" in html.replace(" ", "")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_status_surfaces_worker_liveness(tmp_path):
     """Regression #568: /api/status reports worker liveness so a dead
     worker is a first-class, alertable signal instead of silence."""
