@@ -68,21 +68,62 @@ def test_finding_clusters_threshold_and_repo_filter(tmp_path):
 
 
 def test_finding_clusters_parse_multiline_titles(tmp_path):
-    """Regression #991: titles spanning lines / category with ] must parse."""
+    """Regression #991: titles spanning lines must cluster; ]/** inside
+    the title must not truncate it. (A ] inside the *category* is no
+    longer seeded here: the reader cannot distinguish it from a ] in
+    the title, so that half is fixed at the emitter — see
+    test_build_inline_comments_strips_bracket_from_category.)"""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    _posted_result(store, delivery="m1", head="d" * 40, comments=[
-        {"path": "src/a.py", "line": 1,
-         "body": "**[major/correct] ness] Title\nspanning lines**\n\nbody"},
-        {"path": "src/a.py", "line": 2,
-         "body": "**[major/correct] ness] Title\nspanning lines**\n\nbody"},
-    ])
+    bodies = [
+        # multiline title (#991 core)
+        "**[major/correctness] Title\nspanning lines**\n\nbody",
+        "**[major/correctness] Title\nspanning lines**\n\nbody",
+        # ] inside the title must not truncate it
+        "**[major/correctness] Guard items[0] access**\n\nbody",
+        "**[major/correctness] Guard items[0] access**\n\nbody",
+        # ** inside the title must not truncate it
+        "**[major/correctness] Forwarding **kwargs drops timeout**\n\nbody",
+        "**[major/correctness] Forwarding **kwargs drops timeout**\n\nbody",
+        # ** later in the body must not be taken as the title close
+        "**[major/correctness] Missing null check**\n\nSee arr[0] and **this**",
+        "**[major/correctness] Missing null check**\n\nSee arr[0] and **this**",
+    ]
+    comments = [
+        {"path": "src/a.py", "line": i + 1, "body": body}
+        for i, body in enumerate(bodies)
+    ]
+    _posted_result(store, delivery="m1", head="d" * 40, comments=comments)
     db_path = tmp_path / "delivery.sqlite3"
     clusters = DeliveryStore(db_path, read_only=True).finding_clusters(
         repo="owner/repo", min_occurrences=2)
-    assert len(clusters) == 1
-    assert clusters[0]["occurrences"] == 2
-    # Greedy category: ] inside category must not pollute title (#991 review)
-    assert clusters[0]["title"] == "Title\nspanning lines"
+    by_title = {c["title"]: c for c in clusters}
+    assert set(by_title) == {
+        "Title\nspanning lines",
+        "Guard items[0] access",
+        "Forwarding **kwargs drops timeout",
+        "Missing null check",
+    }
+    assert all(c["occurrences"] == 2 for c in clusters)
+
+
+def test_finding_clusters_rejects_bool_and_negative_lines(tmp_path):
+    """Regression #993: bool/negative lines must not reach draft text."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i, (delivery, line) in enumerate([
+        ("b1", 44), ("b2", True), ("n1", -5), ("n2", 7),
+    ]):
+        path = "src/bool.py" if delivery.startswith("b") else "src/neg.py"
+        _posted_result(store, delivery=delivery, head=chr(97 + i) * 40, comments=[{
+            "path": path, "line": line,
+            "body": "**[major/correctness] Missing null check**\n\nbody",
+        }])
+    store2 = DeliveryStore(tmp_path / "delivery.sqlite3", read_only=True)
+    clusters = {c["path"]: c for c in store2.finding_clusters(repo="owner/repo", min_occurrences=1)}
+    # bool.py cluster: initial True must not seed last_line=True; the later
+    # valid-update path also rejects it, but first-seen 44 (b1) is older...
+    assert clusters["src/bool.py"]["last_line"] in (0, 44)
+    assert clusters["src/bool.py"]["last_line"] is not True
+    assert clusters["src/neg.py"]["last_line"] == 7
 
 
 def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):

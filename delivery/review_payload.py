@@ -22,7 +22,18 @@ def build_inline_comments(
         # body text below it is verbatim. Trim surrounding whitespace
         # so an empty model body does not leave a trailing blank
         # paragraph in the posted comment (#635).
-        title_line = f"**[{comment.severity}/{comment.category}] {comment.title}**"
+        # A ] in the category would terminate the [severity/category]
+        # header early for every reader (finding_clusters, metrics,
+        # the worker's title parser), splitting one finding class into
+        # a polluted title (#991). The reader cannot tell a ] in the
+        # category from a ] in the title, so strip it at the emitter;
+        # a non-string category degrades to the same fallback the
+        # producer uses rather than stringifying junk into the header.
+        category = comment.category
+        if not isinstance(category, str):
+            category = "correctness"
+        category = category.replace("]", "")
+        title_line = f"**[{comment.severity}/{category}] {comment.title}**"
         body_text = comment.body.strip() if isinstance(comment.body, str) else ""
         body = f"{title_line}\n\n{body_text}" if body_text else title_line
         # Enforce the suggestion contract at the emitter too (#609):

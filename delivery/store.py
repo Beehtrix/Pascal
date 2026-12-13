@@ -2599,7 +2599,9 @@ class DeliveryStore:
         if repo is not None:
             self._validate_command(repo)
         title_re = re.compile(
-            r"^\*\*\[(blocker|major|minor|nit)/.*\](.*?)\*\*", re.DOTALL
+            r"^\*\*\[(blocker|major|minor|nit)/[^\]]*\][^\S\n]*"
+            r"((?:(?!\n\s*\n).)*?)\*\*[^\S\n]*(?=\n|\Z)",
+            re.DOTALL,
         )
         with closing(self._connect()) as conn:
             rows = conn.execute(
@@ -2628,8 +2630,14 @@ class DeliveryStore:
                     continue
                 # Shared finding-line parse (#991): don't split on the
                 # first line (titles may contain newlines/form-feeds
-                # before the closing **) and don't stop the category at
-                # the first ] (a ] in the category splits titles).
+                # before the closing **). The category is read up to the
+                # first ] and the closing ** must end the title block
+                # (next line is blank or end-of-text, with only inline
+                # whitespace allowed after **), so a ] or ** inside the
+                # title itself does not truncate it. A ] *inside* the
+                # category is unrecoverable for the reader — that half
+                # is fixed at the emitter (#991/#212): build_inline_comments
+                # strips ] from the category it writes.
                 match = title_re.match(body)
                 if match is None:
                     continue
