@@ -794,6 +794,16 @@ def test_create_status_rejects_missing_or_empty_context(tmp_path, monkeypatch):
     assert calls == []  # nothing was posted
 
 
+def test_repo_path_rejects_non_owner_name_pairs(tmp_path):
+    """Regression #956: _repo_path validates owner/name — replacing
+    the guard condition with `if False:` requested
+    /repos/onlyone/pulls/17 for a bare "onlyone". Malformed repos
+    must raise ValueError before any request is built."""
+    for bad in ("onlyone", "a/b/c", "/repo", "owner/", "", ".", "..",
+                "own er/repo", "owner/re po", None, 123):
+        with pytest.raises(ValueError, match="owner/name"):
+            GitHubApp._repo_path(bad)
+    assert GitHubApp._repo_path("owner/repo-1.x_y") == "/repos/owner/repo-1.x_y"
 def test_create_review_rejects_events_outside_comment_approve(tmp_path, monkeypatch):
     """Regression #958: create_review only posts COMMENT/APPROVE —
     deleting the allowlist posted REQUEST_CHANGES and returned its
