@@ -161,7 +161,18 @@ def _fsync_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def _create_claim(key: str) -> bool:
+def _owner_identity(base_url: str, provider_only) -> str:
+    """Owner identity stored on a claim (#983).
+
+    A claim created under one (base_url, provider pin) must not be
+    silently adopted by a caller pinned to a different provider — the
+    adoption would submit/poll under the wrong bill. Empty pin is a
+    distinct identity from a pinned claim."""
+    pin = ",".join(provider_only or [])
+    return f"{base_url}|{pin}"
+
+
+def _create_claim(key: str, owner: str = "") -> bool:
     """Atomically claim the key for a submission. False if already claimed.
 
     O_EXCL makes the create cross-process safe: exactly one caller ever
@@ -174,20 +185,22 @@ def _create_claim(key: str) -> bool:
         return False
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(
-            {"custom_id": key, "batch_id": None, "created_at": time.time()}))
+            {"custom_id": key, "batch_id": None, "created_at": time.time(),
+             "owner": owner}))
         f.flush()
         os.fsync(f.fileno())
     _fsync_dir(LEDGER_DIR)
     return True
 
 
-def _record(key: str, batch_id: str) -> None:
+def _record(key: str, batch_id: str, owner: str = "") -> None:
     """Record the batch id on OUR claim (atomic replace; the claimant is
     the only writer, and only between create and submit)."""
     tmp = _claim_path(key).with_suffix(".tmp")
     with tmp.open("w") as f:
         f.write(json.dumps(
-            {"custom_id": key, "batch_id": batch_id, "created_at": time.time()}))
+            {"custom_id": key, "batch_id": batch_id, "created_at": time.time(),
+             "owner": owner}))
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, _claim_path(key))
@@ -249,10 +262,18 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
     chat-completions shape; it must NOT set ``model`` (it inherits the
     batch-level value) or ``stream`` (rejected in batch).
     """
+    owner = _owner_identity(base_url, provider_only)
     cached = cache.read(custom_id)
     if cached is not None:
         return cached
     claim = _read_claim(custom_id)
+    if claim is not None and claim.get("owner") not in (None, owner):
+        # #983: a claim made under a different provider pin/base_url
+        # must not be adopted — polling it would bill the wrong route.
+        raise BatchError(
+            f"batch claim for {custom_id} belongs to {claim.get('owner')!r}, "
+            f"not {owner!r} — refusing cross-pin adoption; delete "
+            f"{_claim_path(custom_id)} to reset if intended")
     if claim is not None and not claim.get("batch_id"):
         # Unresolved crash window (or a concurrent claimant mid-submit):
         # the fate of a previous POST may be unknown, and the list
@@ -263,7 +284,7 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
             f"{_claim_path(custom_id)} to reset if you know it failed.")
     batch_id = (claim or {}).get("batch_id")
     if batch_id is None:
-        if not _create_claim(custom_id):
+        if not _create_claim(custom_id, owner):
             cached = cache.read(custom_id)
             if cached is not None:
                 return cached
@@ -303,7 +324,7 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
             raise BatchError(f"batch submit returned HTTP {status} "
                              f"without a usable id")
         try:
-            _record(custom_id, batch_id)
+            _record(custom_id, batch_id, owner)
         except OSError as e:
             # The submit SUCCEEDED (202) — this id is the only handle
             # to a billed batch. Log it at error level and carry it
@@ -374,6 +395,9 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         key, batch_id = claim.get("custom_id"), claim.get("batch_id")
         if not key or not batch_id:
             continue
+        owner = claim.get("owner")
+        if owner and owner.split("|", 1)[0] != base_url:
+            continue  # #983: another route's batch — its reconcile owns it
         if cache.read(key) is not None:
             _clear(key)                    # already filed — drop the claim
             continue
