@@ -431,9 +431,11 @@ def _apply_verification(
             idx = int(idx)
         elif isinstance(idx, str):
             stripped = idx.strip()
-            if stripped.removeprefix("-").isdecimal():
+            if stripped.removeprefix("-").isdecimal() and stripped.isascii():
                 idx = int(stripped)
-            else:
+            elif stripped.isascii():
+                # float() is also Unicode-digit aware ("١" -> 1.0),
+                # so the ASCII gate must cover this fallback too (#947).
                 try:
                     as_float = float(stripped)
                 except ValueError:

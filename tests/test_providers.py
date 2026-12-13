@@ -1378,6 +1378,21 @@ def test_local_route_cost_bounds_cover_docker_hostnames():
         assert bounds.price_policy_id == "local-free-local-model"
 
 
+def test_serialized_prompt_bound_refuses_deeply_nested_messages():
+    """Regression #1044: deeply nested messages raise UnpriceableRoute,
+    never leak RecursionError out of any pricing caller."""
+    deep = 1
+    # Scaled past any plausible recursion limit: CI runners raise the
+    # interpreter limit (and 3.12's C encoder tolerates more), so a
+    # fixed 5000 barely trips locally but not in CI (#1044 follow-on).
+    for _ in range(100_000):
+        deep = [deep]
+    messages = [{"role": "user", "content": deep}]
+    with pytest.raises(providers.UnpriceableRoute, match="not safely serializable"):
+        providers._serialized_prompt_bound(messages, "OpenRouter")
+    with pytest.raises(providers.UnpriceableRoute, match="not safely serializable"):
+        providers.direct_cost_bounds(
+            "openai", "https://api.openai.com/v1", "gpt-6-luna", messages)
 def test_delayed_catalog_miss_does_not_overwrite_fresh_entry(monkeypatch):
     """Regression #1038: a caller paused between its cache read and
     leader registration must honor the entry a completed fetch

@@ -154,6 +154,38 @@ def test_write_fsyncs_parent_directory_after_replace(tmp_path, monkeypatch):
     assert cache.read("abc123") == "hello"
 
 
+def test_prune_protected_entry_does_not_consume_an_eviction_slot(tmp_path):
+    """Regression #1037: when the just-written `keep` entry sorts
+    oldest (clock skew), excess eviction must skip OVER it and evict
+    the next-oldest eligible survivor, ending exactly at max_files —
+    not waste the slot on keep and leave the directory over capacity."""
+    now = 100.0
+    # 40-hex names: prune only owns cache-written files (#1036).
+    keep = _write_file(tmp_path, "b" * 40 + ".json", 100)
+    other = _write_file(tmp_path, "c" * 40 + ".json", 101)
+
+    cache._prune_cache_dir(tmp_path, max_files=1, max_age_s=100, now=now, keep=keep)
+
+    assert keep.exists()
+    assert not other.exists()
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_prune_capacity_counts_survivors_after_age_eviction(tmp_path):
+    """Age-evicted files must not count toward the excess: with an old
+    file removed by age, only the remaining overflow is evicted."""
+    now = 1000.0
+    # 40-hex names: prune only owns cache-written files (#1036).
+    ancient = _write_file(tmp_path, "a" * 40 + ".json", now - 5000)
+    keep = _write_file(tmp_path, "b" * 40 + ".json", now - 10)
+    newest = _write_file(tmp_path, "c" * 40 + ".json", now - 1)
+
+    cache._prune_cache_dir(tmp_path, max_files=2, max_age_s=1000, now=now, keep=keep)
+
+    assert not ancient.exists()
+    assert keep.exists() and newest.exists()
+
+
 def test_prune_ignores_unrelated_json_in_shared_cache_dir(tmp_path):
     """Regression #1036: pruning only owns <40-hex>.json cache files.
     An unrelated settings.json in a shared REVIEW_CACHE_DIR must
