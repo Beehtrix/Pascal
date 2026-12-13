@@ -1592,6 +1592,31 @@ def test_reserve_attempt_refused_under_closed_spend_cap(tmp_path):
         store.reserve_attempt(job.job_id, "after-close", "0.10")
 
 
+def test_record_attempt_response_must_precede_settlement(tmp_path):
+    """#912: record_attempt_response only works while the attempt is
+    still reserved — recording response identity after settlement
+    refuses instead of silently persisting nothing (the caller
+    would believe the identity is durable for crash recovery)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-1", "0.10") is True
+
+    # Control: recording while reserved works.
+    assert store.record_attempt_response(
+        job.job_id, "attempt-1",
+        {"generation_id": "g1", "response_content": "[]"}) is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-1", "0.05", details={"model": "m"}) is True
+
+    # After settlement, a late record refuses.
+    with pytest.raises(SpendSettlementConflict,
+                       match="must precede settlement"):
+        store.record_attempt_response(
+            job.job_id, "attempt-1",
+            {"generation_id": "g2", "response_content": "[]"})
+
+
 def test_release_attempt_refuses_settled_attempt(tmp_path):
     """#909: release_attempt only works on an unresolved reservation —
     releasing a settled attempt refuses instead of erasing its
