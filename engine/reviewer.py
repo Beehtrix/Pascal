@@ -154,7 +154,7 @@ def parse_findings(text: str) -> list[dict]:
         return []
     try:
         data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
         return []
     return [d for d in data if isinstance(d, dict)]
 
@@ -170,7 +170,7 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
         return []
     try:
         data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
         return []
     if not isinstance(data, list):
         return []
@@ -210,7 +210,7 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
         return []
     try:
         data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
         return []
     if not isinstance(data, list):
         return []
@@ -252,7 +252,7 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     if start != -1 and end > start:
         try:
             data = json.loads(text[start : end + 1])
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
             data = None
         if isinstance(data, dict):
             raw = data.get("findings")
@@ -407,7 +407,7 @@ def _apply_verification(
         return fail("unparseable verify output")
     try:
         data = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
         return fail("invalid JSON in verify output")
     if not isinstance(data, list):
         return fail("verify verdicts not a list")

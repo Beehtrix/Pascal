@@ -953,3 +953,24 @@ def test_inline_spend_details_tolerates_non_list_served_models():
         dict(base_facts, served_models=["model-x-dated"]), **common)
     assert details["attestation_valid"] is True
     assert cost == Decimal("0.0003")
+
+
+def test_budget_fingerprint_hostile_messages_refuse_not_crash():
+    """Regression #1243: _budget_request_fingerprint crashed raw
+    (RecursionError/TypeError) on hostile messages before any
+    reserve. It must fail closed as UnpriceableRoute (the
+    write-ahead identity is never fabricated)."""
+    import pytest as _pytest
+
+    from engine import providers as _providers
+    from engine.client import _budget_request_fingerprint
+
+    deep = {}
+    cur = deep
+    for _ in range(3000):
+        cur["a"] = {}
+        cur = cur["a"]
+    for msgs in ([{"content": deep}], [{"content": {1, 2}}]):
+        with _pytest.raises(_providers.UnpriceableRoute):
+            _budget_request_fingerprint(
+                "m", "v6", None, msgs, "prov", 100, "max_tokens", None)

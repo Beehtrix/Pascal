@@ -121,13 +121,48 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
             pass
 
 
+class UnkeyableMessages(ValueError):
+    """Messages cannot be serialized into a cache key (#1243).
+
+    Deeply-nested content (RecursionError) or non-JSON-serializable
+    values (set/bytes/Decimal -> TypeError) escape json.dumps raw;
+    callers treat this as a cache miss / route refusal instead of
+    dying before any route handling. Fail-closed by construction:
+    no key is ever fabricated for unkeyable input."""
+
+
 def cache_key(model: str, prompt_version: str, reasoning: str | None,
               messages: list[dict], route: str = "", pin: str = "") -> str:
     # ``route`` (#982) distinguishes routes that would send different
     # request kwargs; ``pin`` (#981) is the resolved provider slug.
     # Both empty hashes exactly as legacy callers did, preserving
     # existing entries for default callers/tests.
-    payload = json.dumps(messages, sort_keys=True)
+    # Depth guard first (#1243 CI): iterative, cycle-safe, and
+    # bounded — a recursive walk would itself blow the stack on the
+    # hostile input it exists to refuse, and on high-recursion-limit
+    # interpreters json.dumps alone happily serializes 3000-deep
+    # structures. Legitimate chat messages nest a handful of levels.
+    stack = [(messages, 0, frozenset())]
+    while stack:
+        value, depth, seen = stack.pop()
+        if depth > 100:
+            raise UnkeyableMessages(
+                "messages are not JSON-keyable: too deeply nested")
+        if isinstance(value, dict):
+            if id(value) in seen:
+                continue
+            seen = seen | {id(value)}
+            stack.extend((v, depth + 1, seen) for v in value.values())
+        elif isinstance(value, (list, tuple)):
+            if id(value) in seen:
+                continue
+            seen = seen | {id(value)}
+            stack.extend((v, depth + 1, seen) for v in value)
+    try:
+        payload = json.dumps(messages, sort_keys=True)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise UnkeyableMessages(
+            f"messages are not JSON-keyable: {exc}") from exc
     seed = f"{model}::{prompt_version}::{reasoning}::{payload}"
     if route:
         seed = f"{seed}::{route}"
