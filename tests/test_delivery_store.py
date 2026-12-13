@@ -1395,3 +1395,59 @@ def test_read_only_store_rejects_every_write(tmp_path):
         store.record_feedback(repo="owner/repo", number=17, comment_id=1, sentiment="positive", reaction_count=1)
     with pytest.raises(ValueError):
         store.record_worker_heartbeat("worker-1")
+
+
+@pytest.mark.parametrize("poison", ["NOT-JSON", '"junk"', "[1,2]", "42", "null"])
+def test_corrupt_spend_details_do_not_wedge_spend_lifecycle(tmp_path, poison):
+    """Regression #1042: a corrupt/non-dict persisted details_json reads
+    as {} — reserve raises the typed unresolved error, settle/record
+    self-heal with well-formed JSON, spend_attempts returns {}."""
+    import json as _json
+
+    def poisoned_store(name):
+        path = tmp_path / name
+        store = DeliveryStore(path)
+        job = _enqueue(store, delivery_id=f"d-{name}", digest="b" * 64)
+        store.set_review_budget(job.job_id, "0.50")
+        store.reserve_attempt(job.job_id, "att1", "0.10")
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "UPDATE spend_attempts SET details_json=? WHERE attempt_id='att1'",
+            (poison,),
+        )
+        conn.commit()
+        conn.close()
+        return store, job.job_id
+
+    # Read paths: no raw JSONDecodeError/AttributeError/TypeError.
+    store, job_id = poisoned_store("read.sqlite3")
+    attempts = store.spend_attempts(job_id)
+    assert attempts[0]["details"] == {}
+    # No fingerprint matches {} -> None (the typed reserved-branch raise
+    # only fires on an actual fingerprint match, as before).
+    assert store.request_response(job_id, "a" * 64) is None
+    # Fingerprinted reserve: reserved row still fails closed, typed.
+    with pytest.raises(UnresolvedSpendAttempt):
+        store.reserve_attempt(
+            job_id, "att2", "0.10", request_fingerprint="c" * 64)
+
+    # record_attempt_response self-heals the row.
+    store, job_id = poisoned_store("record.sqlite3")
+    assert store.record_attempt_response(
+        job_id, "att1", {"generation_id": "g1"}) is True
+    assert store.spend_attempts(job_id)[0]["details"]["generation_id"] == "g1"
+
+    # settle_attempt self-heals and replays consistently.
+    store, job_id = poisoned_store("settle.sqlite3")
+    assert store.settle_attempt(
+        job_id, "att1", "0.05", details={"model": "m"}) is True
+    assert store.spend_attempts(job_id)[0]["details"] == {"model": "m"}
+    assert store.settle_attempt(
+        job_id, "att1", "0.05", details={"model": "m"}) is False
+    # Row on disk is well-formed dict JSON again.
+    conn = sqlite3.connect(tmp_path / "settle.sqlite3")
+    raw = conn.execute(
+        "SELECT details_json FROM spend_attempts WHERE attempt_id='att1'"
+    ).fetchone()[0]
+    conn.close()
+    assert isinstance(_json.loads(raw), dict)
