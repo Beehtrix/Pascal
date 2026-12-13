@@ -416,7 +416,13 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
             # raise OSError from putenv and abort the rest of the
             # file (#451).
             continue
-        value = value.strip().strip('"').strip("'")
+        value = value.strip()
+        # Strip only a matched pair of surrounding quotes (#984):
+        # .strip('"').strip("'") independently ate trailing/leading
+        # quotes of partially-quoted values like
+        # REVIEW_VERIFY_EXEC_CMD="pytest -k 'slow'" -> unbalanced.
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
         os.environ.setdefault(key, value)
 
 
