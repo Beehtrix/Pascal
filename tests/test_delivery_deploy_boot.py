@@ -56,7 +56,7 @@ def test_create_server_padded_secret_matches_stripped_hmac(tmp_path):
             "user": {"login": "octocat"}}}).encode()
         sig = "sha256=" + _hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
         conn = _hc.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
-        conn.request("POST", "/webhook", body=body, headers={
+        conn.request("POST", "/github/webhook", body=body, headers={
             "X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "d976",
             "X-Hub-Signature-256": sig})
         resp = conn.getresponse()
