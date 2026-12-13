@@ -2344,15 +2344,16 @@ class DeliveryStore:
                     "repo": repo_name, "path": path, "title": title,
                     "occurrences": 0, "jobs": set(),
                     "severities": {}, "last_seen": created_at,
-                    "last_line": comment.get("line") if isinstance(comment.get("line"), int) else 0,
+                    "last_line": comment.get("line") if isinstance(comment.get("line"), int) and not isinstance(comment.get("line"), bool) and comment.get("line", 0) > 0 else 0,
                 })
                 cluster["occurrences"] += 1
                 cluster["jobs"].add(job_id)
                 cluster["severities"][severity] = cluster["severities"].get(severity, 0) + 1
                 if created_at >= cluster["last_seen"]:
                     cluster["last_seen"] = created_at
-                    if isinstance(comment.get("line"), int):
-                        cluster["last_line"] = comment["line"]
+                    _line = comment.get("line")
+                    if isinstance(_line, int) and not isinstance(_line, bool) and _line > 0:
+                        cluster["last_line"] = _line
         ranked = []
         for cluster in clusters.values():
             if cluster["occurrences"] < min_occurrences:

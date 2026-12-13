@@ -346,7 +346,16 @@ def _call_route(
         for attempt in range(MAX_ATTEMPTS):
             try:
                 resp = client.chat.completions.create(**kwargs, timeout=settings.timeout_s)
-                return resp.choices[0].message.content or ""
+                content = resp.choices[0].message.content or ""
+                # Legacy path never read finish_reason (#995): a
+                # length-truncated partial must be retried/refused, never
+                # returned or cached for 30 days like a clean review.
+                finish = getattr(resp.choices[0], "finish_reason", None)
+                if finish == "length":
+                    raise RuntimeError(
+                        "completion truncated (finish_reason=length); "
+                        "refusing partial legacy response")
+                return content
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
                 last_err = e
                 if attempt == MAX_ATTEMPTS - 1:

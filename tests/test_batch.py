@@ -569,3 +569,26 @@ def test_clear_failure_after_filing_keeps_answer(tmp_path, monkeypatch, caplog):
     assert out == "answer-1"
     assert cache.read(KEY) == "answer-1"
     assert KEY in caplog.text
+
+
+def test_create_claim_and_record_fsync_file_and_directory(
+        tmp_path, monkeypatch):
+    """Regression #1002: claim create/record must fsync (power loss)."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
+    calls: list[int] = []
+    real_fsync = os.fsync
+
+    def spy(fd):
+        calls.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    assert batch._create_claim("kfsync") is True
+    after_create = len(calls)
+    # file fsync + directory fsync
+    assert after_create >= 2
+    batch._record("kfsync", "batch-abc")
+    assert len(calls) > after_create
+    data = json.loads((tmp_path / "data" / "batch" / "kfsync.json").read_text())
+    assert data["batch_id"] == "batch-abc"
