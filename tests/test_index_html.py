@@ -27,6 +27,42 @@ def _run_node(source: str) -> str:
     return proc.stdout
 
 
+def test_copy_script_tolerates_missing_button() -> None:
+    """#1001: missing [data-copy] must not throw at load."""
+    script = _script()
+    probe = """
+global.document = { querySelector: () => null, getElementById: () => null };
+let loadThrew = null;
+try { __SCRIPT__ } catch (e) { loadThrew = String(e); }
+console.log(JSON.stringify({ loadThrew }));
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    assert json.loads(out)["loadThrew"] is None
+
+
+def test_copy_handler_tolerates_missing_cmd() -> None:
+    """#1001: missing #cmd must not throw in the click handler."""
+    script = _script()
+    probe = """
+const listeners = {};
+const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
+global.document = { querySelector: () => button, getElementById: () => null,
+  createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() {}, focus: function() {} }),
+  createRange: () => ({ selectNodeContents: function(n) { this.node = n; } }),
+  body: { appendChild: function() {}, removeChild: function() {} } };
+Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: (t) => Promise.resolve() } }, configurable: true });
+global.window = { getSelection: () => ({ removeAllRanges: function() {}, addRange: function() {} }) };
+__SCRIPT__
+let clickThrew = null;
+try { listeners['click']({ currentTarget: button }); } catch (e) { clickThrew = String(e); }
+console.log(JSON.stringify({ clickThrew, text: button.textContent }));
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    data = json.loads(out)
+    assert data["clickThrew"] is None
+    assert data["text"] == "Copy"
+
+
 def test_quick_start_copy_fallback_selects_text_when_clipboard_api_fails():
     """Regression #613: without navigator.clipboard (insecure origin)
     or on denial, the handler only swapped the button text to
