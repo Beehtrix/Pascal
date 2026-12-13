@@ -661,6 +661,59 @@ def test_set_env_model_refuses_model_with_line_breaks_or_quotes(tmp_path):
     )
 
 
+def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
+    """Regression #870: the backup-model route collapsed missing
+    AND non-decimal Content-Length into 413 body_too_large,
+    while the webhook route distinguishes them (411 missing /
+    400 invalid / 413 oversize). Mirror the three-way split on
+    the backup route (which keeps its own 65536 limit)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=env_path,
+    )
+    try:
+        def raw_post(extra_headers):
+            lines = [
+                "POST /api/backup-model HTTP/1.1",
+                "Host: 127.0.0.1",
+                f"X-Pascal-Secret: {SECRET}",
+                "Connection: close",
+            ] + list(extra_headers) + ["", ""]
+            request = "\r\n".join(lines).encode()
+            with socket.create_connection(
+                ("127.0.0.1", server.server_port)
+            ) as sock:
+                sock.sendall(request)
+                sock.settimeout(10)
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            head, _, body = response.partition(b"\r\n\r\n")
+            return head, json.loads(body)
+
+        # Missing Content-Length -> 411 (the webhook status).
+        head, body = raw_post([])
+        assert b" 411 " in head, head
+        assert body == {"status": "content_length_required"}
+        # Non-decimal Content-Length -> 400.
+        head, body = raw_post(["Content-Length: abc"])
+        assert b" 400 " in head, head
+        assert body == {"status": "invalid_content_length"}
+        head, body = raw_post(["Content-Length: -1"])
+        assert b" 400 " in head, head
+        assert body == {"status": "invalid_content_length"}
+        # Oversize (but decimal) still 413s on the backup limit.
+        head, body = raw_post(["Content-Length: 65537"])
+        assert b" 413 " in head, head
+        assert body == {"status": "body_too_large"}
+        # .env never touched by any framing failure.
+        assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+    finally:
+        server.server_close()
+
+
 def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
     """Regression #869: the 10s socket timeout is per-recv, so a
     client dripping bytes inside an unfinished request line /

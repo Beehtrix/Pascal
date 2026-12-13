@@ -389,6 +389,13 @@ class DeliveryWorker:
             or retention_days <= 0
         ):
             raise ValueError("retention_days must be finite and positive")
+        # A non-str body would crash _review_body's join long after
+        # the one-shot POST claim (#876) — refuse at construction
+        # like every other ctor knob, naming the offending one.
+        if not isinstance(review_body, str):
+            raise ValueError("review_body must be a string")
+        if not isinstance(comment_body, str):
+            raise ValueError("comment_body must be a string")
         self.store = store
         self.github = github
         self.settings = settings
@@ -1798,13 +1805,17 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
-        if not self.store.begin_review_post(claim.job_id, marker):
-            return {"job_id": claim.job_id, "status": "post_claim_unavailable"}
-        # Join the marker on its own paragraph-terminated line (#353):
+        # Build the body BEFORE the one-shot claim (#876): a local
+        # build failure must never strand the result in `posting`
+        # with no POST attempted (reclaim would block it under a
+        # false "outcome unresolved" reason). Join the marker on
+        # its own paragraph-terminated line (#353):
         # the shipped .env.example REVIEW_*_BODY values carry no trailing
         # blank line, and the .env loader does not unescape \n, so fixing
         # only the template is fragile. Normalise at concatenation.
         body = self._review_body(result, event).rstrip("\n") + "\n\n" + marker
+        if not self.store.begin_review_post(claim.job_id, marker):
+            return {"job_id": claim.job_id, "status": "post_claim_unavailable"}
         try:
             review_id = self.github.create_review(
                 claim.repo,
