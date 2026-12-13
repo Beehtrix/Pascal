@@ -144,7 +144,11 @@ def filter_added_line_comments(
                 reason = "invalid_path"
             elif path not in added_by_path:
                 reason = "file_not_changed"
-            elif comment.line not in added_by_path[path]:
+            elif (
+                isinstance(comment.line, bool)
+                or not isinstance(comment.line, int)
+                or comment.line not in added_by_path[path]
+            ):
                 reason = "line_not_added"
             else:
                 valid.append(comment)

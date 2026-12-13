@@ -149,3 +149,75 @@ def test_non_string_body_emits_title_only_comment():
     )
     assert valid[0]["body"] == "**[major/correctness] Finding**"
     assert valid[1]["body"] == "**[major/correctness] Finding**"
+
+
+def test_non_string_suggestion_is_dropped_not_crashed_or_stringified():
+    """Regression #877: the emitter assumed `suggestion: str`.
+    int/bytes suggestions crashed the whole review (`len()` /
+    `"```" in ...` TypeError), and list/dict suggestions were
+    f-stringified into a ```suggestion block, posting Python
+    `repr` as an applyable code suggestion. A non-str suggestion
+    must be dropped (like referencing #963's body guard), never
+    stringified, and must not crash — the finding itself still
+    posts. (Mutation-verified: relaxing to `str(...)` or removing
+    the isinstance guard fails this test.)"""
+    files = [
+        {
+            "filename": "src/a.py",
+            "patch": "@@ -1 +1,7 @@\n+one\n+two\n+three\n+four\n+five\n+six\n+seven",
+        }
+    ]
+    from dataclasses import replace
+
+    bad_suggestions = [123, b"x=1", ["x=1"], {"code": "x=1"}, 1.5, True]
+    comments = [
+        replace(_comment(line=i + 1, title=f"bad-{i}"), suggestion=bad)
+        for i, bad in enumerate(bad_suggestions)
+    ]
+    comments.append(replace(_comment(line=1, title="good"), suggestion="clean = 1"))
+
+    valid, _rejected = build_inline_comments(comments, files)
+
+    assert len(valid) == len(bad_suggestions) + 1
+    for i, entry in enumerate(valid[: len(bad_suggestions)]):
+        assert "```suggestion" not in entry["body"], entry
+        assert "x=1" not in entry["body"], entry
+        assert entry["line"] == i + 1
+    assert "```suggestion\nclean = 1\n```" in valid[-1]["body"]
+
+
+def test_bool_float_and_unhashable_lines_never_reach_the_adapter():
+    """Regression #877: `line=True`/`1.0` satisfied the gate's
+    set-membership test (`True == 1`, `1.0 == 1`) and were emitted
+    as non-int lines the shipped adapters reject pre-send ->
+    post_uncertain blocks the whole review; an unhashable line
+    crashed the gate outright. Only a non-bool `int` line may pass
+    the emitter (rejected, not raised); a genuine int still posts.
+    (Mutation-verified: dropping the int-type requirement or the
+    bool conjunct fails this test.)"""
+    files = [
+        {
+            "filename": "src/a.py",
+            "patch": "@@ -1 +1,2 @@\n+one\n+two",
+        }
+    ]
+    comments = [
+        _comment(line=True, title="bool-line"),
+        _comment(line=1.0, title="float-line"),
+        _comment(line=[1], title="list-line"),
+        _comment(line={"n": 1}, title="dict-line"),
+        _comment(line=1, title="good-int"),
+        _comment(line=2, title="good-int-2"),
+    ]
+
+    valid, rejected = build_inline_comments(comments, files)
+
+    assert [v["line"] for v in valid] == [1, 2]
+    assert all(type(v["line"]) is int for v in valid)
+    assert [r["title"] for r in rejected] == [
+        "bool-line",
+        "float-line",
+        "list-line",
+        "dict-line",
+    ]
+    assert all(r["reason"] == "line_not_added" for r in rejected)
