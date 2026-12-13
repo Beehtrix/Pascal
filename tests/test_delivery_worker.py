@@ -2312,7 +2312,7 @@ def _main_env(monkeypatch, tmp_path, **overrides):
     monkeypatch.setattr(sys, "argv", ["worker.py"])
 
 
-@pytest.mark.parametrize("bad_budget", ["abc", "-5", "0", "inf", "nan"])
+@pytest.mark.parametrize("bad_budget", ["abc", "-5", "0", "inf", "nan", "1e999", "1E+999999", "9" * 5000])
 def test_main_malformed_budget_exits_cleanly_not_traceback(
     monkeypatch, tmp_path, bad_budget
 ):
@@ -2320,6 +2320,14 @@ def test_main_malformed_budget_exits_cleanly_not_traceback(
     the entrypoint's clean SystemExit, not a ctor traceback."""
     _main_env(monkeypatch, tmp_path, REVIEW_MAX_REVIEW_COST_USD=bad_budget)
     with pytest.raises(SystemExit, match="budget_usd"):
+        worker_module.main()
+
+
+@pytest.mark.parametrize("bad_tokens", ["99999999999999999999", "0", "-1"])
+def test_main_absurd_max_tokens_exits_cleanly(monkeypatch, tmp_path, bad_tokens):
+    """Regression #977: astronomic completion-token cap must refuse."""
+    _main_env(monkeypatch, tmp_path, REVIEW_MAX_COMPLETION_TOKENS=bad_tokens)
+    with pytest.raises(SystemExit, match="max_completion_tokens"):
         worker_module.main()
 
 
