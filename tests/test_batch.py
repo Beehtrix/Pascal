@@ -333,6 +333,22 @@ def test_existing_claim_is_adopted_never_resubmitted(tmp_path, monkeypatch):
     assert all(c[0] == "GET" for c in fake.calls)   # zero POSTs — adopted
 
 
+def test_cross_pin_claim_is_not_adopted(tmp_path, monkeypatch):
+    """Regression #983: second caller pinned elsewhere must not adopt."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [_open("completed")])
+    # Claim owned by Anthropic pin; caller pinned to OpenAI.
+    owner = batch._owner_identity(OR, ["Anthropic"])
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{KEY}.json").write_text(json.dumps(
+        {"custom_id": KEY, "batch_id": "b-9", "created_at": 0, "owner": owner}))
+    with pytest.raises(batch.BatchError, match="cross-pin|belongs to"):
+        batch.call(base_url=OR, api_key="k", model="m/x:batch", custom_id=KEY,
+                   request_body={"messages": []}, provider_only=["OpenAI"], wait_s=1)
+    assert fake.calls == []  # never polled/submitted under wrong pin
+
+
 def test_unresolved_claim_never_resubmits(tmp_path, monkeypatch):
     """The hard invariant: a claim whose POST's fate is unknown (crash
     window; the list endpoint cannot find it) blocks batch for that key
