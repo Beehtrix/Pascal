@@ -3080,3 +3080,37 @@ def test_worker_resume_blocks_non_object_stored_result(tmp_path, payload):
     # Terminal: a second reclaim finds the job blocked, not pending.
     again = worker.run_once(worker_id="test", now=time.time())
     assert again is None or again["status"] == "blocked"
+def test_repo_context_unusable_rows_do_not_starve_valid_files(tmp_path, monkeypatch):
+    """Regression #1078: the 20-file cap slice ran BEFORE the filename
+    filter, so 20 filename-less rows with large patches consumed every
+    slot the filter then discarded — the one valid file got no context
+    even though all 20 slots went unused. Filtering now precedes the
+    cap; the largest-first cap itself is unchanged (control row)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class ContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            return f"// {path}"
+
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, ContextGitHub()), _settings(repo_context=True),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+
+    files = [{"patch": "p" * 1000} for _ in range(20)] + [
+        {"filename": "good.py", "patch": "p" * 10}
+    ]
+    worker._add_repo_context(claim, files)
+    assert "context" in files[-1]
+
+    # Control: 21 usable rows — the smallest patch still misses the cap.
+    files = [
+        {"filename": f"src/f{i}.py", "patch": "p" * (100 - i)}
+        for i in range(21)
+    ]
+    worker._add_repo_context(claim, files)
+    assert "context" in files[0]          # largest patch kept
+    assert "context" not in files[-1]     # smallest patch beyond the cap
