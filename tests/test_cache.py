@@ -24,10 +24,12 @@ def test_cache_dir_whitespace_only_defaults(tmp_path, monkeypatch):
 
 def test_prune_deletes_aged_and_overflow_oldest(tmp_path):
     now = 1_000_000.0
-    fresh = _write_file(tmp_path, "fresh.json", now)
-    aged = _write_file(tmp_path, "aged.json", now - 90000)
-    middle = _write_file(tmp_path, "middle.json", now - 100)
-    newest = _write_file(tmp_path, "newest.json", now - 10)
+    # Fixture names are cache-owned (<40-hex>.json) since #1036:
+    # pruning only owns files cache.write could have emitted.
+    fresh = _write_file(tmp_path, "d" * 40 + ".json", now)
+    aged = _write_file(tmp_path, "a" * 40 + ".json", now - 90000)
+    middle = _write_file(tmp_path, "b" * 40 + ".json", now - 100)
+    newest = _write_file(tmp_path, "c" * 40 + ".json", now - 10)
     other = _write_file(tmp_path, "keep.txt", now - 90000)
 
     # Age cap 1000s removes `aged`; file cap 2 then evicts the oldest
@@ -43,13 +45,16 @@ def test_write_prunes_overflow(tmp_path, monkeypatch):
     monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("REVIEW_CACHE_MAX_FILES", "2")
     monkeypatch.setenv("REVIEW_CACHE_MAX_AGE_DAYS", "1000000")
-    old = _write_file(tmp_path, "old.json", time.time() - 100)
-    cache.write("k1", "v1")
-    cache.write("k2", "v2")
+    old = _write_file(tmp_path, "e" * 40 + ".json", time.time() - 100)
+    # Production writes use cache_key() (40-hex), the only names prune owns.
+    k1 = cache.cache_key("m", "v6", None, [{"role": "user", "content": "1"}])
+    k2 = cache.cache_key("m", "v6", None, [{"role": "user", "content": "2"}])
+    cache.write(k1, "v1")
+    cache.write(k2, "v2")
     # 3 files > cap 2: the oldest (`old`) is evicted, new writes kept.
     assert not old.exists()
-    assert cache.read("k1") == "v1"
-    assert cache.read("k2") == "v2"
+    assert cache.read(k1) == "v1"
+    assert cache.read(k2) == "v2"
 
 
 def test_dotenv_values_take_effect_after_import(tmp_path, monkeypatch):
@@ -110,7 +115,7 @@ def test_write_prune_never_evicts_just_written_entry(tmp_path, monkeypatch):
     monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("REVIEW_CACHE_MAX_FILES", "3")
     for i in range(3):
-        p = tmp_path / f"old{i}.json"
+        p = tmp_path / (str(i) * 40 + ".json")
         p.write_text("{}")
         # Future mtimes: 2033. The fresh entry (wall clock, 2026)
         # sorts oldest and used to be the eviction victim.
@@ -137,3 +142,29 @@ def test_write_fsyncs_parent_directory_after_replace(tmp_path, monkeypatch):
     # File fsync + directory fsync = at least 2 calls.
     assert len(seen) >= 2
     assert cache.read("abc123") == "hello"
+
+
+def test_prune_ignores_unrelated_json_in_shared_cache_dir(tmp_path):
+    """Regression #1036: pruning only owns <40-hex>.json cache files.
+    An unrelated settings.json in a shared REVIEW_CACHE_DIR must
+    neither be deleted (age or overflow) nor counted toward capacity,
+    while aged/overflow cache-owned files are still pruned."""
+    now = 1000.0
+    settings = _write_file(tmp_path, "settings.json", 0)
+    aged = _write_file(tmp_path, "a" * 40 + ".json", 0)
+    fresh = _write_file(tmp_path, "b" * 40 + ".json", now)
+
+    # Age eviction: the aged cache file goes, settings.json survives.
+    cache._prune_cache_dir(tmp_path, max_files=10, max_age_s=100, now=now)
+    assert settings.exists()
+    assert not aged.exists()
+    assert fresh.exists()
+
+    # Overflow: capacity counts cache-owned files only (2 owned files,
+    # cap 1 -> oldest owned evicted; settings.json untouched).
+    second = _write_file(tmp_path, "c" * 40 + ".json", now - 1)
+    cache._prune_cache_dir(tmp_path, max_files=1, max_age_s=10**9, now=now)
+    assert settings.exists()
+    owned = [p for p in tmp_path.glob("*.json") if cache._is_cache_owned(p)]
+    assert len(owned) == 1
+    assert fresh.exists() and not second.exists()
