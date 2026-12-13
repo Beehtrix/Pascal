@@ -125,7 +125,12 @@ def _normalize_detail_keys(details: dict) -> dict:
         if isinstance(key, int):
             return str(key)
         if isinstance(key, float):
-            return json.dumps(key)
+            # allow_nan=False like _dumps_json: non-finite float
+            # keys (NaN/Inf) raise the documented ValueError here
+            # instead of being stored as "NaN"/"Infinity" forms
+            # that a non-finite value or save_review_result key
+            # would reject (#856 review).
+            return json.dumps(key, allow_nan=False)
         return key
 
     def walk(value):

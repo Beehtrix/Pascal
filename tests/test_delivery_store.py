@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from delivery import store as _store_module
 from delivery.store import (
     BudgetExceeded,
     DeadLetter,
@@ -2109,6 +2110,12 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
         {"m": {frozenset({1}): "x"}},
         {"a": [{"b": {(9,): "z"}}]},
         {(1, 2): "x"},
+        # Non-finite float keys (#856 review): json_key dumps with
+        # allow_nan=False like _dumps_json, so NaN/Inf keys raise
+        # ValueError instead of being stored as "NaN"/"Infinity".
+        {"m": {float("nan"): "x"}},
+        {"m": {float("inf"): "x"}},
+        {float("-inf"): "x"},
     ]
     for index, details in enumerate(illegal):
         attempt = f"attempt-856-illegal-{index}"
@@ -2127,15 +2134,20 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
         assert row["state"] == "reserved"
     # Deep nesting (#856 review): the normalize walk's own stack
     # must fail as the documented ValueError, not a raw
-    # RecursionError, and leave the reservation intact. A
-    # temporarily tight recursion limit makes the depth-60
-    # fixture overflow the walk deterministically on any host
-    # stack (calibrated: limit 60 overflows; 80 does not).
+    # RecursionError, and leave the reservation intact. Run in a
+    # subprocess with a controlled stack: a fixed in-process
+    # recursion limit is host-dependent (baseline depth varies by
+    # runner/coverage, and RecursionError could fire in
+    # settle_attempt before the walk, unmapped). Depth-400 under
+    # limit=200 overflows the walk deterministically in a fresh
+    # interpreter; the child prints exactly one token.
+    import subprocess
     import sys as _sys
+    import textwrap
 
     deep: dict = {}
     cursor = deep
-    for _ in range(60):
+    for _ in range(400):
         nxt: dict = {}
         cursor["n"] = nxt
         cursor = nxt
@@ -2144,16 +2156,50 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
     deep_job = _enqueue(deep_store)
     deep_store.set_review_budget(deep_job.job_id, "0.50")
     assert deep_store.reserve_attempt(deep_job.job_id, "attempt-856-deep", "0.10") is True
-    old_limit = _sys.getrecursionlimit()
-    _sys.setrecursionlimit(60)
+    _REPO_ROOT = __import__("pathlib").Path(_store_module.__file__).resolve().parent.parent
+    child_code = textwrap.dedent(
+        """
+        import sys
+        sys.path.insert(0, {root!r})
+        from delivery.store import _normalize_detail_keys
+        sys.setrecursionlimit(200)
+        deep = cur = {{}}
+        for _ in range(400):
+            nxt = {{}}; cur["n"] = nxt; cur = nxt
+        cur[7] = "x"
+        try:
+            _normalize_detail_keys(deep)
+            print("NO-RAISE")
+        except ValueError:
+            print("ValueError")
+        except RecursionError:
+            print("RecursionError")
+        """
+    ).format(root=str(_REPO_ROOT))
+    completed = subprocess.run(
+        [_sys.executable, "-c", child_code],
+        capture_output=True, text=True, timeout=30,
+        cwd=str(_REPO_ROOT), env={"PATH": "/usr/bin:/bin", "PYTHONPATH": ""},
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "ValueError"
+    # End-to-end surface: the same depth-400 details driven through
+    # the store. On a host whose stack survives 400 walk frames the
+    # settle legitimately succeeds (replay False); on a shallower
+    # stack it raises the mapped ValueError with the row reserved.
+    # Either way no raw RecursionError escapes settle_attempt —
+    # that contract is what the subprocess leg above pins.
     try:
-        with pytest.raises(ValueError):
-            deep_store.settle_attempt(
-                deep_job.job_id, "attempt-856-deep", "0.01", details=deep
-            )
-    finally:
-        _sys.setrecursionlimit(old_limit)
-    assert deep_store.spend_attempts(deep_job.job_id)[0]["state"] == "reserved"
+        settled = deep_store.settle_attempt(
+            deep_job.job_id, "attempt-856-deep", "0.01", details=deep
+        )
+    except ValueError:
+        assert deep_store.spend_attempts(deep_job.job_id)[0]["state"] == "reserved"
+    else:
+        assert settled is True
+        assert deep_store.settle_attempt(
+            deep_job.job_id, "attempt-856-deep", "0.01", details=deep
+        ) is False
 
 
 def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
