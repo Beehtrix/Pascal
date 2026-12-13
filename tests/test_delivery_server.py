@@ -5,6 +5,8 @@ import json
 import socket
 import threading
 
+import pytest
+
 from delivery import server as server_module
 from delivery.server import create_server
 from delivery.store import DeliveryStore
@@ -712,3 +714,16 @@ def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
         assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
     finally:
         server.server_close()
+
+
+def test_main_refuses_out_of_range_webhook_port(monkeypatch):
+    """#1242: 0, a negative value and anything over 65535 passed
+    straight to create_server, where they surfaced as a raw socket
+    traceback (or, for 0, an ephemeral bind the documented
+    healthcheck never reaches)."""
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "s")
+    for bad in ("0", "-1", "999999"):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(SystemExit) as exc:
+            server_module.main()
+        assert "1 and 65535" in str(exc.value), bad

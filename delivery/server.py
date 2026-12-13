@@ -659,6 +659,11 @@ def main() -> int:
         port = _env_port()
     except ValueError as exc:
         raise SystemExit("GITHUB_WEBHOOK_PORT must be an integer") from exc
+    if not 1 <= port <= 65535:
+        # Out of range used to reach create_server: a raw socket
+        # traceback, or (for 0) an ephemeral bind the documented
+        # healthcheck never reaches (#1242).
+        raise SystemExit("GITHUB_WEBHOOK_PORT must be between 1 and 65535")
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
