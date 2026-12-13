@@ -530,6 +530,45 @@ class Settings:
                 finite = False
             if not finite:
                 raise ValueError(f"{name} must be finite")
+        # Finite is not sane (#1241): negative/zero timeouts and
+        # rates silently reprogram deadlines/budget, and a
+        # min_confidence outside [0, 1] can never pass the gate (or
+        # disables it). Same refusal posture as the repo-config path,
+        # which range-checks min_confidence to [0, 1].
+        bounds = (
+            ("min_confidence", 0.0, 1.0),
+            ("timeout_s", 0.0, None, True),  # > 0 (exclusive low)
+            ("max_blended_rate", 0.0, None),
+            ("batch_wait_s", 0.0, None),
+        )
+        for entry in bounds:
+            name, low, high = entry[0], entry[1], entry[2]
+            exclusive = len(entry) > 3
+            value = getattr(self, name)
+            if (value <= low if exclusive else value < low) or (
+                high is not None and value > high
+            ):
+                msg = (
+                    f"{name} must be in ({low}, +inf)" if exclusive
+                    else f"{name} must be in [{low}, {high}]"
+                    if high is not None
+                    else f"{name} must be >= {low}"
+                )
+                raise ValueError(f"{name} must be finite and sane: {msg}")
+        if self.category_thresholds is not None:
+            if not isinstance(self.category_thresholds, dict):
+                raise ValueError("category_thresholds must be a dict or None")
+            for cat, thresh in self.category_thresholds.items():
+                if (
+                    isinstance(thresh, bool)
+                    or not isinstance(thresh, (int, float))
+                    or not math.isfinite(float(thresh))
+                    or not 0.0 <= float(thresh) <= 1.0
+                ):
+                    raise ValueError(
+                        f"category_thresholds[{cat!r}] must be a finite "
+                        f"number in [0, 1], got {thresh!r}"
+                    )
         if self.max_comments is not None and (
             isinstance(self.max_comments, bool)
             or not isinstance(self.max_comments, int)

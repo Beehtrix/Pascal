@@ -65,7 +65,15 @@ DEFAULT_WEBHOOK_PORT = 8765
 
 
 def _env_port() -> int:
-    return int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+    port = int(os.environ.get("GITHUB_WEBHOOK_PORT", str(DEFAULT_WEBHOOK_PORT)))
+    # Out-of-range values passed straight to the socket bind: 0 binds
+    # an ephemeral port the entrypoint/healthcheck never probes (a
+    # healthy-looking process that is permanently "unhealthy"), and
+    # negatives/huge values surface as raw socket tracebacks (#1242).
+    # main() already converts ValueError to a clean SystemExit.
+    if not 1 <= port <= 65535:
+        raise ValueError(f"GITHUB_WEBHOOK_PORT must be in 1..65535, got {port}")
+    return port
 
 
 def _set_env_model(env_path: str | Path, model: str) -> None:

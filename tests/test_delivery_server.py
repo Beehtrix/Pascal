@@ -83,6 +83,15 @@ def test_default_webhook_port_is_8765_everywhere(monkeypatch):
     monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "not-a-port")
     with pytest.raises(ValueError):
         _env_port()
+    # Regression #1242: out-of-range ports refused cleanly (0 would
+    # bind an ephemeral port no healthcheck probes; >65535 raw socket
+    # traceback; >4300 digits ValueError from int() stays clean).
+    for bad in ("0", "-1", "65536", "99999999999999999999", "9" * 5000):
+        monkeypatch.setenv("GITHUB_WEBHOOK_PORT", bad)
+        with pytest.raises(ValueError):
+            _env_port()
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "65535")
+    assert _env_port() == 65535
 
 
 def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
