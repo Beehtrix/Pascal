@@ -1506,3 +1506,28 @@ def test_finish_rejects_non_terminal_state(tmp_path):
     # and the job is not reclaimable afterwards.
     assert store.finish(queued.job_id, claim.lease_token, now=120, state="blocked") is True
     assert store.claim_next(worker_id="worker-b", now=200, lease_seconds=10) is None
+
+
+def test_record_attempt_response_must_precede_settlement(tmp_path):
+    """#912: record_attempt_response only works while the attempt is
+    still reserved — recording response identity after settlement
+    refuses instead of silently persisting nothing (the caller
+    would believe the identity is durable for crash recovery)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-1", "0.10") is True
+
+    # Control: recording while reserved works.
+    assert store.record_attempt_response(
+        job.job_id, "attempt-1",
+        {"generation_id": "g1", "response_content": "[]"}) is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-1", "0.05", details={"model": "m"}) is True
+
+    # After settlement, a late record refuses.
+    with pytest.raises(SpendSettlementConflict,
+                       match="must precede settlement"):
+        store.record_attempt_response(
+            job.job_id, "attempt-1",
+            {"generation_id": "g2", "response_content": "[]"})
