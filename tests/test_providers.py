@@ -1488,3 +1488,19 @@ def test_catalog_single_flight_waiters_share_one_fetch(monkeypatch):
     assert out["waiter"] == [{"model": "a/model"}]
     assert out["other"] == [{"model": "b/model"}]
     assert counts == {"a/model": 1, "b/model": 1}
+
+
+def test_maximum_charge_rejects_non_positive_tokens():
+    """#908: maximum_charge's positive-int guard refuses 0 / negative /
+    bool / non-int token caps instead of pricing them (a zero-token
+    completion cap would price prompt-only)."""
+    from engine.providers import ProviderCostBounds
+
+    bounds = ProviderCostBounds(
+        Decimal("0.001"), Decimal("0.002"), 1000,
+        price_policy_id="test:p", quantization="not-reported")
+    for bad in (0, -5, True, 2.5, "100", None):
+        with pytest.raises(ValueError, match="positive integer"):
+            bounds.maximum_charge(bad)
+    # Control: a positive int prices.
+    assert bounds.maximum_charge(500) == Decimal("2.000000")
