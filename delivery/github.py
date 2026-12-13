@@ -255,6 +255,28 @@ class GitHubApp:
                 not isinstance(f, dict) for f in result
             ):
                 raise ValueError("GitHub returned invalid pull-request files")
+            # #968: GitHub omits patch (None/missing) not only for
+            # binary files but past its per-response diff-size limit,
+            # while leaving accurate additions/deletions. Passing it
+            # through raw makes the prompt silently skip the file and
+            # the review can false-clean APPROVE despite a real change.
+            # Fail closed when a counted change has no patch; legit
+            # patchless entries (binary/rename/mode-only) have zero
+            # counts and pass, with patch normalized to "".
+            for f in result:
+                patch = f.get("patch")
+                if isinstance(patch, str):
+                    continue
+                def _count(key, _f=f):
+                    v = _f.get(key)
+                    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+                if _count("additions") + _count("deletions") > 0:
+                    raise ValueError(
+                        "GitHub omitted patch for a changed text file "
+                        f"({f.get('filename')!r}): additions/deletions > 0 "
+                        "with no patch — refusing to review an incomplete diff"
+                    )
+                f["patch"] = ""
             files.extend(result)
             if len(result) < 100:
                 return files
