@@ -40,6 +40,12 @@ def test_main_review_failure_is_clean_error(tmp_path, monkeypatch, capsys):
         raise ConnectionError("endpoint refused")
 
     monkeypatch.setattr(simple_review, "review_pr", boom)
+    # Settings must load for the test to reach review_pr: stub a benign
+    # Settings.from_env (real route resolution now fails in key-less CI
+    # envs — the review-failure path is what this pins, cf. #93 twin).
+    monkeypatch.setattr(
+        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+    )
     assert simple_review.main([str(pr_file)]) == 1
     err = capsys.readouterr().err
     assert "Error reviewing PR" in err
