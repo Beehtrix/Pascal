@@ -1376,3 +1376,100 @@ def test_local_route_cost_bounds_cover_docker_hostnames():
         bounds = providers.direct_cost_bounds("local", base_url, "model-a", messages)
         assert bounds.maximum_charge(1024) == 0
         assert bounds.price_policy_id == "local-free-local-model"
+
+
+def test_delayed_catalog_miss_does_not_overwrite_fresh_entry(monkeypatch):
+    """Regression #1038: a caller paused between its cache read and
+    leader registration must honor the entry a completed fetch
+    published in between (double-check under the lock) — otherwise it
+    becomes a second leader and overwrites the fresh result (possibly
+    with []) while all three lookups return different catalogs."""
+    import threading
+
+    args = ("https://openrouter.ai/api/v1", "example/model", "")
+    miss, resume = threading.Event(), threading.Event()
+    real_get = providers._bounded_cache_get
+    out = {}
+
+    def pause(cache, key):
+        value = real_get(cache, key)
+        if threading.current_thread().name == "slow" and not miss.is_set():
+            miss.set()
+            assert resume.wait(5)
+        return value
+
+    def run_slow():
+        out["slow"] = providers._fetch_endpoints_cached(*args)
+
+    monkeypatch.setattr(providers, "_catalog_cache", {})
+    monkeypatch.setattr(providers, "_bounded_cache_get", pause)
+    fetches = []
+    responses = [[{"status": 0}], []]
+
+    def fake_fetch(base_url, model, api_key):
+        fetches.append((base_url, model, api_key))
+        return responses.pop(0)
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+
+    slow = threading.Thread(target=run_slow, name="slow")
+    slow.start()
+    assert miss.wait(5)
+    try:
+        fast = providers._fetch_endpoints_cached(*args)
+        assert len(providers._ENDPOINT_FLIGHTS) == 0
+    finally:
+        resume.set()
+    slow.join(5)
+    assert not slow.is_alive()
+
+    assert fast == [{"status": 0}]
+    assert out["slow"] == [{"status": 0}]
+    assert providers._fetch_endpoints_cached(*args) == [{"status": 0}]
+    assert len(fetches) == 1
+    assert len(providers._catalog_cache) == 1
+
+
+def test_catalog_single_flight_waiters_share_one_fetch(monkeypatch):
+    """Callers arriving while a leader is mid-fetch still wait and
+    share its single fetch (#606) — the #1038 double-check must not
+    disturb the in-flight path; distinct keys fetch concurrently."""
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    counts = {"a/model": 0, "b/model": 0}
+
+    def fake_fetch(base_url, model, api_key):
+        counts[model] = counts.get(model, 0) + 1
+        if model == "a/model":
+            started.set()
+            assert release.wait(5)
+        return [{"model": model}]
+
+    monkeypatch.setattr(providers, "_catalog_cache", {})
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    out = {}
+
+    def run(name, model):
+        out[name] = providers._fetch_endpoints_cached(
+            "https://openrouter.ai/api/v1", model, "")
+
+    leader = threading.Thread(target=run, args=("leader", "a/model"), name="leader")
+    leader.start()
+    assert started.wait(5)
+    waiter = threading.Thread(target=run, args=("waiter", "a/model"), name="waiter")
+    waiter.start()
+    # Distinct key must not block behind the a/model leader.
+    other = threading.Thread(target=run, args=("other", "b/model"), name="other")
+    other.start()
+    other.join(5)
+    assert not other.is_alive(), "distinct key blocked behind another key's flight"
+    release.set()
+    leader.join(5)
+    waiter.join(5)
+    assert not leader.is_alive() and not waiter.is_alive()
+    assert out["leader"] == [{"model": "a/model"}]
+    assert out["waiter"] == [{"model": "a/model"}]
+    assert out["other"] == [{"model": "b/model"}]
+    assert counts == {"a/model": 1, "b/model": 1}
