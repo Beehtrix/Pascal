@@ -180,12 +180,19 @@ class ReviewBudget:
         """Recover a durably settled answer or fail closed on an open attempt."""
         attempts = self.ledger.spend_attempts(self.job_id)
         for attempt in reversed(attempts):
+            # Shape-check persisted details (#864): the store
+            # sanitizes non-dict rows to {} on read (#1042), but a
+            # ledger that does not sanitize must not crash this
+            # recovery path on .get. Non-dict details carry no
+            # recoverable generation id or verified attestation,
+            # so both branches below fail closed on {}.
+            details = attempt["details"] if isinstance(attempt["details"], dict) else {}
             if attempt["state"] == "reserved":
                 raise SpendAttemptUnsettled(
                     "a prior model call may be billed; reconcile before retrying",
                     recoverable=bool(
-                        attempt["details"].get("generation_id")
-                        and isinstance(attempt["details"].get("response_content"), str)
+                        details.get("generation_id")
+                        and isinstance(details.get("response_content"), str)
                     ),
                 )
             if attempt["state"] == "breach":
@@ -193,7 +200,6 @@ class ReviewBudget:
                     "review exceeded its reserved maximum", recoverable=False
                 )
             if attempt["state"] == "settled":
-                details = attempt["details"]
                 content = details.get("response_content")
                 if details.get("attestation_valid") is True and isinstance(
                     content, str

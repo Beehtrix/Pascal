@@ -1703,3 +1703,180 @@ def test_upper_charge_rejects_out_of_bounds_usage():
     # Controls: in-bounds usage prices at the route rates.
     assert bounds.upper_charge(1000, 10) == Decimal("1.020000")
     assert bounds.upper_charge(0, 0) == Decimal("0.000000")
+
+
+def test_endpoint_candidates_rejects_string_allowed_providers():
+    """Regression #865: allowed_providers="StreamLake" iterated
+    char-by-char into the approved set {'s','t','r',...} — no
+    slug matched, the legacy pin became None, and the call went
+    unpinned to any provider (allowlist fail-open). A str/bytes
+    where a sequence-of-strings is annotated must raise TypeError
+    before iteration; tuples/lists/sets/None keep working.
+    (Mutation-verified: dropping the guard re-fails this test.)"""
+    eps = [
+        _ep("StreamLake", "0.000001", "0.000001"),
+        _ep("Other", "0.000002", "0.000002"),
+    ]
+    for bad in ("StreamLake", b"StreamLake"):
+        with pytest.raises(TypeError, match="allowed_providers"):
+            providers._endpoint_candidates(eps, None, bad)
+    # Controls: real sequences restrict; empty/None unrestricted.
+    assert providers._endpoint_candidates(eps, None, ("StreamLake",)) == [
+        (1e-06, None, None, "StreamLake")
+    ]
+    assert providers._endpoint_candidates(eps, None, ["Other"]) == [
+        (2e-06, None, None, "Other")
+    ]
+    assert len(providers._endpoint_candidates(eps, None, ())) == 2
+    assert len(providers._endpoint_candidates(eps, None, None)) == 2
+
+
+def test_provider_cost_bounds_rejects_string_allowed_providers():
+    """Regression #865 (bounds site): provider_cost_bounds built
+    its approved set char-by-char from a string allowlist, so a
+    pinned slug never matched the char set and raised the wrong
+    error (or, with approved empty, skipped the check). Strings
+    raise TypeError before iteration. (Mutation-verified:
+    dropping the guard re-fails this test.)"""
+    for bad in ("StreamLake", b"StreamLake"):
+        with pytest.raises(TypeError, match="allowed_providers"):
+            providers.provider_cost_bounds(
+                "https://openrouter.ai/api/v1", "m", "StreamLake", "k",
+                allowed_providers=bad,
+            )
+
+
+def test_get_generation_stats_rejects_bad_wait_s_before_polling(monkeypatch):
+    """Regression #862: wait_s=NaN made the poll bound never
+    fire (unbounded polling); wait_s="10" raised a raw
+    TypeError mid-loop after the first open. Both now fail fast
+    at entry — ValueError for non-finite/negative, TypeError
+    for non-numeric — before any HTTP open. wait_s=0 still
+    reads exactly once (control).
+    (Mutation-verified: dropping the validation re-opens the
+    unbounded poll / mid-loop TypeError.)"""
+    import math
+
+    opens = []
+
+    class FakeOpener:
+        def open(self, request, timeout=None):
+            opens.append(request)
+            raise urllib.error.HTTPError(
+                request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: FakeOpener())
+    for bad in (math.nan, math.inf, -1.0):
+        with pytest.raises(ValueError):
+            providers.get_generation_stats(
+                "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=bad)
+    for bad in ("10", True, None):
+        with pytest.raises(TypeError):
+            providers.get_generation_stats(
+                "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=bad)
+    assert opens == []  # validation precedes any I/O
+    # Control: wait_s=0 reads exactly once, then surfaces the 404.
+    with pytest.raises(urllib.error.HTTPError):
+        providers.get_generation_stats(
+            "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=0)
+    assert len(opens) == 1
+
+
+def test_read_bounded_rejects_non_finite_or_negative_timeout():
+    """Regression #862: timeout_s=NaN made the deadline
+    comparison never fire (reads past the promised hard bound);
+    inf voids it the same way; a negative timeout is a nonsense
+    deadline. All raise ValueError at entry, before any read,
+    and a string/bool timeout raises TypeError. Valid timeouts
+    still read (control). (Mutation-verified: dropping the
+    validation re-reads past a NaN deadline.)"""
+    import math
+
+    for bad in (math.nan, math.inf, -math.inf, -1.0):
+        resp = _FakeResp(b"x" * 10)
+        with pytest.raises(ValueError):
+            providers.read_bounded(resp, timeout_s=bad)
+        assert resp._offset == 0  # nothing read
+    for bad in ("10", True, object()):
+        with pytest.raises(TypeError):
+            providers.read_bounded(_FakeResp(b"x"), timeout_s=bad)
+    # Controls: finite timeout and None still read to completion.
+    assert providers.read_bounded(_FakeResp(b"abc"), timeout_s=5.0) == b"abc"
+    assert providers.read_bounded(_FakeResp(b"abc"), timeout_s=None) == b"abc"
+    # timeout_s=0 means the deadline is already expired: any
+    # bytes read past it raise TimeoutError (existing semantics).
+    with pytest.raises(TimeoutError):
+        providers.read_bounded(_FakeResp(b"abc"), timeout_s=0)
+
+
+def test_check_rate_refuses_non_finite_rate_and_cap():
+    """Regression #861: check_rate(nan, cap) and
+    check_rate(huge, nan) both returned silently — NaN compares
+    false against everything, so a NaN rate rode the RPC past
+    MAX_BLENDED_RATE and a NaN cap disabled the gate. The choke
+    point now refuses any non-finite side (rate or cap) with
+    OverBudgetError; finite comparisons and None semantics are
+    unchanged (controls). (Mutation-verified: dropping the
+    finite checks re-fails this test silently-passing.)"""
+    import math
+
+    cap = 2e-6
+    for bad_rate in (math.nan, math.inf, -math.inf):
+        with pytest.raises(providers.OverBudgetError):
+            providers.check_rate(bad_rate, cap)
+    for bad_cap in (math.nan, math.inf, -math.inf):
+        with pytest.raises(providers.OverBudgetError):
+            providers.check_rate(1e-6, bad_cap)
+    # Controls: finite under-cap passes, over-cap refuses, None passes.
+    providers.check_rate(1e-6, cap)
+    providers.check_rate(None, cap)
+    providers.check_rate(1e-6, None)
+    providers.check_rate(None, None)
+    with pytest.raises(providers.OverBudgetError):
+        providers.check_rate(3e-6, cap)
+
+
+def test_canonical_model_slug_returns_stripped_slug(monkeypatch):
+    """Regression #863: canonical_model_slug returned a
+    whitespace-padded canonical slug verbatim, so a clean
+    generation-record model never matched it on the legacy
+    recovery path (fail-closed availability loss). The returned
+    slug is stripped; a clean slug is unchanged (control).
+    (Mutation-verified: returning the raw canonical re-fails
+    this test.)"""
+    payload = json.dumps(
+        {"data": {"canonical_slug": "  z-ai/glm-x-2026  "}}
+    ).encode()
+    _patch_catalog_open(monkeypatch, lambda *a, **kw: _FakeResp(payload))
+    providers._canonical_slug_cache.clear()
+    assert providers.canonical_model_slug(
+        "https://openrouter.ai/api/v1", "z-ai/glm-x", "k"
+    ) == "z-ai/glm-x-2026"
+
+
+def test_inline_spend_facts_strip_model_names():
+    """Regression #863: openrouter_inline_spend_facts kept
+    padded served/selected model names raw, while the journal
+    rebuild strips selected_model — the same response attested
+    False live and True after crash recovery. Facts are
+    normalized at extraction so live, journalled, and rebuilt
+    facts are byte-identical. (Mutation-verified: storing the
+    raw names re-fails this test.)"""
+    import types as _types
+
+    response = _types.SimpleNamespace(
+        usage=_types.SimpleNamespace(
+            cost=0.0003, prompt_tokens=10, completion_tokens=20),
+        provider="ProviderX",
+        openrouter_metadata={"endpoints": {"available": [
+            {"model": "  m/x-dated  ", "selected": True},
+            {"model": "other/m "},
+            {"model": "   "},
+            {"model": 42},
+        ]}},
+    )
+    facts = providers.openrouter_inline_spend_facts(
+        response, "https://openrouter.ai/api/v1")
+    assert facts["selected_model"] == "m/x-dated"
+    assert facts["served_models"] == ["m/x-dated", "other/m"]

@@ -1738,3 +1738,233 @@ def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     store.save_review_result(ready_job.job_id, "marker-r", {"comments": []})
     assert store.block_review_result(ready_job.job_id, "marker-r", "why") is True
     assert store.get_review_result(ready_job.job_id)["state"] == "blocked"
+
+
+def test_claim_next_rejects_non_list_dead_lettered_up_front(tmp_path):
+    """Regression #857 (follow-up to #401): a tuple/dict/str/int
+    dead_lettered out-param crashed with AttributeError on
+    .append mid-transaction, rolling back the dead-letter so
+    every later claim re-selected the exhausted job and crashed
+    again — the queue wedged. A non-list (non-None) dead_lettered
+    is now rejected with ValueError before any transaction, and
+    the exhausted job is untouched; a real list still dead-
+    letters (control via the sibling tests).
+    (Mutation-verified: dropping the validation re-raises
+    AttributeError and leaves the job processing.)"""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    for t in (100.0, 101.0, 102.0):
+        assert store.claim_next(
+            worker_id="w", now=t, lease_seconds=0.1, max_attempts=3,
+        ) is not None
+    for bad in ((), "x", 5, {"a": 1}):
+        with pytest.raises(ValueError, match="dead_lettered"):
+            store.claim_next(
+                worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
+                dead_lettered=bad,
+            )
+    with sqlite3.connect(path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "processing"  # untouched: no partial dead-letter
+    # Control: a real list dead-letters normally afterwards.
+    out = []
+    assert store.claim_next(
+        worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
+        dead_lettered=out,
+    ) is None
+    assert [d.job_id for d in out] == [job.job_id]
+
+
+def test_webhook_deliveries_received_at_index_covers_prune(tmp_path):
+    """Regression #858: the retention sweep DELETE full-scanned
+    webhook_deliveries (no received_at index existed; only the PK
+    autoindex), so sweep cost grew with total deliveries ever
+    received. The schema now carries
+    idx_webhook_deliveries_received(received_at) — created at
+    init for fresh AND existing DBs (CREATE INDEX IF NOT EXISTS
+    in _SCHEMA) — and the prune DELETE plans as a SEARCH on it.
+    (Mutation-verified: dropping the index line turns the plan
+    back into a SCAN and fails this test.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = sqlite3.connect(store.path)
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_webhook_deliveries_received'"
+        ).fetchone()
+        assert row is not None
+        assert "received_at" in row[0]
+        plan = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM webhook_deliveries "
+                "WHERE received_at < 1700000000.0 AND job_id IN "
+                "(SELECT job_id FROM review_jobs "
+                "WHERE state IN ('complete', 'blocked', 'failed'))"
+            )
+        )
+    finally:
+        conn.close()
+    assert "SCAN webhook_deliveries" not in plan
+    assert "idx_webhook_deliveries_received" in plan
+
+
+def test_unbindable_identity_params_take_unknown_id_surface(tmp_path):
+    """Regression #854: job_id/attempt_id/command_id/lease-token
+    params bound straight into sqlite3 in 19 methods, so a list
+    raised sqlite3.ProgrammingError and a huge int OverflowError
+    instead of each method's unknown-id surface (False / KeyError
+    / [] / ValueError). Identity params now take that surface
+    up front when not str; real ids are unaffected (sibling
+    suites). #267/#677 exemplars spend_state / get_review_result
+    / spend_cap_state included — they still leaked too.
+    (Mutation-verified: removing a guard re-raises the raw
+    sqlite error at that site.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "1.00")
+    store.reserve_attempt(job.job_id, "att-854", "0.10")
+    bads = (["x"], 10**30)
+    for bad in bads:
+        # False-surface (lease/token commands)
+        assert store.renew_lease(bad, "tok") is False
+        assert store.renew_lease(job.job_id, bad) is False
+        assert store.finish(bad, "tok") is False
+        assert store.finish(job.job_id, bad) is False
+        assert store.claim_command(bad, "tok") is False
+        assert store.renew_command_claim(bad, "tok") is False
+        assert store.release_command(bad, "tok") is False
+        assert store.release_command("cmd-x", bad) is False
+        assert store.mark_command_processed(bad) is False
+        assert store.mark_command_processed("cmd-x", claim_token=bad) is False
+        # []-surface
+        assert store.spend_attempts(bad) == []
+        # KeyError-surface
+        for fn in (
+            lambda b=bad: store.set_review_budget(b, "0.10"),
+            lambda b=bad: store.settle_attempt(b, "att-854", "0.10", details={}),
+            lambda b=bad: store.settle_attempt(job.job_id, b, "0.10", details={}),
+            lambda b=bad: store.record_attempt_response(b, "att-854", details={"generation_id": "g"}),
+            lambda b=bad: store.record_attempt_response(job.job_id, b, details={"generation_id": "g"}),
+            lambda b=bad: store.spend_job_identity(b),
+            lambda b=bad: store.release_attempt(b, "att-854", proof="p"),
+            lambda b=bad: store.release_attempt(job.job_id, b, proof="p"),
+            lambda b=bad: store.save_review_result(b, "m854", {}),
+            lambda b=bad: store.begin_review_post(b, "m854"),
+            lambda b=bad: store.rearm_review_post(b, "m854", "tok", retry_after_s=1.0),
+            lambda b=bad: store.block_review_result(b, "m854", "r"),
+            lambda b=bad: store.mark_review_posted(b, "m854", 1),
+            lambda b=bad: store.get_review_result(b),
+            lambda b=bad: store.spend_cap_state(b),
+        ):
+            with pytest.raises(KeyError):
+                fn()
+        # ValueError-surface
+        with pytest.raises(ValueError):
+            store.reserve_attempt(bad, "att-854z", "0.10")
+        with pytest.raises(ValueError):
+            store.spend_state(bad)
+    # None claim_token on mark_command_processed stays valid.
+    assert store.mark_command_processed("cmd-x", claim_token=None) is False
+
+
+def test_int64_overflow_params_raise_value_error(tmp_path):
+    """Regression #855 (follow-up to #266): the positive-int
+    validators checked `> 0` with no upper bound, so values
+    >= 2^63 bound raw OverflowError into sqlite instead of the
+    documented ValueError — enqueue/record_command numbers and
+    installation ids, source_comment_id, read-side PR numbers
+    (latest_review_comments / previous_review_result /
+    record_feedback number), and review_metrics(since=int).
+    Validators now bound at signed-int64 max; `since` binds
+    via float(). Int64-max values still work (controls).
+    (Mutation-verified: dropping the upper bounds re-raises
+    OverflowError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    big = 2**63
+    top = 2**63 - 1
+    # enqueue_review: number / installation_id
+    for kw in ({"number": big}, {"installation_id": big}):
+        with pytest.raises(ValueError):
+            _enqueue(store, delivery_id=f"d-{kw}", **{
+                k: v for k, v in kw.items()})
+    ok = _enqueue(store, delivery_id="d-max", number=top, head_sha="b" * 40)
+    assert ok.job_id
+    # record_command: number / installation_id / source_comment_id
+    base = {"repo": "owner/repo", "number": 17, "installation_id": 3,
+            "command": "review"}
+    for kw in (
+        {"number": big},
+        {"installation_id": big},
+        {"source_comment_id": big},
+    ):
+        with pytest.raises(ValueError):
+            store.record_command(**{**base, **kw})
+    # Read-side PR numbers.
+    with pytest.raises(ValueError):
+        store.latest_review_comments("owner/repo", big)
+    with pytest.raises(ValueError):
+        store.previous_review_result("owner/repo", big, exclude_head_sha="a" * 40)
+    with pytest.raises(ValueError):
+        store.record_feedback(
+            repo="owner/repo", number=big, comment_id=1,
+            sentiment="positive", reaction_count=1,
+        )
+    # Int64-max read-side number is accepted (returns empty).
+    assert store.latest_review_comments("owner/repo", top) == []
+    # review_metrics(since): finite ints >= 2^63 pass the finite
+    # check but overflowed the int64 bind; binding via float()
+    # accepts them (the float(2**63) control always worked).
+    # Ints too huge for float stay ValueError (#608 path).
+    assert store.review_metrics(since=big) is not None
+    assert store.review_metrics(since=10**30) is not None
+    assert store.review_metrics(since=float(big)) is not None
+    with pytest.raises(ValueError):
+        store.review_metrics(since=10**400)
+
+
+def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
+    """#853: `x not in {...}` hashes x, so unhashable enum values raised
+    raw TypeError instead of the established ValueError at
+    save_review_result(state) and record_command(source_kind); and
+    renew_lease(lease_seconds=Decimal) crashed on
+    `current + lease_seconds` like claim_next did pre-#267. All three
+    must take the ValueError surface; hashable controls already did.
+    (Mutation-verified per leg.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(
+        store, number=853, head_sha="c" * 40, delivery_id="delivery-853"
+    )
+    for bad_state in ([], {}, {"ready"}):
+        with pytest.raises(ValueError):
+            store.save_review_result(
+                job.job_id, f"marker-853-{len(str(bad_state))}", {}, state=bad_state
+            )
+    with pytest.raises(ValueError):
+        store.save_review_result(job.job_id, "marker-853-int", {}, state=123)
+    base = dict(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+    )
+    with pytest.raises(ValueError):
+        store.record_command(**base, source_kind=["issue_comment"])
+    with pytest.raises(ValueError):
+        store.record_command(**base, source_kind={"a": 1})
+    with pytest.raises(ValueError):
+        store.record_command(**base, source_kind=123)
+    with pytest.raises(ValueError):
+        store.renew_lease(
+            job.job_id, "tok", now=100.0, lease_seconds=Decimal("10")
+        )
+    with pytest.raises(ValueError):
+        store.renew_lease(
+            job.job_id, "tok", now=100.0, lease_seconds="10"
+        )
+    # Valid control: a real int/float lease still renews (False: the job
+    # was never claimed, so no live lease row matches).
+    assert store.renew_lease(job.job_id, "tok", now=100.0, lease_seconds=60.0) is False

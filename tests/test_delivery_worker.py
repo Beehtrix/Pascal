@@ -1471,6 +1471,38 @@ def test_worker_polls_reaction_feedback_for_stored_findings(tmp_path, monkeypatc
     assert rows == [(99, "negative", 1), (99, "positive", 2)]
 
 
+def test_worker_reaction_poll_skips_non_scalar_comment_fields(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    _job(store)
+    github = ConversationalGitHub(review_comments=[
+        # A record whose path/line/body is not the scalar shape Pascal posts
+        # cannot match a stored finding; it must be skipped, not raise.
+        {"id": 97, "path": ["src/a.py"], "line": 1, "body": _STORED_FINDING["body"],
+         "reactions": {"+1": 5}},
+        {"id": 98, "path": "src/a.py", "line": True, "body": _STORED_FINDING["body"],
+         "reactions": {"+1": 5}},
+        {"id": 99, "path": "src/a.py", "line": 1, "body": {"text": "x"},
+         "reactions": {"+1": 5}},
+        {"id": 100, "path": "src/a.py", "line": 1, "body": _STORED_FINDING["body"],
+         "reactions": {"+1": 2, "-1": 1}},
+    ])
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        rows = conn.execute(
+            "SELECT comment_id, sentiment, reaction_count "
+            "FROM comment_feedback WHERE repo = 'owner/repo' "
+            "ORDER BY comment_id, sentiment"
+        ).fetchall()
+    assert rows == [(100, "negative", 1), (100, "positive", 2)]
+
+
 class LinkedIssueGitHub(FakeGitHub):
     def __init__(self, *, body="Closes #42", issue=None, fail=False):
         super().__init__()
@@ -3480,3 +3512,151 @@ def test_deliver_builds_body_before_claiming_the_post(tmp_path, monkeypatch):
     assert second is not None and second["status"] == "posted"
     assert github.create_count == 1
     assert store.get_review_result(job.job_id)["state"] == "posted"
+
+
+def test_non_finite_spend_details_block_instead_of_crashing_the_save(
+    tmp_path, monkeypatch
+):
+    """Regression #873: _valid_spend_attempt correctly returns
+    False for prompt_tokens=inf/nan (and model=inf), but
+    _attestation copied the raw non-finite values into the result
+    dict; save_review_result's `allow_nan=False` then raised
+    ValueError, caught as retry_later with NO stored result — the
+    blocked branch was never reached and every reclaim re-ran the
+    review until dead-letter. Non-finite copied fields sanitize
+    to None so the result is always encodable: the job blocks
+    terminally with "attestation unavailable" and the blocked
+    result IS stored. (Seeded via a direct details_json rewrite:
+    settle_attempt itself refuses allow_nan=False dumps, so
+    Infinity/NaN literals only arrive via legacy rows that
+    json.loads still accepts.)"""
+    import json as _json
+    import math
+    import sqlite3
+
+    from delivery.worker import _valid_spend_attempt
+
+    cases = [
+        ("prompt_tokens", math.inf),
+        ("completion_tokens", math.nan),
+        ("model", math.inf),
+    ]
+    for field, bad in cases:
+        assert _valid_spend_attempt(_valid_attempt_details(**{field: bad})) is False
+
+    for field, bad in cases:
+        db = tmp_path / f"nan-{field}.sqlite3"
+        store = DeliveryStore(db)
+        job = _job(store)
+        details = _valid_attempt_details(**{field: bad})["details"]
+        store.set_review_budget(job.job_id, "0.01")
+        store.reserve_attempt(job.job_id, "model-attempt", "0.001")
+        store.record_attempt_response(
+            job.job_id, "model-attempt",
+            {"generation_id": "gen-test", "response_content": "[]"},
+        )
+        store.settle_attempt(
+            job.job_id, "model-attempt", "0.0005",
+            details=_valid_attempt_details()["details"],
+        )
+        # Rewrite the persisted details with the non-finite literal
+        # (default allow_nan=True here is intentional: legacy row).
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "UPDATE spend_attempts SET details_json = ? WHERE job_id = ?",
+                (_json.dumps(details), job.job_id),
+            )
+
+        monkeypatch.setattr(
+            "delivery.worker.review_pr", lambda *a, **kw: []
+        )
+        worker = DeliveryWorker(
+            store, cast(GitHubApp, FakeGitHub()), _settings(),
+            budget_usd="0.01", max_completion_tokens=100,
+        )
+        outcome = worker.run_once(worker_id="test", now=time.time())
+        assert outcome is not None and outcome["status"] == "blocked", (
+            field,
+            outcome,
+        )
+        assert outcome.get("reason") == "attestation unavailable"
+        stored = store.get_review_result(job.job_id)
+        assert stored["state"] == "blocked"
+        att = stored["result"]["attestation"]
+        assert att["valid"] is False
+        assert att[field] is None
+        assert att["attempts"][0][field] is None
+
+
+def test_review_command_with_bool_pr_number_is_rejected(tmp_path):
+    """Regression #874: `pull.get("number") != command["number"]`
+    had no bool/int guard, so `True == 1` passed for PR #1 and a
+    bool-numbered pull enqueued a job that instantly blocked at
+    _current_pr. The number must be a non-bool int equal to the
+    command's (mirroring _current_pr); a bool/float/str number
+    drops the command with no job enqueued. (Mutation-verified:
+    dropping either conjunct fails this test.)"""
+    # (command number, corrupt pull number): the bool case needs
+    # PR #1, where `True == 1` would slip past the equality check
+    # without the explicit bool guard (#874's verified repro).
+    for cmd_number, bad_number in ((1, True), (17, 17.0), (17, "17")):
+        store = DeliveryStore(
+            tmp_path / f"num-{cmd_number}-{type(bad_number).__name__}.sqlite3"
+        )
+        store.record_command(
+            repo="owner/repo", number=cmd_number, installation_id=3,
+            command="review", actor="alice",
+        )
+        worker = DeliveryWorker(
+            store,
+            cast(GitHubApp, _CorruptHeadGitHub("a" * 40, number=bad_number)),
+            _settings(), budget_usd="0.01", max_completion_tokens=100,
+        )
+        assert worker.run_once(worker_id="test", now=time.time()) is None, bad_number
+        assert store.pending_commands() == [], bad_number
+        assert store.claim_next(worker_id="probe") is None, bad_number
+
+
+class _CorruptHeadGitHub(FakeGitHub):
+    """FakeGitHub reporting a caller-set head sha / PR number."""
+
+    def __init__(self, sha, number=17):
+        super().__init__()
+        self._sha = sha
+        self._number = number
+
+    def get_pull_request(self, repo, number, installation_id):
+        return {
+            "number": self._number,
+            "title": "Fix",
+            "body": "Description",
+            "state": "open",
+            "draft": False,
+            "head": {"sha": self._sha},
+        }
+
+
+def test_review_command_with_invalid_head_sha_is_consumed_not_poisoned(tmp_path):
+    """Regression #874: _handle_command checked only
+    `isinstance(sha, str)`, so empty/whitespace/short/non-hex SHAs
+    passed validation, then enqueue_review raised ValueError and
+    the drain released the command — a permanent poison retry
+    loop. The SHA must match the store's shape (40/64-char hex);
+    invalid heads drop the command (consumed, no job enqueued,
+    no infinite retry). (Mutation-verified: dropping the shape
+    check re-poisons this test.)"""
+    for bad_sha in ("", "   ", "abc123", "z" * 40, "a" * 39, "a" * 41, 123, None):
+        store = DeliveryStore(tmp_path / f"cmd-{type(bad_sha).__name__}-{len(str(bad_sha))}.sqlite3")
+        store.record_command(
+            repo="owner/repo", number=17, installation_id=3,
+            command="review", actor="alice",
+        )
+        worker = DeliveryWorker(
+            store, cast(GitHubApp, _CorruptHeadGitHub(bad_sha)), _settings(),
+            budget_usd="0.01", max_completion_tokens=100,
+        )
+        assert worker.run_once(worker_id="test", now=time.time()) is None, bad_sha
+        assert store.pending_commands() == [], bad_sha  # consumed, not released
+        assert store.claim_next(worker_id="probe") is None, bad_sha  # no job
+        # A second drain must not re-fail on the same command.
+        assert worker.run_once(worker_id="test2", now=time.time()) is None

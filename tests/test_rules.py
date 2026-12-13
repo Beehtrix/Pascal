@@ -563,3 +563,39 @@ def test_parse_rule_file_preserves_non_newline_separators_in_body():
     assert plain.text == "A\nB"
     plain_no_fm = parse_rule_file("t.md", "no-frontmatter a\x0cb")
     assert plain_no_fm.text == "no-frontmatter a\x0cb"
+
+
+def test_rules_for_files_tolerates_malformed_file_containers():
+    """Regression #867: rules_for_files crashed on non-dict/None
+    entries and files=None, and a truthy non-string filename
+    shadowed a valid path. file_path_key already guards entries
+    and per-field fallback; the container itself must also
+    degrade (non-list/tuple -> no files), so malformed input
+    yields only the pathless rules instead of raising out of
+    the review path. (Mutation-verified: dropping the container
+    guard re-raises TypeError on files=None/123.)"""
+    from engine.rules import Rule
+
+    rules = [
+        Rule(source="a.md", text="py only", paths=("*.py",)),
+        Rule(source="c.md", text="always"),
+    ]
+    # Non-iterable containers degrade to "no files".
+    for bad_files in (None, 123, True, 1.5, object()):
+        assert [r.source for r in rules_for_files(rules, bad_files)] == ["c.md"], bad_files
+    # Non-dict entries are skipped, valid siblings still apply.
+    assert [
+        r.source
+        for r in rules_for_files(rules, [None, 123, "x.py", {"filename": "m.py"}])
+    ] == ["a.md", "c.md"]
+    # A truthy non-string filename must not shadow a valid path.
+    assert [
+        r.source
+        for r in rules_for_files(rules, [{"filename": 123, "path": "main.py"}])
+    ] == ["a.md", "c.md"]
+    # Controls: empty filename falls back; valid file matches.
+    assert [
+        r.source
+        for r in rules_for_files(rules, [{"filename": "", "path": "main.py"}])
+    ] == ["a.md", "c.md"]
+    assert rules_for_files(rules, [{"filename": "x.txt"}])[0].source == "c.md"

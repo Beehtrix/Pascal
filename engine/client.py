@@ -509,16 +509,14 @@ def _costs_agree(inline_cost: Decimal, record_cost: Decimal) -> bool:
     return truncated == record_cost
 
 
-def _record_cost(stats: dict | None) -> Decimal | None:
-    """The record's billed amount, as a Decimal.
+def _finite_cost(raw: object) -> Decimal | None:
+    """Coerce a reported cost to a finite, non-negative Decimal.
 
-    The provider layer reports it as a Decimal, but the cost is compared
-    and settled as one, so a numeric amount is coerced here rather than
-    silently falling through to the response's own figure.
+    Anything else (bool, non-numeric, negative, NaN/inf) is not a
+    settleable amount and yields None. Shared by the record and
+    inline builders so both attest on the same cost validity
+    (#860).
     """
-    if stats is None:
-        return None
-    raw = stats.get("total_cost")
     if isinstance(raw, bool) or not isinstance(raw, (int, float, str, Decimal)):
         return None
     try:
@@ -528,6 +526,18 @@ def _record_cost(stats: dict | None) -> Decimal | None:
     if not amount.is_finite() or amount < 0:
         return None
     return amount
+
+
+def _record_cost(stats: dict | None) -> Decimal | None:
+    """The record's billed amount, as a Decimal.
+
+    The provider layer reports it as a Decimal, but the cost is compared
+    and settled as one, so a numeric amount is coerced here rather than
+    silently falling through to the response's own figure.
+    """
+    if stats is None:
+        return None
+    return _finite_cost(stats.get("total_cost"))
 
 
 def _openrouter_spend_attestation(
@@ -645,9 +655,14 @@ def _inline_spend_details(
     facts the provider did not report, so the caller must refuse the
     review and keep the reservation rather than guess an amount.
     """
-    actual_cost = facts.get("total_cost")
+    # Validate the cost exactly like the record path (#860): a
+    # negative/garbage/NaN total_cost must not attest or settle.
+    actual_cost = _finite_cost(facts.get("total_cost"))
     actual_provider = facts.get("provider_name")
-    served_models = facts.get("served_models") or []
+    # Guard the fallback index (#860): a non-list served_models
+    # degrades to "none reported" instead of KeyError/TypeError.
+    _raw_served = facts.get("served_models")
+    served_models = _raw_served if isinstance(_raw_served, list) else []
     selected_model = facts.get("selected_model")
     prompt_tokens = facts.get("inline_prompt_tokens")
     completion_tokens = facts.get("inline_completion_tokens")
@@ -1095,8 +1110,10 @@ def _journalled_inline_spend_facts(identity: dict) -> dict:
 
     served_models = raw.get("served_models")
     if isinstance(served_models, list):
+        # Strip entries (#863): legacy journals stored raw names;
+        # rebuilt facts must equal the normalized live facts.
         models = [
-            entry
+            entry.strip()
             for entry in served_models
             if isinstance(entry, str) and entry.strip()
         ]
@@ -1324,6 +1341,16 @@ def _recover_budgeted_response(
                         )
                     actual_cost = saved_cost
                 details = identity
+                # Re-derive the served model exactly like the live
+                # path (actual_model == model, #859): the live path
+                # folds a mismatch into attestation validity (spend
+                # settles, content refused), so recovery does the
+                # same — a foreign/absent journalled model invalidates
+                # the attestation instead of stranding the spend by
+                # blocking the settle.
+                if identity.get("model") != requested_model:
+                    details = dict(details)
+                    details["attestation_valid"] = False
                 # Mirror the OpenRouter branch (#1033): a journalled
                 # length-truncated response is settled at its usage
                 # charge but its attestation is invalidated, so the

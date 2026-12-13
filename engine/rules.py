@@ -428,6 +428,12 @@ def rules_for_files(rules: list[Rule], files: list[dict]) -> list[Rule]:
     """
     from .gate import file_path_key  # local: rules stays importable standalone
 
+    # Container guard (#867): a non-list/tuple files value (None,
+    # 123, ...) degrades to "no files" instead of raising TypeError
+    # out of the review path. Entry-level and per-field guards live
+    # in file_path_key (#1040).
+    if not isinstance(files, (list, tuple)):
+        files = []
     paths = [p for p in (file_path_key(f) for f in files) if p is not None]
     normcased = list(dict.fromkeys(os.path.normcase(p) for p in paths))
     # Partition scoped rules by a character every match must have:

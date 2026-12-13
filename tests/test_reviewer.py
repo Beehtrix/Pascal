@@ -817,3 +817,26 @@ def test_parse_findings_v7_discards_nonverbatim_evidence_quote():
         json.dumps([finding("quote not in source"),
                     finding("real source line")]), pr)
     assert [d["evidence_quote"] for d in mixed] == ["real source line"]
+
+
+def test_to_comment_missing_title_is_empty_not_fabricated_untitled():
+    """Regression #866: a missing model title became the
+    fabricated placeholder "untitled", which dedupe's
+    identical-title clause and expert-agreement's title clause
+    treated as a genuine shared title — collapsing distant
+    title-less findings and forging the >=2-expert quorum.
+    Missing/blank titles are now "" so every existing
+    empty-title guard fires; real titles pass through (control).
+    (Mutation-verified: restoring the "untitled" fallback
+    re-forges agreement/dedupe collapse.)"""
+    from engine.reviewer import to_comment
+
+    base = {
+        "path": "a.py", "line": 10, "severity": "major",
+        "category": "correctness", "body": "b", "confidence": 0.9,
+    }
+    assert to_comment(dict(base)).title == ""
+    assert to_comment({**base, "title": None}).title == ""
+    assert to_comment({**base, "title": ""}).title == ""
+    assert to_comment({**base, "title": "   "}).title == ""
+    assert to_comment({**base, "title": "real bug"}).title == "real bug"

@@ -39,7 +39,7 @@ from .gitlab import GitLabClient
 from .platform import DeliveryClient
 from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
-from .store import BudgetExceeded, DeadLetter, DeliveryStore, JobClaim
+from .store import _SHA_RE, BudgetExceeded, DeadLetter, DeliveryStore, JobClaim
 
 logger = logging.getLogger(__name__)
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
@@ -159,6 +159,19 @@ def _valid_spend_attempt(attempt: dict) -> bool:
     )
 
 
+def _finite_or_none(value):
+    """JSON-encodable copy of a copied spend-detail field (#873).
+
+    Non-finite floats (inf/nan from a legacy details_json row that
+    json.loads still accepts) sanitize to None so the attestation
+    dict handed to save_review_result(allow_nan=False) can never
+    crash the encoder; every other value passes through verbatim,
+    keeping valid attestations byte-identical."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _retry_after_seconds(error: HTTPError, now: float) -> float:
     headers = error.headers
     retry_after = headers.get("Retry-After") if headers is not None else None
@@ -238,6 +251,23 @@ def _finding_identity(comment: dict) -> tuple[str, str, str]:
     title = _parsed_title(comment)
     key = hashlib.sha256(f"{path}\n{title}".encode("utf-8")).hexdigest()[:16]
     return key, path[:500], title[:300]
+
+
+def _feedback_comment_key(comment: dict) -> tuple[str, int, str | None] | None:
+    """Identity key for matching a review comment to a stored finding, or None.
+
+    The reaction poll keys comments by ``(path, line, body)``; a provider
+    record whose fields are not the scalar shapes Pascal posts (a list path,
+    a bool line, a dict body) can never match a stored finding, and building
+    the key for it raises ``TypeError: unhashable type`` outside the poll's
+    best-effort guard, failing the whole job (#846). Such records are skipped.
+    """
+    path, line, body = comment.get("path"), comment.get("line"), comment.get("body")
+    if not isinstance(path, str) or isinstance(line, bool) or not isinstance(line, int):
+        return None
+    if body is not None and not isinstance(body, str):
+        return None
+    return (path, line, body)
 
 
 def find_addressed(
@@ -771,13 +801,22 @@ class DeliveryWorker:
             command["repo"], command["number"], command["installation_id"]
         )
         head = pull.get("head") if isinstance(pull, dict) else None
+        # Mirror _current_pr's guards plus the store's SHA shape
+        # (#874): a bool/float number (True == 1) or an
+        # empty/non-hex head SHA used to pass here and then raise
+        # at enqueue_review, releasing the command into a
+        # permanent poison retry. Invalid heads drop the command
+        # as "no longer reviewable", like the closed/draft case.
         if (
             not isinstance(pull, dict)
+            or isinstance(pull.get("number"), bool)
+            or not isinstance(pull.get("number"), int)
             or pull.get("number") != command["number"]
             or pull.get("state") != "open"
             or pull.get("draft") is not False
             or not isinstance(head, dict)
             or not isinstance(head.get("sha"), str)
+            or not _SHA_RE.fullmatch(head["sha"])
         ):
             logger.info("review command %s: PR no longer open at a reviewable head", command["command_id"])
             return
@@ -850,19 +889,22 @@ class DeliveryWorker:
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, claim.number)
             return
-        wanted = {
-            (c.get("path"), c.get("line"), c.get("body")): c
-            for c in stored
-            if isinstance(c, dict)
-        }
+        wanted = {}
+        for comment in stored:
+            if not isinstance(comment, dict):
+                continue
+            key = _feedback_comment_key(comment)
+            if key is not None:
+                wanted[key] = comment
         for remote_comment in remote:
             if not isinstance(remote_comment, dict):
                 continue
-            key = (
-                remote_comment.get("path"),
-                remote_comment.get("line"),
-                remote_comment.get("body"),
-            )
+            key = _feedback_comment_key(remote_comment)
+            if key is None:
+                logger.debug(
+                    "reaction feedback skipped a comment with non-scalar fields"
+                )
+                continue
             comment_id = remote_comment.get("id")
             reactions = remote_comment.get("reactions")
             stored_comment = wanted.get(key)
@@ -1612,14 +1654,18 @@ class DeliveryWorker:
         details = raw_details if isinstance(raw_details, dict) else {}
         return {
             "valid": valid,
-            "model": details.get("model"),
-            "provider": details.get("provider"),
-            "quantization": details.get("quantization") or "unknown",
-            "prompt_tokens": details.get("prompt_tokens"),
-            "completion_tokens": details.get("completion_tokens"),
-            "max_prompt_tokens": details.get("max_prompt_tokens"),
-            "max_completion_tokens": details.get("max_completion_tokens"),
-            "completion_limit_parameter": details.get("completion_limit_parameter"),
+            "model": _finite_or_none(details.get("model")),
+            "provider": _finite_or_none(details.get("provider")),
+            "quantization": _finite_or_none(details.get("quantization")) or "unknown",
+            "prompt_tokens": _finite_or_none(details.get("prompt_tokens")),
+            "completion_tokens": _finite_or_none(details.get("completion_tokens")),
+            "max_prompt_tokens": _finite_or_none(details.get("max_prompt_tokens")),
+            "max_completion_tokens": _finite_or_none(
+                details.get("max_completion_tokens")
+            ),
+            "completion_limit_parameter": _finite_or_none(
+                details.get("completion_limit_parameter")
+            ),
             "cost_usd": spend["charged_usd"],
             "budget_usd": spend["limit_usd"],
             "attempts": [
@@ -1627,16 +1673,18 @@ class DeliveryWorker:
                     "attempt_id": item["attempt_id"],
                     "reserved_usd": item["reserved_usd"],
                     "actual_usd": item["actual_usd"],
-                    "generation_id": d.get("generation_id"),
-                    "model": d.get("model"),
-                    "provider": d.get("provider"),
-                    "quantization": d.get("quantization") or "unknown",
-                    "prompt_tokens": d.get("prompt_tokens"),
-                    "completion_tokens": d.get("completion_tokens"),
-                    "max_prompt_tokens": d.get("max_prompt_tokens"),
-                    "max_completion_tokens": d.get("max_completion_tokens"),
-                    "completion_limit_parameter": d.get(
-                        "completion_limit_parameter"
+                    "generation_id": _finite_or_none(d.get("generation_id")),
+                    "model": _finite_or_none(d.get("model")),
+                    "provider": _finite_or_none(d.get("provider")),
+                    "quantization": _finite_or_none(d.get("quantization")) or "unknown",
+                    "prompt_tokens": _finite_or_none(d.get("prompt_tokens")),
+                    "completion_tokens": _finite_or_none(d.get("completion_tokens")),
+                    "max_prompt_tokens": _finite_or_none(d.get("max_prompt_tokens")),
+                    "max_completion_tokens": _finite_or_none(
+                        d.get("max_completion_tokens")
+                    ),
+                    "completion_limit_parameter": _finite_or_none(
+                        d.get("completion_limit_parameter")
                     ),
                 }
                 for item in settled

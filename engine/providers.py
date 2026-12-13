@@ -234,7 +234,9 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
         data = payload.get("data") if isinstance(payload, dict) else None
         canonical = data.get("canonical_slug") if isinstance(data, dict) else None
         if isinstance(canonical, str) and canonical.strip():
-            slug = canonical
+            # Strip so a padded slug still matches clean
+            # generation-record model names (#863).
+            slug = canonical.strip()
     except Exception as e:  # noqa: BLE001 — resolution is best-effort
         logger.warning("canonical slug lookup failed for %s (%s)", model, e)
     if slug is not None:
@@ -263,6 +265,23 @@ _FETCH_TIMEOUT_S = 30.0
 MAX_FETCH_BYTES = 4 * 1024 * 1024
 
 
+def _validate_deadline(value, name: str) -> float:
+    """Fail fast on a timeout that cannot bound anything (#862).
+
+    NaN voids every ``>=``/``>`` comparison downstream (the
+    deadline never fires — reads/polls run unbounded past the
+    promised hard bound), inf does the same, and a negative
+    value is a nonsense deadline. Non-numeric values (str,
+    bool, None where a number is required) raise TypeError
+    instead of a raw comparison error mid-loop."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number of seconds")
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(f"{name} must be finite and non-negative")
+    return result
+
+
 def read_bounded(response, *, cap: int = MAX_FETCH_BYTES,
                  timeout_s: float | None = None) -> bytes:
     """Read at most `cap`+1 bytes; raise ValueError on overflow (#146).
@@ -280,6 +299,8 @@ def read_bounded(response, *, cap: int = MAX_FETCH_BYTES,
     worker review — indefinitely. Past the deadline raises
     TimeoutError so each caller's existing degrade path fires.
     """
+    if timeout_s is not None:
+        timeout_s = _validate_deadline(timeout_s, "timeout_s")
     deadline = None if timeout_s is None else time.monotonic() + timeout_s
     chunks: list[bytes] = []
     total = 0
@@ -574,9 +595,21 @@ def check_rate(rate: float | None, max_rate: float | None) -> None:
 
     ``None`` on either side means "no price known" or "no cap set" —
     an unmeasurable price never blocks a call (see failure policy).
+
+    A non-finite side refuses (#861): NaN compares false against
+    everything, so a NaN rate would ride the RPC past the cap and
+    a NaN cap would silently disable the gate. Non-finite data
+    never wins a comparison — it is refused here, at the choke
+    point, rather than filtered at compare time.
     """
     if rate is None or max_rate is None:
         return
+    if not math.isfinite(rate):
+        raise OverBudgetError(
+            f"cheapest blended rate {rate!r} is not finite — refusing")
+    if not math.isfinite(max_rate):
+        raise OverBudgetError(
+            f"MAX_BLENDED_RATE cap {max_rate!r} is not finite — refusing")
     if rate > max_rate:
         raise OverBudgetError(
             f"cheapest blended rate ${rate * 1e6:.2f}/Mtok exceeds "
@@ -669,6 +702,18 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
     return chars // _CHARS_PER_TOKEN
 
 
+def _check_provider_sequence(value, name: str) -> None:
+    """Reject str/bytes where a sequence of provider slugs is
+    annotated (#865): iterating a string yields its characters,
+    silently degrading an allowlist into a char set (fail-open
+    pin) or a batch pin into single letters. Real sequences
+    (list/tuple/set) and None pass through untouched."""
+    if isinstance(value, (str, bytes)):
+        raise TypeError(
+            f"{name} must be a sequence of provider slugs, not a string"
+        )
+
+
 def _endpoint_candidates(endpoints, est_prompt_tokens: int | None = None,
                          allowed_providers=()
                          ) -> list[tuple[float, float | None, float | None, str]]:
@@ -690,6 +735,7 @@ def _endpoint_candidates(endpoints, est_prompt_tokens: int | None = None,
     slug (#452). Latency/throughput for tie-breaking come from the
     best row at that worst rate (fastest wins — ``_speed_key``).
     """
+    _check_provider_sequence(allowed_providers, "allowed_providers")
     approved = None
     if allowed_providers:
         approved = {
@@ -901,6 +947,7 @@ def provider_cost_bounds(
         raise UnpriceableRoute("route has no supported pricing catalog")
     if not isinstance(provider_slug, str) or not provider_slug.strip():
         raise UnpriceableRoute("route is not pinned to one provider")
+    _check_provider_sequence(allowed_providers, "allowed_providers")
     approved = {
         str(p).strip().lower() for p in allowed_providers if str(p or "").strip()
     }
@@ -1190,8 +1237,11 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
             available = endpoints.get("available")
             if isinstance(available, list):
                 entries = [entry for entry in available if isinstance(entry, dict)]
+                # Normalize at extraction (#863): strip each name so
+                # live, journalled, and rebuilt facts are
+                # byte-identical (the journal rebuild strips too).
                 models = [
-                    entry["model"]
+                    entry["model"].strip()
                     for entry in entries
                     if isinstance(entry.get("model"), str) and entry["model"].strip()
                 ]
@@ -1202,7 +1252,7 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
                 # upstream that was merely available.
                 selected = next(
                     (
-                        entry["model"]
+                        entry["model"].strip()
                         for entry in entries
                         if entry.get("selected") is True
                         and isinstance(entry.get("model"), str)
@@ -1250,6 +1300,7 @@ def get_generation_stats(
         r"gen-[0-9A-Za-z-]+", generation_id
     ):
         raise ValueError("invalid OpenRouter generation id")
+    wait_s = _validate_deadline(wait_s, "wait_s")
     query = urlencode({"id": generation_id})
     waited = 0.0
     last_404: urllib.error.HTTPError | None = None
