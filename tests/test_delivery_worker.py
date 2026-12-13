@@ -3180,3 +3180,14 @@ def test_repo_context_unusable_rows_do_not_starve_valid_files(tmp_path, monkeypa
     worker._add_repo_context(claim, files)
     assert "context" in files[0]          # largest patch kept
     assert "context" not in files[-1]     # smallest patch beyond the cap
+
+
+def test_valid_spend_attempt_rejects_blank_model():
+    """#923: the non-empty-model conjunct refuses a spend settled
+    with model='' (and non-string models) instead of validating it."""
+    from delivery.worker import _valid_spend_attempt
+
+    assert _valid_spend_attempt(_valid_attempt_details()) is True
+    assert _valid_spend_attempt(_valid_attempt_details(model="")) is False
+    assert _valid_spend_attempt(_valid_attempt_details(model=5)) is False
+    assert _valid_spend_attempt(_valid_attempt_details(model=None)) is False
