@@ -551,7 +551,11 @@ class GitLabClient:
             "failure": "failed",
             "error": "failed",
         }
-        if state not in state_map:
+        # Tuple membership (#871, mirroring the GitHub twin): it
+        # compares by equality and never hashes, so an unhashable
+        # state (list/dict) raises this ValueError instead of a
+        # TypeError from the dict lookup below.
+        if state not in ("pending", "success", "error", "failure"):
             raise ValueError("status state must be pending, success, error, or failure")
         if not isinstance(description, str):
             raise ValueError("status description must be a string")
