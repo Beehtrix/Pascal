@@ -530,6 +530,17 @@ class Settings:
                 finite = False
             if not finite:
                 raise ValueError(f"{name} must be finite")
+        # Finiteness alone let a negative timeout, a zero rate or a
+        # confidence floor above 1.0 through, so the worker started and
+        # then timed out or dropped every finding (#1241).
+        if not 0.0 < self.timeout_s:
+            raise ValueError("timeout_s must be positive")
+        if not 0.0 < self.max_blended_rate:
+            raise ValueError("max_blended_rate must be positive")
+        if not 0.0 <= self.batch_wait_s:
+            raise ValueError("batch_wait_s must not be negative")
+        if not 0.0 <= self.min_confidence <= 1.0:
+            raise ValueError("min_confidence must be between 0 and 1")
         if self.max_comments is not None and (
             isinstance(self.max_comments, bool)
             or not isinstance(self.max_comments, int)

@@ -554,7 +554,11 @@ def test_settings_rejects_bool_numeric_knobs(tmp_path, monkeypatch, field, bad):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("NVIDIA_API_KEY", "nv")
     settings = Settings.from_env()
-    for good in (0.5, 1.0, 0.0):
+    # 0.0 stays legal only for the knobs a zero value can mean
+    # (batch_wait_s: no wait); a zero timeout or budget is refused by
+    # the range checks (#1241).
+    good_values = (0.5, 1.0) if field in ("timeout_s", "max_blended_rate") else (0.5, 1.0, 0.0)
+    for good in good_values:
         replace(settings, **{field: good})  # real numbers still pass
     with pytest.raises(ValueError, match=f"{field} must be finite"):
         replace(settings, **{field: bad})
@@ -927,3 +931,27 @@ def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):
     s = Settings.from_env()
     assert s.routes[0].provider == "openrouter"
     assert s.model == "meta/muse-ember-1.1:free"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("min_confidence", 2.0),
+        ("min_confidence", -1.0),
+        ("timeout_s", 0),
+        ("timeout_s", -3600),
+        ("max_blended_rate", -1),
+        ("batch_wait_s", -1),
+    ],
+)
+def test_settings_reject_out_of_range_numbers(tmp_path, monkeypatch, field, value):
+    """#1241: the finite check was the only bound, so a negative
+    timeout or a confidence floor of 2.0 started a worker that could
+    never pass the gate."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+
+    settings = Settings.from_env()
+    with pytest.raises(ValueError, match=field):
+        replace(settings, **{field: value})
