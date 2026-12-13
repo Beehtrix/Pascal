@@ -3015,3 +3015,43 @@ def test_budgeted_definitive_4xx_falls_through_to_next_route(tmp_path, monkeypat
     assert attempts[-1]["state"] == "settled"
     assert all(a["state"] == "not_sent" for a in attempts[:-1])
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+def test_legacy_journal_fallback_accepts_suffixed_and_unsuffixed_canonical(monkeypatch):
+    """#1006: for a `:free` model the live canonical_slug drops the
+    `:free` suffix the served model carries
+    (`meta/muse-ember-1.1-20261208:free`), so the legacy-journal
+    fallback attested valid records invalid. Accept both forms."""
+    monkeypatch.setattr(
+        client_mod.providers,
+        "canonical_model_slug",
+        lambda base_url, model, api_key: "meta/muse-ember-1.1-20261208",
+    )
+    names = client_mod._journalled_served_model_names(
+        {}, "https://openrouter.ai/api/v1", "k", "meta/muse-ember-1.1:free"
+    )
+    assert names == (
+        "meta/muse-ember-1.1-20261208",
+        "meta/muse-ember-1.1-20261208:free",
+    )
+
+
+def test_legacy_journal_fallback_no_duplicate_when_canonical_carries_suffix(monkeypatch):
+    monkeypatch.setattr(
+        client_mod.providers,
+        "canonical_model_slug",
+        lambda base_url, model, api_key: "m/x-20260826:free",
+    )
+    names = client_mod._journalled_served_model_names(
+        {}, "https://openrouter.ai/api/v1", "k", "m/x:free"
+    )
+    assert names == ("m/x-20260826:free", "m/x-20260826")
+    # Plain (unvarianted) request keeps the single canonical name.
+    monkeypatch.setattr(
+        client_mod.providers,
+        "canonical_model_slug",
+        lambda base_url, model, api_key: "m/x-20260826",
+    )
+    assert client_mod._journalled_served_model_names(
+        {}, "https://openrouter.ai/api/v1", "k", "m/x"
+    ) == ("m/x-20260826",)
