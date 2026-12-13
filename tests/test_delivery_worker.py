@@ -3250,3 +3250,41 @@ def test_valid_spend_attempt_rejects_invalid_attestation():
         _valid_attempt_details(attestation_valid=1)) is False
     assert _valid_spend_attempt(
         _valid_attempt_details(attestation_valid=None)) is False
+
+
+def test_attestation_invalid_with_outstanding_reservation(tmp_path):
+    """#920: a valid settled attempt does NOT attest valid spend while
+    a second reservation is still unresolved (reserved_usd != 0)."""
+    from types import SimpleNamespace
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    claim = SimpleNamespace(
+        job_id=job.job_id, repo="owner/repo", number=17,
+        head_sha="a" * 40, prompt_version=PROMPT_VERSION,
+    )
+    det = {
+        "model": "model-x", "provider": "ProviderX", "prompt_tokens": 10,
+        "completion_tokens": 4, "max_prompt_tokens": 1000,
+        "max_completion_tokens": 100,
+        "completion_limit_parameter": "max_completion_tokens",
+        "attestation_valid": True,
+    }
+    store.reserve_attempt(job.job_id, "good", "0.001")
+    store.record_attempt_response(
+        job.job_id, "good", {"generation_id": "g1", "response_content": "[]"})
+    store.settle_attempt(job.job_id, "good", "0.0005",
+                         details=dict(det, actual_cost_usd="0.0005"))
+    # Control: no outstanding reservation attests valid.
+    assert worker._attestation(claim)["valid"] is True
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+    store.reserve_attempt(job.job_id, "outstanding", "0.001")
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0.001"
+    assert store.spend_state(job.job_id)["blocked"] is False
+    assert worker._attestation(claim)["valid"] is False
