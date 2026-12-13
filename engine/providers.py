@@ -157,6 +157,16 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
         my_flight = threading.Event()
         try:
             with _CATALOG_CACHE_LOCK:
+                # Double-check under the lock (#1038): the read above is
+                # a stale snapshot — a fetch that completed between that
+                # read and this registration must be honored here, or the
+                # delayed caller becomes a second leader and overwrites
+                # the fresh entry (possibly with []). Read the dict
+                # directly: _bounded_cache_get acquires this same
+                # non-reentrant lock.
+                current = _catalog_cache.get(key)
+                if current is not None and time.monotonic() - current[0] < CATALOG_TTL_S:
+                    return current[1]
                 flight = _ENDPOINT_FLIGHTS.setdefault(key, my_flight)
             if flight is not my_flight:
                 flight.wait()
