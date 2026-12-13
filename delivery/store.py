@@ -826,6 +826,11 @@ class DeliveryStore:
             or max_attempts <= 0
         ):
             raise ValueError("max_attempts must be a positive integer")
+        # #857: validate the out-param up front — an append-less
+        # dead_lettered would raise AttributeError mid-transaction
+        # and roll back the dead-letter, wedging the queue.
+        if dead_lettered is not None and not isinstance(dead_lettered, list):
+            raise ValueError("dead_lettered must be a list or None")
         current = time.time() if now is None else _to_float(now)
         if (
             not _is_finite(current)
