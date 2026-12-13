@@ -572,11 +572,11 @@ def test_pin_flip_misses_cached_entry(tmp_path, monkeypatch):
     assert seen["n"] == 1
     assert seen["extra_body"]["provider"] == {"only": ["ProviderA"], "allow_fallbacks": False}
     holder["slug"] = "ProviderB"
-    out2 = client_mod.chat(msgs, _settings(routes=route), "v1")
+    client_mod.chat(msgs, _settings(routes=route), "v1")
     assert seen["n"] == 2  # missed A's entry, re-sent under B
     assert seen["extra_body"]["provider"] == {"only": ["ProviderB"], "allow_fallbacks": False}
     # Same pin again -> cached hit
-    out3 = client_mod.chat(msgs, _settings(routes=route), "v1")
+    client_mod.chat(msgs, _settings(routes=route), "v1")
     assert seen["n"] == 2
 
 
