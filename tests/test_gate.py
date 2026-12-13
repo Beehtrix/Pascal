@@ -411,3 +411,15 @@ def test_missing_title_findings_do_not_collapse_or_forge_agreement():
     e = _c(line=10, title="same bug", expert_origin="correctness")
     f = _c(line=200, title="Same Bug", expert_origin="security")
     assert filter_expert_agreement([e, f], min_experts=2) == [e]
+
+
+def test_changed_right_lines_huge_hunk_start_fails_closed():
+    """Regression #1239: a >4300-digit hunk start raised ValueError
+    from int() on the added-line gate's critical path. An
+    over-long start is an unparseable header: skip the hunk,
+    authorize nothing, never raise (plain and combined arms)."""
+    assert changed_right_lines("@@ -1,1 +" + "9" * 5000 + " @@\n+x\n") == set()
+    assert changed_right_lines(
+        "@@@ -1,1 -1,1 +" + "9" * 5000 + " @@@\n++x\n") == set()
+    # Control: a normal header still parses.
+    assert changed_right_lines("@@ -1,1 +1 @@\n+x\n") == {1}
