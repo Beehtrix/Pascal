@@ -915,9 +915,13 @@ def _call_budgeted_route(
                 )
             actual_cost = bounds.upper_charge(prompt_tokens, completion_tokens)
             actual_model = getattr(response, "model", None)
+            # Validity includes not-truncated at the journal stage (#1033):
+            # a crash between this record_response and the settle-fold
+            # below must not leave a journal recovery reads as valid.
             valid = (
                 actual_model == model
                 and completion_tokens <= budget.max_completion_tokens
+                and not truncated
             )
             details = response_identity | {
                 "model": actual_model,
@@ -1255,6 +1259,16 @@ def _recover_budgeted_response(
                     # real charge from above.
                     actual_cost = saved_cost
                 details = identity
+                # Mirror the OpenRouter branch (#1033): a journalled
+                # length-truncated response is settled at its usage
+                # charge but its attestation is invalidated, so the
+                # post-settle refusal below fires instead of returning
+                # partial content. (New journals already carry
+                # attestation_valid=False; this covers journals written
+                # before the journal-stage fix.)
+                if identity.get("truncated") is True:
+                    details = dict(details)
+                    details["attestation_valid"] = False
                 budget.settle(attempt["attempt_id"], actual_cost, details=details)
             except (SpendAttemptUnsettled, SpendBreachError):
                 raise
