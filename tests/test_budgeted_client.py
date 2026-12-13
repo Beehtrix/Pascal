@@ -3795,3 +3795,23 @@ def test_budgeted_openai_recovery_refuses_journal_with_foreign_model(
         )
     # The spend is still accounted (settled), content refused.
     assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
+
+
+def test_journalled_inline_facts_strip_served_models_entries():
+    """Regression #863 (rebuild leg): _journalled_inline_spend_facts
+    stripped selected_model but kept raw served_models entries,
+    so facts rebuilt from a legacy (raw) journal differed from
+    the normalized live facts. Rebuild now strips entries too,
+    making live/journalled/rebuilt facts byte-identical.
+    (Mutation-verified: keeping raw entries re-fails this test.)
+    """
+    identity = {"inline_spend_facts": {
+        "selected_model": "  m/x-dated  ",
+        "served_models": ["  m/x-dated  ", "other/m ", "  ", 42],
+        "provider_name": "ProviderX",
+        "inline_prompt_tokens": 10,
+        "inline_completion_tokens": 20,
+    }}
+    facts = client_mod._journalled_inline_spend_facts(identity)
+    assert facts["selected_model"] == "m/x-dated"
+    assert facts["served_models"] == ["m/x-dated", "other/m"]
