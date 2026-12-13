@@ -52,6 +52,21 @@ def test_parse_repo_config_context_files_normalized_and_filtered():
     assert config.context_files == ("openapi.yaml", "docs/api.md")
 
 
+def test_parse_repo_config_context_files_drops_empty_segments():
+    """Regression #938: _clean_context_files' `part not in ("", ".",
+    "..")` guard — deleting the "" conjunct admits `docs//api.md`
+    (empty segment from `//`), suite green (mutation-verified).
+    The existing pin covers `../` and leading `/` only. Trailing
+    slash and `@file:`-prefixed empty segments drop the same way;
+    a valid sibling survives untouched."""
+    config = parse_repo_config(
+        """
+        context_files = ["docs//api.md", "ok.yaml", "docs/", "@file:a//b.yaml"]
+        """
+    )
+    assert config.context_files == ("ok.yaml",)
+
+
 def test_fetch_repo_rules_fetches_contracts_capped(tmp_path):
     from engine.rules import MAX_CONTRACT_CHARS, fetch_repo_rules
 
