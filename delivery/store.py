@@ -463,7 +463,19 @@ class DeliveryStore:
                     for row in conn.execute("PRAGMA index_list(review_jobs)")
                 )
                 needs_converge = _has_uq_dup and _has_table_unique
-                if needs_pass_mode or needs_rebuild or needs_converge:
+                # #970: a pass_mode-present table with NO 5-col
+                # uniqueness at all satisfied none of the gates above,
+                # so init was a silent no-op and the DB-level dedup
+                # guarantee the fresh schema promises was never
+                # restored. Detect it structurally (verbatim-DDL
+                # regexes miss too much, cf. #971) and restore via the
+                # else-branch unique index below. A missing pass_mode
+                # column is handled by the ALTER path, not here.
+                _has_five_col_unique = _has_table_unique or _has_uq_dup
+                needs_unique_restore = (
+                    "pass_mode" in job_columns and not _has_five_col_unique
+                )
+                if needs_pass_mode or needs_rebuild or needs_converge or needs_unique_restore:
                     # Snapshot FK violations before migrating (#702):
                     # the post-rebuild check below must only fail on
                     # orphans the rebuild itself introduces, not on
