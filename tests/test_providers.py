@@ -1744,3 +1744,30 @@ def test_provider_cost_bounds_rejects_string_allowed_providers():
                 "https://openrouter.ai/api/v1", "m", "StreamLake", "k",
                 allowed_providers=bad,
             )
+
+
+def test_check_rate_refuses_non_finite_rate_and_cap():
+    """Regression #861: check_rate(nan, cap) and
+    check_rate(huge, nan) both returned silently — NaN compares
+    false against everything, so a NaN rate rode the RPC past
+    MAX_BLENDED_RATE and a NaN cap disabled the gate. The choke
+    point now refuses any non-finite side (rate or cap) with
+    OverBudgetError; finite comparisons and None semantics are
+    unchanged (controls). (Mutation-verified: dropping the
+    finite checks re-fails this test silently-passing.)"""
+    import math
+
+    cap = 2e-6
+    for bad_rate in (math.nan, math.inf, -math.inf):
+        with pytest.raises(providers.OverBudgetError):
+            providers.check_rate(bad_rate, cap)
+    for bad_cap in (math.nan, math.inf, -math.inf):
+        with pytest.raises(providers.OverBudgetError):
+            providers.check_rate(1e-6, bad_cap)
+    # Controls: finite under-cap passes, over-cap refuses, None passes.
+    providers.check_rate(1e-6, cap)
+    providers.check_rate(None, cap)
+    providers.check_rate(1e-6, None)
+    providers.check_rate(None, None)
+    with pytest.raises(providers.OverBudgetError):
+        providers.check_rate(3e-6, cap)
