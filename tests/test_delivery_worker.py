@@ -1865,7 +1865,13 @@ def test_lease_renewal_loop_stops_at_max_total_age(tmp_path, monkeypatch):
         return True
 
     store.renew_lease = counting_renew  # instance attr: called unbound
-    monkeypatch.setattr(worker_mod, "_MAX_TOTAL_LEASE_S", 0.05)
+    # Cap raised 0.05 -> 2.0: the loop deadline is
+    # max(4*lease_seconds=0.24s, cap), so the old cap never bound —
+    # under CI load the thread could hit the 0.24s deadline before
+    # logging the 3rd consecutive failure ("failing repeatedly").
+    # A 2.0s cap gives the assertions a deterministic margin; the
+    # loop still exits via the deadline when renewals succeed/fail.
+    monkeypatch.setattr(worker_mod, "_MAX_TOTAL_LEASE_S", 2.0)
     worker = DeliveryWorker(
         store, cast(GitHubApp, FakeGitHub()), _settings(),
         budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.06,
@@ -1894,7 +1900,13 @@ def test_lease_renewal_loop_warns_on_persistent_failure(tmp_path, monkeypatch, c
         raise RuntimeError("db gone")
 
     store.renew_lease = always_fail
-    monkeypatch.setattr(worker_mod, "_MAX_TOTAL_LEASE_S", 0.05)
+    # Cap raised 0.05 -> 2.0: the loop deadline is
+    # max(4*lease_seconds=0.24s, cap), so the old cap never bound —
+    # under CI load the thread could hit the 0.24s deadline before
+    # logging the 3rd consecutive failure ("failing repeatedly").
+    # A 2.0s cap gives the assertions a deterministic margin; the
+    # loop still exits via the deadline when renewals succeed/fail.
+    monkeypatch.setattr(worker_mod, "_MAX_TOTAL_LEASE_S", 2.0)
     worker = DeliveryWorker(
         store, cast(GitHubApp, FakeGitHub()), _settings(),
         budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.06,

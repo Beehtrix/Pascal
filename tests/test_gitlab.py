@@ -690,3 +690,17 @@ def test_list_review_comments_normalizes_nonstring_bodies():
         {"id": 9, "path": "a.py", "line": 3, "body": "", "reactions": {}},
     ]
     assert all(isinstance(c["body"], str) for c in out)
+
+
+def test_gitlab_webhook_non_latin1_token_rejected_401_not_crash(tmp_path):
+    """Regression #961: a token header that cannot latin-1-encode
+    (e.g. "secret€") must 401 invalid_token — the try/except around
+    compare_digest is load-bearing; replacing it with the bare call
+    lets UnicodeEncodeError escape as a 500."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers = {"X-Gitlab-Token": "secret€", "X-Gitlab-Event-UUID": "evt-uni"}
+    body = json.dumps(_mr_payload()).encode()
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        401, {"status": "invalid_token"},
+    )
+    assert store.claim_next(worker_id="w") is None

@@ -744,3 +744,58 @@ def test_list_review_comments_normalizes_nonstring_bodies(tmp_path):
         {"id": 10, "body": ""},
     ]
     assert all(isinstance(c["body"], str) for c in out)
+
+
+
+def test_create_status_rejects_missing_or_empty_context(tmp_path, monkeypatch):
+    """Regression #959: create_status requires a non-empty string
+    context — deleting the guard posted {"context": "", ...} to the
+    statuses API. Empty/non-string contexts must raise ValueError
+    pre-flight and post nothing."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(payload)
+        return {"id": 1}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    for bad_context in ("", None, 123):
+        with pytest.raises(ValueError, match="context is required"):
+            app.create_status(
+                "o/r", "a" * 40, 3, "success", "d", context=bad_context)
+    assert calls == []  # nothing was posted
+
+
+def test_create_review_rejects_events_outside_comment_approve(tmp_path, monkeypatch):
+    """Regression #958: create_review only posts COMMENT/APPROVE —
+    deleting the allowlist posted REQUEST_CHANGES and returned its
+    id. Any other event must raise ValueError pre-flight."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(payload)
+        return {"id": 42}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    comment = {"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "finding"}
+    for bad_event in ("REQUEST_CHANGES", "DISMISS", "", None):
+        with pytest.raises(ValueError, match="COMMENT or APPROVE"):
+            app.create_review(
+                "owner/repo", 17, 3, commit_id="a" * 40, body="b",
+                comments=[comment], event=bad_event,
+            )
+    assert calls == []  # nothing was posted
+    # The two allowed events still post.
+    app.create_review(
+        "owner/repo", 17, 3, commit_id="a" * 40, body="b",
+        comments=[comment], event="COMMENT",
+    )
+    app.create_review(
+        "owner/repo", 17, 3, commit_id="a" * 40, body="b",
+        comments=[], event="APPROVE",
+    )
+    assert [c["event"] for c in calls] == ["COMMENT", "APPROVE"]

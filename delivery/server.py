@@ -475,12 +475,10 @@ def create_server(
                         self._send(400, {"status": "invalid_limit"})
                         return
                     limit = max(1, min(limit, 100))
-                    jobs = store.recent_jobs(limit=limit)
-                    for job in jobs:
-                        # recent_jobs sets comments_count to the full total;
-                        # truncating here must not recompute it from the
-                        # capped list (#141).
-                        job["comments"] = job["comments"][:10]
+                    # Cap comments at parse time (#945): comments_count
+                    # is the full total from the store, the list itself
+                    # is capped to the 10 the dashboard serves (#141).
+                    jobs = store.recent_jobs(limit=limit, comments_limit=10)
                     self._send(200, {"jobs": jobs})
             else:
                 self._send(404, {"status": "not_found"})
