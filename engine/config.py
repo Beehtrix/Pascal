@@ -593,8 +593,12 @@ class Settings:
     ) -> "Settings":
         load_dotenv(install_dir=dotenv_install_dir)
         routes = _resolve_routes(
-            model=model or os.environ.get("REVIEW_MODEL") or None,
-            base_url=os.environ.get("REVIEW_BASE_URL") or None,
+            model=(
+                (model or "").strip()
+                or os.environ.get("REVIEW_MODEL", "").strip()
+                or None
+            ),
+            base_url=(os.environ.get("REVIEW_BASE_URL", "").strip() or None),
             api_key=os.environ.get("REVIEW_API_KEY") or None,
         )
         primary = routes[0]

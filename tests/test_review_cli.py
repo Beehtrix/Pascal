@@ -1024,3 +1024,40 @@ def test_parse_unified_diff_drops_empty_filename_files():
     # Control: a normal diff is kept whole.
     names = [f["filename"] for f in cli.parse_unified_diff(SAMPLE_DIFF)]
     assert "src/a.py" in names and all(names)
+
+
+def test_apply_suggestions_long_basename_applies(tmp_path):
+    """Regression #880: the --fix temp file used the full target
+    basename as its mkstemp prefix; at >=243-byte basenames the temp
+    name exceeds the 255-byte filename cap, raises ENAMETOOLONG,
+    and the blanket `except OSError: continue` silently dropped the
+    suggestion. A fixed short prefix must apply regardless."""
+    name = "a" * 243 + ".py"  # 246-byte basename
+    (tmp_path / name).write_text("old line\n")
+    comments = [
+        _comment(path=name, line=1, title="fix", suggestion="new line"),
+    ]
+    applied = cli.apply_suggestions(comments, tmp_path, allowed_paths={name})
+    assert applied == [{"path": name, "line": 1, "title": "fix"}]
+    assert (tmp_path / name).read_text() == "new line\n"
+
+
+def test_apply_suggestions_surfaces_non_enametoolong_oserror(tmp_path, monkeypatch):
+    """Regression #880: a non-ENAMETOOLONG OSError during the
+    temp+replace write (e.g. EACCES) must surface, not be swallowed
+    by the blanket `except OSError: continue` that under-reported
+    what --fix did."""
+    import errno
+
+    (tmp_path / "a.py").write_text("old line\n")
+
+    def _boom(*args, **kwargs):
+        raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(cli.tempfile, "mkstemp", _boom)
+    comments = [
+        _comment(path="a.py", line=1, title="fix", suggestion="new line"),
+    ]
+    with pytest.raises(OSError):
+        cli.apply_suggestions(comments, tmp_path, allowed_paths={"a.py"})
+    assert (tmp_path / "a.py").read_text() == "old line\n"

@@ -1708,3 +1708,33 @@ def test_mark_review_posted_rejects_wrong_marker(tmp_path):
     result = store.get_review_result(job.job_id)
     assert result["state"] == "posted"
     assert result["review_id"] == 42
+
+
+def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
+    """#918: block_review_result's state allowlist refuses states
+    other than ready/posting — a posted result (live GitHub review)
+    or a dry_run result can never be rewritten to blocked."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    # posted: ready -> posting -> posted (id 42), then block refuses.
+    posted_job = _enqueue(store, delivery_id="posted-1", number=18)
+    store.save_review_result(posted_job.job_id, "marker-p", {"comments": [1]})
+    assert store.begin_review_post(posted_job.job_id, "marker-p") is True
+    assert store.mark_review_posted(posted_job.job_id, "marker-p", 42) is True
+    with pytest.raises(SpendSettlementConflict, match="cannot be blocked"):
+        store.block_review_result(posted_job.job_id, "marker-p", "why")
+    assert store.get_review_result(posted_job.job_id)["state"] == "posted"
+
+    # dry_run: saved directly in dry_run state, block refuses.
+    dry_job = _enqueue(store, delivery_id="dry-1", number=19)
+    store.save_review_result(dry_job.job_id, "marker-d", {"comments": []},
+                             state="dry_run")
+    with pytest.raises(SpendSettlementConflict, match="cannot be blocked"):
+        store.block_review_result(dry_job.job_id, "marker-d", "why")
+    assert store.get_review_result(dry_job.job_id)["state"] == "dry_run"
+
+    # Controls: ready and posting still block.
+    ready_job = _enqueue(store, delivery_id="ready-1", number=20)
+    store.save_review_result(ready_job.job_id, "marker-r", {"comments": []})
+    assert store.block_review_result(ready_job.job_id, "marker-r", "why") is True
+    assert store.get_review_result(ready_job.job_id)["state"] == "blocked"

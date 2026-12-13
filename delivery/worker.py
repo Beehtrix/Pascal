@@ -1722,7 +1722,12 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "no_comments"}
-        if result.get("attestation", {}).get("valid") is not True:
+        # Shape-check the attestation (#875): the .get default only
+        # helps when the key is absent; a present-but-corrupt value
+        # (None/list/...) raised AttributeError to the catch-all
+        # and burned attempts as transient instead of blocking.
+        _attestation = result.get("attestation")
+        if not isinstance(_attestation, dict) or _attestation.get("valid") is not True:
             if state in {"ready", "posting"}:
                 self.store.block_review_result(
                     claim.job_id, marker, "required spend attestation unavailable"
@@ -1744,7 +1749,11 @@ class DeliveryWorker:
         ) as exc:  # noqa: BLE001 — retry read-only reconciliation after lease expiry
             logger.warning("review post preflight deferred (%s)", type(exc).__name__)
             return {"job_id": claim.job_id, "status": "retry_later"}
-        if pull["head"]["sha"] != result["head_sha"]:
+        # A missing/non-str stored head_sha can never equal the
+        # PR's current head — route it to the head-changed block
+        # instead of raising KeyError to the catch-all (#875).
+        _stored_sha = result.get("head_sha")
+        if not isinstance(_stored_sha, str) or pull["head"]["sha"] != _stored_sha:
             self.store.block_review_result(
                 claim.job_id, marker, "PR head changed before review submission"
             )
