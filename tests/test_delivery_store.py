@@ -1488,3 +1488,22 @@ def test_recent_jobs_comments_limit_caps_list_but_keeps_true_count(tmp_path):
             pass
         else:
             raise AssertionError(f"comments_limit={bad!r} accepted")
+
+
+def test_mark_review_posted_rejects_wrong_marker(tmp_path):
+    """#915: mark_review_posted requires the caller's marker to match
+    the stored one — a wrong-marker call refuses instead of recording
+    the result posted under a foreign marker."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+
+    with pytest.raises(SpendSettlementConflict, match="marker does not match"):
+        store.mark_review_posted(job.job_id, "WRONG", 42)
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+    # Control: the correct marker marks posted.
+    assert store.mark_review_posted(job.job_id, "marker-1", 42) is True
+    result = store.get_review_result(job.job_id)
+    assert result["state"] == "posted"
+    assert result["review_id"] == 42
