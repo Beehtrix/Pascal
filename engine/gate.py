@@ -61,6 +61,21 @@ _COMBINED_HUNK = re.compile(
 )
 
 
+def _hunk_start(match: re.Match[str] | None) -> int | None:
+    """Return the new-side start of a hunk header, or None if unreadable.
+
+    `int()` refuses a digit run over `sys.int_info.str_digits` (4300 by
+    default) with ValueError; an unreadable header must skip that hunk
+    and fail closed for the file, not abort the whole review (#1239).
+    """
+    if match is None:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
 def changed_right_lines(patch: str | None) -> set[int]:
     """Return new-side added lines from a unified diff patch.
 
@@ -76,12 +91,12 @@ def changed_right_lines(patch: str | None) -> set[int]:
     for line in patch.splitlines():
         if line.startswith("@@@"):
             match = _COMBINED_HUNK.match(line)
-            right_line = int(match.group(1)) if match else None
+            right_line = _hunk_start(match)
             combined = right_line is not None
             continue
         if line.startswith("@@"):
             match = _HUNK.match(line)
-            right_line = int(match.group(1)) if match else None
+            right_line = _hunk_start(match)
             combined = False
             continue
         if right_line is None or line.startswith("\\"):

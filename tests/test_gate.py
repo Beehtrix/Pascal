@@ -411,3 +411,12 @@ def test_missing_title_findings_do_not_collapse_or_forge_agreement():
     e = _c(line=10, title="same bug", expert_origin="correctness")
     f = _c(line=200, title="Same Bug", expert_origin="security")
     assert filter_expert_agreement([e, f], min_experts=2) == [e]
+
+
+def test_changed_right_lines_fails_closed_on_oversized_hunk_start():
+    """#1239: a hunk start longer than the int() digit limit (4300)
+    raised ValueError out of the added-line gate, so one malformed
+    patch blocked the whole review instead of skipping that file."""
+    digits = "9" * 5000
+    assert changed_right_lines(f"@@ -1,1 +{digits},1 @@\n+x\n") == set()
+    assert changed_right_lines(f"@@@ -1,1 -1,1 +{digits},1 @@@\n++x\n") == set()
