@@ -1613,6 +1613,23 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
         result = prior["result"]
+        if not isinstance(result, dict):
+            # Corrupt-row guard (#1076): `get_review_result` returns
+            # whatever JSON parsed — a legacy/hand-seeded/migrated row
+            # with an array or string payload crashed `.get` below and
+            # every reclaim retried as transient instead of blocking.
+            # Terminal-block it, mirroring the dry-run-recovery branch
+            # above; a dict payload proceeds normally.
+            self.store.block_review_result(
+                claim.job_id, prior["marker"], "stored review result is not an object"
+            )
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "corrupt stored review result",
+            }
         if not result.get("comments") and result.get("rejected_comments"):
             # Mirror the live path (#66): findings existed but were all
             # gated/rejected — post nothing, and never APPROVE a PR the

@@ -3063,6 +3063,35 @@ def test_review_body_escapes_marker_injection_via_intent_proof_and_path():
     assert posted.count("<! -- pascal:lgtm:") == 4
 
 
+@pytest.mark.parametrize("payload", ["[1,2]", '"hello"', "42", "null"])
+def test_worker_resume_blocks_non_object_stored_result(tmp_path, payload):
+    """Regression #1076: a stored result whose JSON is valid but not
+    an object (legacy/hand-seeded row) must reach terminal `blocked`
+    in one reclaim — never crash as AttributeError -> retry_later —
+    and never post anything."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _seed_ready_result(store, comments=[], rejected=[])
+    conn = store._connect()
+    try:
+        conn.execute(
+            "UPDATE review_results SET result_json=? WHERE job_id=?",
+            (payload, job.job_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert result["reason"] == "corrupt stored review result"
+    assert github.create_count == 0
+    # Terminal: a second reclaim finds the job blocked, not pending.
+    again = worker.run_once(worker_id="test", now=time.time())
+    assert again is None or again["status"] == "blocked"
 def test_repo_context_unusable_rows_do_not_starve_valid_files(tmp_path, monkeypatch):
     """Regression #1078: the 20-file cap slice ran BEFORE the filename
     filter, so 20 filename-less rows with large patches consumed every

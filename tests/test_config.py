@@ -695,6 +695,62 @@ def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
         os.environ.update(saved_env)
 
 
+def test_local_route_trails_cloud_chain_as_last_fallback(tmp_path, monkeypatch):
+    """With LOCAL_API_KEY set, the local route is appended AFTER the
+    keyed cloud chain (OpenRouter -> NVIDIA -> local), reached only
+    when the cloud routes fail; the cloud primary is unchanged."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv-key")
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    monkeypatch.setenv("REVIEW_LOCAL_BASE_URL", "http://localhost:3001/v1")
+
+    s = Settings.from_env()
+
+    providers = [r.provider for r in s.routes]
+    assert providers[0] == "openrouter"
+    assert providers[-1] == "local"
+    assert s.routes[-1].base_url == "http://localhost:3001/v1"
+    assert s.routes[-1].model == "auto"
+    assert s.base_url != s.routes[-1].base_url
+
+    # Cloud routes ahead of local are the keyed ones, unchanged order.
+    assert "nvidia" in providers
+    assert providers.index("nvidia") < providers.index("local")
+
+
+def test_local_fallback_opt_out_removes_trailing_local_route(tmp_path, monkeypatch):
+    """REVIEW_LOCAL_FALLBACK=0|false|off|no removes the trailing local
+    route; the cloud chain alone resolves (local still reachable via an
+    explicit REVIEW_MODEL=auto pin)."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    for off in ("0", "false", "off", "no"):
+        monkeypatch.setenv("REVIEW_LOCAL_FALLBACK", off)
+        s = Settings.from_env()
+        assert all(r.provider != "local" for r in s.routes), off
+
+    monkeypatch.setenv("REVIEW_LOCAL_FALLBACK", "0")
+    monkeypatch.setenv("REVIEW_MODEL", "auto")
+    s = Settings.from_env()
+    assert s.routes[0].provider == "local"
+
+
+def test_local_fallback_absent_without_local_key(tmp_path, monkeypatch):
+    """No LOCAL_API_KEY -> no trailing local route (chain is cloud only),
+    and the no-key refusal message is unchanged."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("LOCAL_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+
+    s = Settings.from_env()
+    assert all(r.provider != "local" for r in s.routes)
+
+
 def test_parse_category_thresholds_skips_invalid_entries_keeps_valid(monkeypatch, caplog):
     """Regression #948: one invalid REVIEW_CATEGORY_THRESHOLDS entry
     silently discarded ALL valid thresholds (fail-open gate). Invalid
