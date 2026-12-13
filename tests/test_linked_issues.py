@@ -158,3 +158,15 @@ def test_fetch_linked_issues_deadline_returns_partial_results(monkeypatch):
     elapsed = time.time() - started
     assert [f["number"] for f in fetched] == [1, 3]
     assert elapsed < 1.5, f"hung issue blocked the fetch for {elapsed:.2f}s"
+
+
+def test_parse_linked_issue_numbers_huge_ref_never_raises():
+    """Regression #1238: a >4300-digit reference raised ValueError
+    from int() (Python's int-string limit), escaping the worker's
+    best-effort '_linked_issues' context and blocking the job.
+    Over-long runs are skipped; a normal reference still parses."""
+    from engine.linked_issues import parse_linked_issue_numbers
+
+    assert parse_linked_issue_numbers("Closes #" + "9" * 5000) == []
+    assert parse_linked_issue_numbers("Closes #12") == [12]
+    assert parse_linked_issue_numbers("Closes #12, fixes #" + "9" * 5000) == [12]
