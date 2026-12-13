@@ -1673,6 +1673,24 @@ def test_reserve_attempt_refused_under_closed_benchmark_experiment(tmp_path):
         store.reserve_attempt(job.job_id, "after-close", "0.10")
 
 
+def test_save_review_result_rejects_non_initial_state(tmp_path):
+    """#913: save_review_result only accepts initial states
+    (ready/dry_run/blocked) — state='posted' (or any other) cannot
+    fabricate a result as if a POST had already happened."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+
+    for bad_state in ("posted", "posting", "bogus", ""):
+        with pytest.raises(ValueError, match="initial result state"):
+            store.save_review_result(
+                job.job_id, f"m-{bad_state}", {"comments": []}, state=bad_state)
+
+    # Control: an initial state saves.
+    assert store.save_review_result(
+        job.job_id, "m-ok", {"comments": []}, state="ready") is True
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+
 def test_mark_review_posted_rejects_wrong_marker(tmp_path):
     """#915: mark_review_posted requires the caller's marker to match
     the stored one — a wrong-marker call refuses instead of recording
