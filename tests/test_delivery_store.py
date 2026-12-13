@@ -1812,6 +1812,120 @@ def test_webhook_deliveries_received_at_index_covers_prune(tmp_path):
     assert "idx_webhook_deliveries_received" in plan
 
 
+def test_unbindable_identity_params_take_unknown_id_surface(tmp_path):
+    """Regression #854: job_id/attempt_id/command_id/lease-token
+    params bound straight into sqlite3 in 19 methods, so a list
+    raised sqlite3.ProgrammingError and a huge int OverflowError
+    instead of each method's unknown-id surface (False / KeyError
+    / [] / ValueError). Identity params now take that surface
+    up front when not str; real ids are unaffected (sibling
+    suites). #267/#677 exemplars spend_state / get_review_result
+    / spend_cap_state included — they still leaked too.
+    (Mutation-verified: removing a guard re-raises the raw
+    sqlite error at that site.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "1.00")
+    store.reserve_attempt(job.job_id, "att-854", "0.10")
+    bads = (["x"], 10**30)
+    for bad in bads:
+        # False-surface (lease/token commands)
+        assert store.renew_lease(bad, "tok") is False
+        assert store.renew_lease(job.job_id, bad) is False
+        assert store.finish(bad, "tok") is False
+        assert store.finish(job.job_id, bad) is False
+        assert store.claim_command(bad, "tok") is False
+        assert store.renew_command_claim(bad, "tok") is False
+        assert store.release_command(bad, "tok") is False
+        assert store.release_command("cmd-x", bad) is False
+        assert store.mark_command_processed(bad) is False
+        assert store.mark_command_processed("cmd-x", claim_token=bad) is False
+        # []-surface
+        assert store.spend_attempts(bad) == []
+        # KeyError-surface
+        for fn in (
+            lambda b=bad: store.set_review_budget(b, "0.10"),
+            lambda b=bad: store.settle_attempt(b, "att-854", "0.10", details={}),
+            lambda b=bad: store.settle_attempt(job.job_id, b, "0.10", details={}),
+            lambda b=bad: store.record_attempt_response(b, "att-854", details={"generation_id": "g"}),
+            lambda b=bad: store.record_attempt_response(job.job_id, b, details={"generation_id": "g"}),
+            lambda b=bad: store.spend_job_identity(b),
+            lambda b=bad: store.release_attempt(b, "att-854", proof="p"),
+            lambda b=bad: store.release_attempt(job.job_id, b, proof="p"),
+            lambda b=bad: store.save_review_result(b, "m854", {}),
+            lambda b=bad: store.begin_review_post(b, "m854"),
+            lambda b=bad: store.rearm_review_post(b, "m854", "tok", retry_after_s=1.0),
+            lambda b=bad: store.block_review_result(b, "m854", "r"),
+            lambda b=bad: store.mark_review_posted(b, "m854", 1),
+            lambda b=bad: store.get_review_result(b),
+            lambda b=bad: store.spend_cap_state(b),
+        ):
+            with pytest.raises(KeyError):
+                fn()
+        # ValueError-surface
+        with pytest.raises(ValueError):
+            store.reserve_attempt(bad, "att-854z", "0.10")
+        with pytest.raises(ValueError):
+            store.spend_state(bad)
+    # None claim_token on mark_command_processed stays valid.
+    assert store.mark_command_processed("cmd-x", claim_token=None) is False
+
+
+def test_int64_overflow_params_raise_value_error(tmp_path):
+    """Regression #855 (follow-up to #266): the positive-int
+    validators checked `> 0` with no upper bound, so values
+    >= 2^63 bound raw OverflowError into sqlite instead of the
+    documented ValueError — enqueue/record_command numbers and
+    installation ids, source_comment_id, read-side PR numbers
+    (latest_review_comments / previous_review_result /
+    record_feedback number), and review_metrics(since=int).
+    Validators now bound at signed-int64 max; `since` binds
+    via float(). Int64-max values still work (controls).
+    (Mutation-verified: dropping the upper bounds re-raises
+    OverflowError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    big = 2**63
+    top = 2**63 - 1
+    # enqueue_review: number / installation_id
+    for kw in ({"number": big}, {"installation_id": big}):
+        with pytest.raises(ValueError):
+            _enqueue(store, delivery_id=f"d-{kw}", **{
+                k: v for k, v in kw.items()})
+    ok = _enqueue(store, delivery_id="d-max", number=top, head_sha="b" * 40)
+    assert ok.job_id
+    # record_command: number / installation_id / source_comment_id
+    base = {"repo": "owner/repo", "number": 17, "installation_id": 3,
+            "command": "review"}
+    for kw in (
+        {"number": big},
+        {"installation_id": big},
+        {"source_comment_id": big},
+    ):
+        with pytest.raises(ValueError):
+            store.record_command(**{**base, **kw})
+    # Read-side PR numbers.
+    with pytest.raises(ValueError):
+        store.latest_review_comments("owner/repo", big)
+    with pytest.raises(ValueError):
+        store.previous_review_result("owner/repo", big, exclude_head_sha="a" * 40)
+    with pytest.raises(ValueError):
+        store.record_feedback(
+            repo="owner/repo", number=big, comment_id=1,
+            sentiment="positive", reaction_count=1,
+        )
+    # Int64-max read-side number is accepted (returns empty).
+    assert store.latest_review_comments("owner/repo", top) == []
+    # review_metrics(since): finite ints >= 2^63 pass the finite
+    # check but overflowed the int64 bind; binding via float()
+    # accepts them (the float(2**63) control always worked).
+    # Ints too huge for float stay ValueError (#608 path).
+    assert store.review_metrics(since=big) is not None
+    assert store.review_metrics(since=10**30) is not None
+    assert store.review_metrics(since=float(big)) is not None
+    with pytest.raises(ValueError):
+        store.review_metrics(since=10**400)
+
+
 def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
     """#853: `x not in {...}` hashes x, so unhashable enum values raised
     raw TypeError instead of the established ValueError at
