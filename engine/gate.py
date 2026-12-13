@@ -181,9 +181,16 @@ def dedupe(comments: Iterable[Comment]) -> list[Comment]:
     """Same file + line within ±3, or identical title: keep the most confident."""
     kept: list[Comment] = []
     for c in sorted(comments, key=lambda c: -c.confidence):
+        # Identical-title clause (#866): empty titles never clash —
+        # "" == "" is not a shared title. (Cross-file identical real
+        # titles are #154's surface, untouched here.)
+        c_title = c.title.strip().lower()
         clash = any(
             o.path == c.path and abs(o.line - c.line) <= 3 for o in kept
-        ) or any(o.title.strip().lower() == c.title.strip().lower() for o in kept)
+        ) or (
+            bool(c_title)
+            and any(o.title.strip().lower() == c_title for o in kept)
+        )
         if not clash:
             kept.append(c)
     return kept
