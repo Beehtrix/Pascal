@@ -3480,3 +3480,77 @@ def test_deliver_builds_body_before_claiming_the_post(tmp_path, monkeypatch):
     assert second is not None and second["status"] == "posted"
     assert github.create_count == 1
     assert store.get_review_result(job.job_id)["state"] == "posted"
+
+
+def test_non_finite_spend_details_block_instead_of_crashing_the_save(
+    tmp_path, monkeypatch
+):
+    """Regression #873: _valid_spend_attempt correctly returns
+    False for prompt_tokens=inf/nan (and model=inf), but
+    _attestation copied the raw non-finite values into the result
+    dict; save_review_result's `allow_nan=False` then raised
+    ValueError, caught as retry_later with NO stored result — the
+    blocked branch was never reached and every reclaim re-ran the
+    review until dead-letter. Non-finite copied fields sanitize
+    to None so the result is always encodable: the job blocks
+    terminally with "attestation unavailable" and the blocked
+    result IS stored. (Seeded via a direct details_json rewrite:
+    settle_attempt itself refuses allow_nan=False dumps, so
+    Infinity/NaN literals only arrive via legacy rows that
+    json.loads still accepts.)"""
+    import json as _json
+    import math
+    import sqlite3
+
+    from delivery.worker import _valid_spend_attempt
+
+    cases = [
+        ("prompt_tokens", math.inf),
+        ("completion_tokens", math.nan),
+        ("model", math.inf),
+    ]
+    for field, bad in cases:
+        assert _valid_spend_attempt(_valid_attempt_details(**{field: bad})) is False
+
+    for field, bad in cases:
+        db = tmp_path / f"nan-{field}.sqlite3"
+        store = DeliveryStore(db)
+        job = _job(store)
+        details = _valid_attempt_details(**{field: bad})["details"]
+        store.set_review_budget(job.job_id, "0.01")
+        store.reserve_attempt(job.job_id, "model-attempt", "0.001")
+        store.record_attempt_response(
+            job.job_id, "model-attempt",
+            {"generation_id": "gen-test", "response_content": "[]"},
+        )
+        store.settle_attempt(
+            job.job_id, "model-attempt", "0.0005",
+            details=_valid_attempt_details()["details"],
+        )
+        # Rewrite the persisted details with the non-finite literal
+        # (default allow_nan=True here is intentional: legacy row).
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "UPDATE spend_attempts SET details_json = ? WHERE job_id = ?",
+                (_json.dumps(details), job.job_id),
+            )
+
+        monkeypatch.setattr(
+            "delivery.worker.review_pr", lambda *a, **kw: []
+        )
+        worker = DeliveryWorker(
+            store, cast(GitHubApp, FakeGitHub()), _settings(),
+            budget_usd="0.01", max_completion_tokens=100,
+        )
+        outcome = worker.run_once(worker_id="test", now=time.time())
+        assert outcome is not None and outcome["status"] == "blocked", (
+            field,
+            outcome,
+        )
+        assert outcome.get("reason") == "attestation unavailable"
+        stored = store.get_review_result(job.job_id)
+        assert stored["state"] == "blocked"
+        att = stored["result"]["attestation"]
+        assert att["valid"] is False
+        assert att[field] is None
+        assert att["attempts"][0][field] is None
