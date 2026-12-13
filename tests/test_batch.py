@@ -548,7 +548,7 @@ def test_record_failure_after_submit_preserves_batch_id(tmp_path, monkeypatch, c
     monkeypatch.chdir(tmp_path)
     _install(monkeypatch, [_submitted("batch_123")])
 
-    def boom(key, batch_id):
+    def boom(key, batch_id, owner=""):
         raise OSError("disk full")
 
     monkeypatch.setattr(batch, "_record", boom)
