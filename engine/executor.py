@@ -54,13 +54,13 @@ class ExecutionResult:
         if self.error:
             return f"check command could not run: {self.error}"
         if self.timed_out:
-            parts = [f"check command timed out (argv={list(self.argv)!r})"]
+            parts = ["check command timed out"]
             if self.stdout_tail:
                 parts.append(f"stdout (tail before timeout):\n{self.stdout_tail}")
             if self.stderr_tail:
                 parts.append(f"stderr (tail before timeout):\n{self.stderr_tail}")
             return "\n".join(parts)
-        parts = [f"check command exit {self.returncode} (argv={list(self.argv)!r})"]
+        parts = [f"check command exit {self.returncode}"]
         if self.stdout_tail:
             parts.append(f"stdout (tail):\n{self.stdout_tail}")
         if self.stderr_tail:
