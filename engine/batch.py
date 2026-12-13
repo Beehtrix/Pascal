@@ -240,6 +240,17 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
         if not choices:
             raise BatchRequestError(
                 f"batch {batch_id} returned no choices for {custom_id}")
+        # A length-truncated completion is a partial answer, never a
+        # successful one (#1034): caching it would serve cut-off review
+        # JSON from the ordinary cache forever. Plain BatchError keeps
+        # the claim (the batch billed for this answer; a resubmit would
+        # duplicate the spend) — reconcile retries next pass and the
+        # caller falls through to the synchronous route.
+        finish_reason = choices[0].get("finish_reason")
+        if finish_reason == "length":
+            raise BatchError(
+                f"batch {batch_id} answer for {custom_id} was truncated "
+                f"(finish_reason=length) — not cached; claim kept")
         content = (choices[0].get("message") or {}).get("content") or ""
         return content
     raise BatchError(f"completed batch {batch_id} has no result for {custom_id}")
