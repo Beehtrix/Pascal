@@ -67,6 +67,12 @@ _ALLOWED_POSTS: dict[str, frozenset[str]] = {
         "/issues/{number}/comments",
     }),
     # delivery/gitlab.py: MR note, MR discussion, MR approve, status
+    # scripts/redeliver.py (#1237): ask GitHub to resend a failed
+    # webhook delivery — the app-scoped deliveries endpoint only, no
+    # repo write surface.
+    "scripts/redeliver.py": frozenset({
+        "/app/hook/deliveries/{}/attempts",
+    }),
     "delivery/gitlab.py": frozenset({
         "/merge_requests/{number}/notes",
         "/merge_requests/{number}/discussions",
