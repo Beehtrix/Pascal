@@ -587,6 +587,52 @@ def test_a_record_cost_that_is_not_a_decimal_is_still_settled():
     assert unusable[1]["cost_basis"] == "openrouter:response-usage-cost"
 
 
+def test_a_negative_record_cost_is_ignored_not_a_disagreement():
+    """#904: a generation record reporting a negative total_cost is not a
+    cost at all — _record_cost rejects it, so the attestation rests on the
+    response's own figures instead of flipping to a cost-sources-disagree
+    refusal against a valid inline attestation."""
+    negative_record = {
+        "id": "gen-test",
+        "model": "model-x-20260826",
+        "provider_name": "ProviderX",
+        "total_cost": Decimal("-0.001"),
+        "tokens_prompt": 10,
+        "tokens_completion": 20,
+    }
+    assert client_mod._record_cost(negative_record) is None
+    assert client_mod._record_cost({"total_cost": "-0.001"}) is None
+    assert client_mod._record_cost({"total_cost": "NaN"}) is None
+    # Controls: zero and positive record amounts are real costs.
+    assert client_mod._record_cost({"total_cost": Decimal("0")}) == Decimal("0")
+    assert client_mod._record_cost({"total_cost": Decimal("0.0003")}) == Decimal("0.0003")
+
+    inline_facts = {
+        "total_cost": Decimal("0.0003"),
+        "provider_name": "ProviderX",
+        "served_models": ["model-x-20260826"],
+        "inline_prompt_tokens": 10,
+        "inline_completion_tokens": 20,
+    }
+    ignored = client_mod._openrouter_spend_attestation(
+        inline_facts=inline_facts,
+        stats=negative_record,
+        generation_id="gen-test",
+        content="[]",
+        model="model-x",
+        slug="ProviderX",
+        max_prompt_tokens=1000,
+        max_completion_tokens=100,
+        served_model_names=("model-x-20260826",),
+        quantization="not-reported",
+        price_policy_id="test:price-policy",
+    )
+    assert ignored[0] == Decimal("0.0003")
+    assert ignored[1]["attestation_valid"] is True
+    assert ignored[1]["cost_basis"] == "openrouter:response-usage-cost"
+    assert ignored[1]["actual_cost_usd"] == "0.0003"
+
+
 def test_a_disagreement_settles_at_the_larger_of_the_two_amounts():
     """Two sources that contradict each other cannot attest a review, but
     the money must still be accounted for — and never under-reported,
