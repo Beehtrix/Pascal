@@ -1757,6 +1757,60 @@ def test_budgeted_length_truncation_settles_spend_and_refuses_the_review(
     state = store.spend_attempts(job.job_id)[-1]
     assert state["state"] == "settled"
     assert state["actual_usd"] != "0"
+    # Regression #994: attestation must fold in truncation so recovery
+    # cannot resurrect the refused partial answer on a retry.
+    assert state["details"]["attestation_valid"] is False
+    with pytest.raises(SpendAttemptUnsettled):
+        budget.cached_response()
+
+
+def test_budgeted_length_truncation_not_served_on_retry(tmp_path, monkeypatch):
+    """Second chat() after a settled length-truncation must refuse, not
+    return the truncated content from the ledger (#994)."""
+    # Reuse the harness above by calling chat twice; second call's
+    # recovery path goes through cached_response which must refuse.
+    # Implemented inline: settle a truncated attempt, then assert
+    # budget.cached_response() is None (covered above) and that
+    # _recover_budgeted_response raises rather than returns content.
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery-trunc2.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-trunc2", payload_sha256="e" * 64,
+        repo="owner/repo", number=4, head_sha="d" * 40,
+        installation_id=1, prompt_version="v7",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(provider="openrouter", base_url="https://openrouter.ai/api/v1",
+                  api_key="key", models=("model-x",))
+    settings = Settings(base_url=route.base_url, api_key=route.api_key,
+                        model=route.model, min_confidence=0.5, allow_nits=False,
+                        routes=(route,), max_blended_rate=10.0)
+    quote = _bound(completion_limit_parameter="max_completion_tokens")
+    monkeypatch.setattr(client_mod.providers, "select_target",
+                        lambda *a, **kw: ("model-x", "ProviderX", 0.0000015))
+    monkeypatch.setattr(client_mod.providers, "provider_cost_bounds", lambda *a, **kw: quote)
+    monkeypatch.setattr(client_mod.providers, "openrouter_inline_spend_facts", lambda *a, **kw: {})
+    monkeypatch.setattr(client_mod.providers, "get_generation_stats", lambda *a, **kw: {
+        "id": "gen-trunc", "model": "model-x", "provider_name": "ProviderX",
+        "total_cost": "0.0000005", "tokens_prompt": 10, "tokens_completion": 100,
+        "native_tokens_prompt": 10, "native_tokens_completion": 100})
+
+    def respond(request):
+        return httpx2.Response(200, request=request, json={
+            "id": "gen-trunc", "model": "model-x",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": '[{"path":'},
+                         "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 100, "total_tokens": 110}})
+
+    default_client = openai.DefaultHttpxClient
+    monkeypatch.setattr(openai, "DefaultHttpxClient",
+                        lambda **kw: default_client(transport=cast(Any, httpx2.MockTransport(respond)), **kw))
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat([{"role": "user", "content": "hi"}], settings, "v7", budget=budget)
+    # Retry: must not return '[{"path":' from the settled ledger.
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat([{"role": "user", "content": "hi"}], settings, "v7", budget=budget)
 
 
 def test_budgeted_nvidia_free_endpoint_uses_max_tokens_and_settles_zero(
