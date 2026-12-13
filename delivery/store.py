@@ -423,7 +423,27 @@ class DeliveryStore:
                     )
                 )
                 needs_pass_mode = "pass_mode" not in job_columns
-                if needs_pass_mode or needs_rebuild:
+                # #970: a pass_mode-present table with NO 5-col
+                # uniqueness satisfied neither gate above, so init
+                # was a silent no-op and the DB-level dedup guarantee
+                # the fresh schema promises was never restored.
+                # Detect it structurally (verbatim-DDL regexes miss
+                # too much, cf. #971) and restore via the else-branch
+                # unique index below.
+                def _has_five_col_unique() -> bool:
+                    want = ["repo", "number", "head_sha", "prompt_version", "pass_mode"]
+                    if "pass_mode" not in job_columns:
+                        return True  # ALTER path below handles it
+                    for idx in conn.execute("PRAGMA index_list(review_jobs)"):
+                        if not idx[2]:
+                            continue
+                        cols = [r[2] for r in conn.execute(
+                            f"PRAGMA index_info({idx[1]!r})")]
+                        if cols == want:
+                            return True
+                    return False
+                needs_unique = not _has_five_col_unique()
+                if needs_pass_mode or needs_rebuild or needs_unique:
                     # Snapshot FK violations before migrating (#702):
                     # the post-rebuild check below must only fail on
                     # orphans the rebuild itself introduces, not on

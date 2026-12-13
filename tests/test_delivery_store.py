@@ -1230,6 +1230,43 @@ def test_pascal_commands_column_order_not_contract(tmp_path):
     assert kinds == ["issue_comment", "issue_comment"]
 
 
+def test_pass_mode_table_without_uniqueness_gets_unique_restored(tmp_path):
+    """Regression #970: pass_mode present but no uniqueness at all must
+    not be a silent init no-op; the 5-col guarantee is restored."""
+    path = tmp_path / "nounique.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+        "number INTEGER NOT NULL, head_sha TEXT NOT NULL, "
+        "installation_id INTEGER NOT NULL, prompt_version TEXT NOT NULL, "
+        "pass_mode TEXT NOT NULL DEFAULT 'single', "
+        "state TEXT NOT NULL, created_at REAL NOT NULL, "
+        "updated_at REAL NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, "
+        "lease_owner TEXT, lease_token TEXT, lease_until REAL)"
+    )
+    conn.execute(
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+        "installation_id, prompt_version, pass_mode, state, created_at, updated_at) "
+        "VALUES ('legacy-job', 'owner/repo', 17, ?, 3, 'v5', 'single', 'queued', 1, 1)",
+        ("a" * 40,),
+    )
+    conn.commit()
+    conn.close()
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    with __import__("pytest").raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+            "installation_id, prompt_version, pass_mode, state, created_at, updated_at) "
+            "VALUES ('dupe-job', 'owner/repo', 17, ?, 3, 'v5', 'single', 'queued', 2, 2)",
+            ("a" * 40,),
+        )
+    conn.close()
+    # Reopen is a stable no-op.
+    DeliveryStore(path)
+
+
 def test_pre_pass_mode_migration_drops_stale_scratch_table(tmp_path):
     """Regression #702: a leftover review_jobs_new from an interrupted
     legacy rebuild must not wedge DeliveryStore init forever."""
