@@ -502,9 +502,22 @@ class DeliveryStore:
                                 "AND sql IS NOT NULL"
                             )
                         ]
+                        # Intersect with the new table's columns (#973):
+                        # an extra old column (e.g. a future ALTER landed
+                        # before this rebuild block) must be dropped
+                        # explicitly instead of wedging every init with
+                        # "table review_jobs_new has no column named ...".
+                        new_columns = [
+                            "job_id", "repo", "number", "head_sha",
+                            "installation_id", "prompt_version", "pass_mode",
+                            "state", "created_at", "updated_at",
+                            "attempt_count", "lease_owner", "lease_token",
+                            "lease_until",
+                        ]
                         columns = [
                             row[1]
                             for row in conn.execute("PRAGMA table_info(review_jobs)")
+                            if row[1] in new_columns
                         ]
                         column_list = ", ".join(columns)
                         # A leftover review_jobs_new means an interrupted
