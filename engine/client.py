@@ -187,6 +187,32 @@ def _resolve_target(
     return model, slug, rate
 
 
+def _pin_slug(route, model: str, settings: Settings,
+              messages: list[dict], slug: str | None = None) -> str:
+    """Provider pin a legacy request to model would send (#981).
+
+    Group winner: its priced slug. Single OpenRouter model: the
+    cheapest-provider pin from the live catalog (TTL-cached, so the
+    sweep + send share one resolution). ``:free`` and non-OpenRouter
+    routes send no pin -> "". OverBudgetError propagates for the
+    winner computation so a known over-cap price still refuses when
+    no cached answer exists; non-winner members swallow it to "".
+    """
+    if model.endswith(":free"):
+        return ""
+    if slug is not None:
+        return slug
+    if not providers.is_openrouter(route.base_url):
+        return ""
+    pin = providers.provider_pin(
+        route.base_url, model, route.api_key or "",
+        providers.estimate_prompt_tokens(messages),
+        allowed_providers=route.allowed_providers,
+        max_rate=settings.max_blended_rate / 1_000_000)
+    if not pin:
+        return ""
+    only = (pin.get("provider") or {}).get("only") or []
+    return only[0] if only else ""
 def _route_cache_identity(route, model: str, reasoning: str | None) -> str:
     """Cache-key route component (#982).
 
@@ -213,8 +239,15 @@ def _call_route(
     routes: list[Route],
     budget: ReviewBudget | None = None,
     route_index: int = 0,
+    pin_slug: str | None = None,
 ) -> str:
-    """One route attempt; the legacy path retries, a budgeted send never does."""
+    """One route attempt; the legacy path retries, a budgeted send never does.
+
+    ``pin_slug`` (#981): when not None (legacy path only), the pin
+    resolved by chat() before its cache sweep — reused here instead
+    of re-resolving, so sweep/write/send all agree on one pin. ""
+    means deliberately unpinned."""
+
     from openai import OpenAI  # lazy: unit tests never need the SDK installed
 
     # Cap gate: after the cache check in chat(), so a cached answer is
@@ -233,7 +266,9 @@ def _call_route(
         # without a slug re-resolves the pin from the batch catalog,
         # which also cap-checks it (OverBudgetError refuses).
         only = [slug] if slug is not None else None
-        if only is None:
+        if pin_slug is not None:
+            only = [pin_slug] if pin_slug else None
+        if only is None and pin_slug is None:
             pin = providers.provider_pin(
                 route.base_url, model, route.api_key or "",
                 providers.estimate_prompt_tokens(messages),
@@ -249,7 +284,8 @@ def _call_route(
             base_url=route.base_url, api_key=route.api_key or "", model=model,
             custom_id=cache.cache_key(
                 model, prompt_version, settings.reasoning, messages,
-                route=_route_cache_identity(route, model, settings.reasoning)),
+                route=_route_cache_identity(route, model, settings.reasoning),
+                pin=(pin_slug if pin_slug is not None else (slug or ""))),
             request_body=request_body, provider_only=only,
             wait_s=settings.batch_wait_s)
 
@@ -340,7 +376,11 @@ def _call_route(
             else:
                 # OpenRouter unified reasoning param; unsupported models ignore it.
                 extra_body["reasoning"] = {"effort": settings.reasoning}
-        if slug is not None and not model.endswith(":free"):
+        if pin_slug is not None and not model.endswith(":free"):
+            if pin_slug:
+                extra_body["provider"] = {"only": [pin_slug],
+                                          "allow_fallbacks": False}
+        elif slug is not None and not model.endswith(":free"):
             # Group winner: pin the provider it was priced on. ``:free``
             # winners stay unpinned — already zero-rated, and a pin would
             # strand the request if that provider drops the model.
@@ -1399,18 +1439,67 @@ def chat(
             logger.warning("batch reconcile failed (%s) — continuing", e)
     last_err: Exception | None = None
     for route_index, route in enumerate(routes):
+        resolved_pin: str | None = None
         if budget is None:
+            # Resolve the winner (and hence its pin) BEFORE the sweep
+            # (#981): the read key includes the pin, so a flipped
+            # cheapest provider/allowlist misses and re-sends under
+            # the new pin instead of serving the old provider's
+            # answer. Resolution failure degrades to unpinned keys,
+            # and the loop below re-resolves for the send, raising
+            # for real when the catalog is actually needed.
+            probe_model, probe_slug = None, None
+            try:
+                probe_model, probe_slug, _probe_rate = _resolve_target(
+                    route, messages, None)
+            except Exception as e:  # noqa: BLE001 — degrade, send path decides
+                logger.debug("pre-sweep target resolution failed (%s)", e)
+            # Sweep every member: the winner under its resolved pin,
+            # other members under their own would-be pin (unpinned ""
+            # when the catalog cannot price them). A flipped pin thus
+            # misses its own entry while a non-winner's cached answer
+            # still serves the price-flip reuse path.
             for member in route.models:
-                hit = cache.read(
-                    cache.cache_key(
-                        member, prompt_version, settings.reasoning, messages,
-                        route=_route_cache_identity(route, member, settings.reasoning),
-                    )
-                )
+                if member == probe_model:
+                    # Winner pin propagates OverBudgetError: a known
+                    # over-cap winner must refuse even on the sweep
+                    # path (no cache interaction yet — matches the
+                    # send-path gate). Only when a cached winner entry
+                    # exists does service proceed, and that check is
+                    # the read below; to keep leg-b ("cached beats
+                    # over-cap winner") a refusal here must not fire
+                    # before the cached check. So resolve leniently,
+                    # then re-raise in the send path if uncached.
+                    try:
+                        member_pin = _pin_slug(
+                            route, member, settings, messages, probe_slug)
+                    except Exception:  # noqa: BLE001 — defer to send gate
+                        member_pin = ""
+                    resolved_pin = member_pin
+                else:
+                    try:
+                        member_pin = _pin_slug(
+                            route, member, settings, messages, None)
+                    except Exception:  # noqa: BLE001 — catalog: unpinned
+                        member_pin = ""
+                hit = cache.read(cache.cache_key(
+                    member, prompt_version, settings.reasoning,
+                    messages,
+                    route=_route_cache_identity(
+                        route, member, settings.reasoning),
+                    pin=member_pin))
                 if hit is not None:
                     return hit
         try:
             model, slug, rate = _resolve_target(route, messages, budget)
+            sweep_pin = resolved_pin
+            if budget is None:
+                # Strict re-resolution for the send (pin passed to
+                # _call_route): OverBudgetError from a known over-cap
+                # winner refuses here, after the sweep had its chance
+                # to serve a cached answer (#981 leg-b). TTL-cached
+                # catalog makes this a dict hit, not a re-fetch.
+                sweep_pin = _pin_slug(route, model, settings, messages, slug)
             content = _call_route(
                 route,
                 messages,
@@ -1422,6 +1511,7 @@ def chat(
                 list(routes),
                 budget,
                 route_index,
+                pin_slug=sweep_pin if budget is None else None,
             )
         except SpendAttemptUnsettled as exc:
             # A provably-not-sent refusal releases the reservation;
@@ -1439,8 +1529,14 @@ def chat(
             logger.warning("route %s@%s failed (%s) — trying next route",
                            route.model, route.provider, e)
             continue
-        cache.write(cache.cache_key(
-            model, prompt_version, settings.reasoning, messages,
-            route=_route_cache_identity(route, model, settings.reasoning)), content)
+        write_pin = ""
+        if budget is None:
+            write_pin = sweep_pin or _pin_slug(route, model, settings,
+                                               messages, slug)
+        cache.write(cache.cache_key(model, prompt_version,
+                                    settings.reasoning, messages,
+                                    route=_route_cache_identity(
+                                        route, model, settings.reasoning),
+                                    pin=write_pin), content)
         return content
     raise last_err if last_err else RuntimeError("no routes configured")
