@@ -26,10 +26,19 @@ import time
 from delivery.store import DeliveryStore
 
 
+def _neutralize_csv_field(value):
+    """Prefix spreadsheet formula triggers with ' (#989)."""
+    if isinstance(value, str) and value:
+        stripped = value.lstrip(" \t\r")
+        if stripped[:1] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + value
+    return value
+
+
 def _csv_rows(metrics: dict) -> list[dict]:
     return [
         {
-            "repo": repo["repo"],
+            "repo": _neutralize_csv_field(repo["repo"]),
             "jobs": repo["jobs"],
             "completed": repo["completed"],
             "posted_reviews": repo["posted_reviews"],
