@@ -324,6 +324,23 @@ def test_corrupt_cache_entry_is_treated_as_a_miss(tmp_path, monkeypatch):
     assert cache.read(KEY) is None
 
 
+@pytest.mark.parametrize("bad_data", [[], "x", 42, None, True])
+def test_status_of_non_dict_data_returns_none(bad_data):
+    """Regression #975: non-dict data wrapper must not crash the poller."""
+    assert batch._status_of(200, {"data": bad_data}) is None
+    assert batch._batch_of({"data": bad_data}) == {"data": bad_data}  # falls back to outer body
+
+
+def test_call_polls_through_non_dict_data_wrapper(tmp_path, monkeypatch):
+    """Regression #975: a 200 with {"data": []} polls, never AttributeError."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [_submitted("b-975"), (200, {"data": []}),
+                                  _completed(KEY)])
+    out = batch.call(OR, "k", "m/x:batch", KEY, {"messages": []}, wait_s=30)
+    assert out == "batch-answer"
+    assert len(fake.calls) == 3
+
+
 def test_existing_claim_is_adopted_never_resubmitted(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _claim_file(tmp_path, KEY, "b-9")
