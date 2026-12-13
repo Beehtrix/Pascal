@@ -76,7 +76,9 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
     mtimes) its mtime sorts oldest, so excess-eviction alone used
     to delete it in the same write() that stored it, and every
     repeat request re-billed silently. Age eviction still applies
-    to it on later writes."""
+    to it on later writes. Skipping keep does not consume an
+    eviction slot (#1037): the required number of other oldest
+    survivors is removed, so the directory still ends at max_files."""
     try:
         entries = [
             p for p in directory.glob("*.json")
@@ -92,13 +94,31 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
         except OSError:
             continue
     aged.sort(key=lambda item: item[0])
-    excess = max(0, len(aged) - max_files)
-    for index, (mtime, entry) in enumerate(aged):
-        if mtime < cutoff or (index < excess and entry != keep):
+    # Count capacity against the SURVIVORS of age eviction, and never
+    # award the newest/oldest slot to the protected `keep` entry and
+    # then waste it (#1037): excess victims are the oldest eligible
+    # (entry != keep) survivors, so a keep that sorts oldest is skipped
+    # over rather than consuming a slot and leaving the directory
+    # above max_files (the #611 guard protected keep but shorted the
+    # eviction count by one).
+    survivors = [(mtime, entry) for mtime, entry in aged if mtime >= cutoff]
+    for mtime, entry in aged:
+        if mtime < cutoff:
             try:
                 entry.unlink()
             except OSError:
                 pass
+    excess = max(0, len(survivors) - max_files)
+    for mtime, entry in survivors:
+        if excess <= 0:
+            break
+        if entry == keep:
+            continue
+        try:
+            entry.unlink()
+            excess -= 1
+        except OSError:
+            pass
 
 
 def cache_key(model: str, prompt_version: str, reasoning: str | None,
