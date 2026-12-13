@@ -21,6 +21,16 @@ from .webhook import MAX_BODY_BYTES, handle_webhook
 logger = logging.getLogger(__name__)
 WEBHOOK_PATH = "/github/webhook"
 _MAX_ACTIVE_REQUESTS = 32
+# Total pre-dispatch deadline (#869): the 10s socket timeout in
+# Handler.setup() is per-recv, so a client dripping bytes inside
+# an unfinished request line/headers kept resetting it and held
+# one of the _MAX_ACTIVE_REQUESTS slots forever (handlers are
+# not invoked until headers complete, so a body-read deadline
+# cannot cover this phase). The watchdog started in setup()
+# closes the connection if parse_request() has not completed
+# within this total budget; parse_request cancels it once the
+# headers are in.
+_HEADER_DEADLINE_S = 10.0
 
 
 class _DeliveryHTTPServer(ThreadingHTTPServer):
@@ -68,6 +78,20 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     A running worker/server picks the change up on restart (settings are
     resolved at process start) — callers surface that honestly.
     """
+    # #889: the model is interpolated verbatim into REVIEW_MODEL=<model>.
+    # A model carrying a line terminator/control char, whitespace, or a
+    # quote would split into extra physical .env lines on reload — and
+    # the first-wins loader means an injected line placed before the
+    # real key (e.g. REVIEW_API_KEY) hijacks it on restart. Refuse such
+    # values at the writer, before touching the file.
+    if (
+        not isinstance(model, str)
+        or not model
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model)
+        or '"' in model
+        or "'" in model
+    ):
+        raise ValueError("model must be a single token without whitespace or quotes")
     path = Path(env_path)
     raw_pieces = (
         path.read_bytes().decode("utf-8").splitlines(keepends=True)
@@ -412,6 +436,39 @@ def create_server(
         def setup(self) -> None:
             super().setup()
             self.connection.settimeout(10.0)
+            # Total pre-dispatch deadline watchdog (#869): started
+            # here, cancelled by parse_request() once the request
+            # line + headers are parsed. On expiry the connection
+            # is shut down so the blocked readline/parse unwinds
+            # and the request slot is released.
+            self._header_watchdog = threading.Timer(
+                _HEADER_DEADLINE_S, self._expire_header_deadline
+            )
+            self._header_watchdog.daemon = True
+            self._header_watchdog.start()
+
+        def _expire_header_deadline(self) -> None:
+            try:
+                self.connection.shutdown(2)  # SHUT_RDWR
+            except OSError:
+                pass  # peer already gone
+
+        def parse_request(self) -> bool:
+            # The header block is read inside super().parse_request(),
+            # so the watchdog must stay armed until it RETURNS — only
+            # then are the headers complete (#869). Cancel in a
+            # finally so a raising parse (timeout/reset) cannot leave
+            # the Timer thread alive past the deadline, firing
+            # shutdown on an already-closed connection and, repeated
+            # over aborted connections, accumulating timer threads
+            # beyond the handler slots (#869 review). The per-recv
+            # socket timeout still guards the body read from here on.
+            try:
+                return super().parse_request()
+            finally:
+                watchdog = getattr(self, "_header_watchdog", None)
+                if watchdog is not None:
+                    watchdog.cancel()
 
         def _send(self, status: int, value: dict) -> None:
             raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
@@ -487,8 +544,17 @@ def create_server(
             if not self._authorized():
                 self._send(401, {"status": "unauthorized"})
                 return
+            # Mirror the webhook route's three-way Content-Length
+            # split (#870): missing -> 411, non-decimal -> 400,
+            # oversize -> 413 (this route's own 65536 limit).
             raw_length = self.headers.get("Content-Length")
-            if raw_length is None or not raw_length.isdecimal() or int(raw_length) > 65536:
+            if raw_length is None:
+                self._send(411, {"status": "content_length_required"})
+                return
+            if not raw_length.isdecimal():
+                self._send(400, {"status": "invalid_content_length"})
+                return
+            if len(raw_length) > 10 or int(raw_length) > 65536:
                 self._send(413, {"status": "body_too_large"})
                 return
             length = int(raw_length)

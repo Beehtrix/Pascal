@@ -43,7 +43,7 @@ a{color:inherit}
 .wrap{max-width:1080px;margin:0 auto;padding:0 24px}
 code,pre,.mono{font-family:var(--mono)}
 
-header.top{display:flex;justify-content:space-between;align-items:center;padding:22px 0}
+header.top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 24px;padding:22px 0}
 .brand{font:700 20px var(--mono);letter-spacing:-.02em;text-decoration:none;display:flex;align-items:center;gap:10px}
 .brand svg{width:26px;height:26px}
 nav a{margin-left:24px;color:var(--muted);text-decoration:none;font-size:15px}
@@ -113,7 +113,9 @@ footer a:hover{color:var(--ink)}
   .features{grid-template-columns:1fr}
   .flow{grid-template-columns:1fr;gap:0}
   .flow li{padding:14px 0;border-top:1px solid var(--line)}
-  nav a:not(.gh){display:none}
+  /* #884: keep the Primary section links visible at small widths —
+     display:none removed them from tab order / the AT with no menu
+     replacement. header.top wraps so brand + links coexist. */
 }
 </style>
 </head>
@@ -240,9 +242,12 @@ if(copyBtn)copyBtn.addEventListener('click',function(e){
       }catch(err3){return false;}
     }
   }
-  (navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){
+  var clipboardWrite;
+  try{clipboardWrite=navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject();}
+  catch(err){clipboardWrite=Promise.reject(err);}
+  clipboardWrite.then(function(){
     reset('Copied');
-  }).catch(function(){var r=selectCmd();if(r===true||r==='kept')reset('Press Ctrl+C');});
+  }).catch(function(){var r=selectCmd();if(r===true||r==='kept'||r===false)reset('Press Ctrl+C');});
 });
 </script>
 </body>

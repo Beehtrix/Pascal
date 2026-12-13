@@ -569,3 +569,66 @@ def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("grace", ["999999999", "99999999999999999999999999"])
+def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
+    """Regression #851: TERM_GRACE_S accepted all-digit values at any
+    magnitude — a moderate-huge typo (e.g. '999999999') made _reap's
+    [ -lt ] loop effectively unbounded (teardown hang, #588 harm),
+    and an overflow-length digit string made test error rc=2, exiting
+    the loop immediately and zeroing the grace (mid-review SIGKILL).
+    Both must fall back to the 10s default: teardown of a TERM-ignoring
+    sibling still completes in bounded time with the grace intact
+    (elapsed >= the server's 2s delay, < the 10s default + margin),
+    and no 'integer expression expected' leaks to stderr."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        "  delivery.server) sleep 2; exit 42 ;;\n"
+        "  delivery.worker) trap '' TERM; while :; do sleep 1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = grace
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        started = time.time()
+        try:
+            rc = proc.wait(timeout=25)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(
+                "entrypoint hung in sibling teardown with huge TERM_GRACE_S"
+            ) from None
+        elapsed = time.time() - started
+        assert rc == 42, f"expected server's 42, got {rc}"
+        # Grace fell back to the 10s default: the TERM-ignoring worker
+        # can only exit via KILL after the grace, and the server's 2s
+        # delay must have elapsed first. A zeroed grace (overflow arm)
+        # would finish in ~2s; an unbounded grace would still be running.
+        assert elapsed >= 2, f"teardown finished in {elapsed:.1f}s, before the grace"
+        assert elapsed < 20, f"teardown took {elapsed:.1f}s (grace not bounded)"
+        err = proc.stderr.read()
+        assert "integer expression expected" not in err
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)

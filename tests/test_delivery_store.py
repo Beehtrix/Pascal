@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import json
 import sqlite3
 
 import pytest
 
+from delivery import store as _store_module
 from delivery.store import (
     BudgetExceeded,
     DeadLetter,
@@ -1540,3 +1542,721 @@ def test_begin_review_post_rejects_wrong_marker(tmp_path):
     # Control: the correct marker claims the POST slot.
     assert store.begin_review_post(job.job_id, "marker-1") is True
     assert store.get_review_result(job.job_id)["state"] == "posting"
+
+
+def test_mark_review_posted_refuses_blocked_and_dry_run(tmp_path):
+    """#917: mark_review_posted's state allowlist refuses states
+    other than ready/posting — a blocked or dry_run result can
+    never be marked posted (fabricating a live review id)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    # blocked: ready -> blocked, then mark-posted refuses.
+    blocked_job = _enqueue(store, delivery_id="blocked-1", number=21)
+    store.save_review_result(blocked_job.job_id, "marker-b", {"comments": []})
+    assert store.block_review_result(blocked_job.job_id, "marker-b", "why") is True
+    with pytest.raises(SpendSettlementConflict, match="cannot be marked posted"):
+        store.mark_review_posted(blocked_job.job_id, "marker-b", 42)
+    assert store.get_review_result(blocked_job.job_id)["state"] == "blocked"
+
+    # dry_run: saved directly in dry_run state, mark-posted refuses.
+    dry_job = _enqueue(store, delivery_id="dry-2", number=22)
+    store.save_review_result(dry_job.job_id, "marker-d", {"comments": []},
+                             state="dry_run")
+    with pytest.raises(SpendSettlementConflict, match="cannot be marked posted"):
+        store.mark_review_posted(dry_job.job_id, "marker-d", 42)
+    assert store.get_review_result(dry_job.job_id)["state"] == "dry_run"
+
+    # Control: ready marks posted.
+    ready_job = _enqueue(store, delivery_id="ready-2", number=23)
+    store.save_review_result(ready_job.job_id, "marker-r", {"comments": []})
+    assert store.mark_review_posted(ready_job.job_id, "marker-r", 42) is True
+    assert store.get_review_result(ready_job.job_id)["state"] == "posted"
+
+
+def test_reserve_attempt_refused_under_closed_spend_cap(tmp_path):
+    """#911: reserve_attempt re-checks the bound shared cap at
+    reserve time — closing the cap after binding refuses new
+    reservations (closed-at-bind-time is checked elsewhere)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.register_spend_cap("cap-1", "1.00")
+    assert store.set_review_budget(
+        job.job_id, "0.50", spend_cap_id="cap-1") is True
+
+    # Control: reserving under the open cap works; settle it so the
+    # next reserve reaches the cap check, not the unresolved guard.
+    assert store.reserve_attempt(job.job_id, "before-close", "0.10") is True
+    assert store.settle_attempt(
+        job.job_id, "before-close", "0.05", details={"model": "m"}) is True
+
+    assert store.close_spend_cap("cap-1") is True
+    with pytest.raises(BudgetExceeded, match="shared spend cap is closed"):
+        store.reserve_attempt(job.job_id, "after-close", "0.10")
+
+
+def test_record_attempt_response_must_precede_settlement(tmp_path):
+    """#912: record_attempt_response only works while the attempt is
+    still reserved — recording response identity after settlement
+    refuses instead of silently persisting nothing (the caller
+    would believe the identity is durable for crash recovery)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-1", "0.10") is True
+
+    # Control: recording while reserved works.
+    assert store.record_attempt_response(
+        job.job_id, "attempt-1",
+        {"generation_id": "g1", "response_content": "[]"}) is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-1", "0.05", details={"model": "m"}) is True
+
+    # After settlement, a late record refuses.
+    with pytest.raises(SpendSettlementConflict,
+                       match="must precede settlement"):
+        store.record_attempt_response(
+            job.job_id, "attempt-1",
+            {"generation_id": "g2", "response_content": "[]"})
+
+
+def test_release_attempt_refuses_settled_attempt(tmp_path):
+    """#909: release_attempt only works on an unresolved reservation —
+    releasing a settled attempt refuses instead of erasing its
+    charge to not_sent/$0 (a billed charge wiped by a late proof)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-1", "0.20") is True
+    store.record_attempt_response(
+        job.job_id, "attempt-1",
+        {"generation_id": "g1", "response_content": "[]"})
+    assert store.settle_attempt(
+        job.job_id, "attempt-1", "0.20", details={"model": "m"}) is True
+    assert store.spend_state(job.job_id)["charged_usd"] == "0.20"
+
+    with pytest.raises(SpendSettlementConflict,
+                       match="only an unresolved reservation"):
+        store.release_attempt(job.job_id, "attempt-1", proof="never sent")
+    assert store.spend_state(job.job_id)["charged_usd"] == "0.20"
+    assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
+
+    # Control: releasing a still-reserved attempt works.
+    assert store.reserve_attempt(job.job_id, "attempt-2", "0.10") is True
+    assert store.release_attempt(job.job_id, "attempt-2", proof="never sent") is True
+
+
+def test_reserve_attempt_refused_under_closed_benchmark_experiment(tmp_path):
+    """#910: reserve_attempt re-checks the bound benchmark experiment
+    at reserve time — closing the experiment after binding refuses
+    new reservations (the bind-time check is a separate site)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.register_spend_cap("cap-1", "1.00")
+    store.register_benchmark_experiment(
+        "exp-1", "a" * 64, spend_cap_id="cap-1")
+    assert store.set_review_budget(
+        job.job_id, "0.50", benchmark_experiment_id="exp-1") is True
+
+    # Control: reserving under the open experiment works; settle it so
+    # the next reserve reaches the experiment check.
+    assert store.reserve_attempt(job.job_id, "before-close", "0.10") is True
+    assert store.settle_attempt(
+        job.job_id, "before-close", "0.05", details={"model": "m"}) is True
+
+    conn = store._connect()
+    try:
+        conn.execute(
+            "UPDATE benchmark_spend_experiments SET status = 'closed' "
+            "WHERE experiment_id = 'exp-1'")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(BudgetExceeded, match="benchmark experiment is closed"):
+        store.reserve_attempt(job.job_id, "after-close", "0.10")
+
+
+def test_save_review_result_rejects_non_initial_state(tmp_path):
+    """#913: save_review_result only accepts initial states
+    (ready/dry_run/blocked) — state='posted' (or any other) cannot
+    fabricate a result as if a POST had already happened."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+
+    for bad_state in ("posted", "posting", "bogus", ""):
+        with pytest.raises(ValueError, match="initial result state"):
+            store.save_review_result(
+                job.job_id, f"m-{bad_state}", {"comments": []}, state=bad_state)
+
+    # Control: an initial state saves.
+    assert store.save_review_result(
+        job.job_id, "m-ok", {"comments": []}, state="ready") is True
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+
+def test_mark_review_posted_rejects_wrong_marker(tmp_path):
+    """#915: mark_review_posted requires the caller's marker to match
+    the stored one — a wrong-marker call refuses instead of recording
+    the result posted under a foreign marker."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+
+    with pytest.raises(SpendSettlementConflict, match="marker does not match"):
+        store.mark_review_posted(job.job_id, "WRONG", 42)
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+    # Control: the correct marker marks posted.
+    assert store.mark_review_posted(job.job_id, "marker-1", 42) is True
+    result = store.get_review_result(job.job_id)
+    assert result["state"] == "posted"
+    assert result["review_id"] == 42
+
+
+def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
+    """#918: block_review_result's state allowlist refuses states
+    other than ready/posting — a posted result (live GitHub review)
+    or a dry_run result can never be rewritten to blocked."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    # posted: ready -> posting -> posted (id 42), then block refuses.
+    posted_job = _enqueue(store, delivery_id="posted-1", number=18)
+    store.save_review_result(posted_job.job_id, "marker-p", {"comments": [1]})
+    assert store.begin_review_post(posted_job.job_id, "marker-p") is True
+    assert store.mark_review_posted(posted_job.job_id, "marker-p", 42) is True
+    with pytest.raises(SpendSettlementConflict, match="cannot be blocked"):
+        store.block_review_result(posted_job.job_id, "marker-p", "why")
+    assert store.get_review_result(posted_job.job_id)["state"] == "posted"
+
+    # dry_run: saved directly in dry_run state, block refuses.
+    dry_job = _enqueue(store, delivery_id="dry-1", number=19)
+    store.save_review_result(dry_job.job_id, "marker-d", {"comments": []},
+                             state="dry_run")
+    with pytest.raises(SpendSettlementConflict, match="cannot be blocked"):
+        store.block_review_result(dry_job.job_id, "marker-d", "why")
+    assert store.get_review_result(dry_job.job_id)["state"] == "dry_run"
+
+    # Controls: ready and posting still block.
+    ready_job = _enqueue(store, delivery_id="ready-1", number=20)
+    store.save_review_result(ready_job.job_id, "marker-r", {"comments": []})
+    assert store.block_review_result(ready_job.job_id, "marker-r", "why") is True
+    assert store.get_review_result(ready_job.job_id)["state"] == "blocked"
+
+
+def test_claim_next_rejects_non_list_dead_lettered_up_front(tmp_path):
+    """Regression #857 (follow-up to #401): a tuple/dict/str/int
+    dead_lettered out-param crashed with AttributeError on
+    .append mid-transaction, rolling back the dead-letter so
+    every later claim re-selected the exhausted job and crashed
+    again — the queue wedged. A non-list (non-None) dead_lettered
+    is now rejected with ValueError before any transaction, and
+    the exhausted job is untouched; a real list still dead-
+    letters (control via the sibling tests).
+    (Mutation-verified: dropping the validation re-raises
+    AttributeError and leaves the job processing.)"""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    for t in (100.0, 101.0, 102.0):
+        assert store.claim_next(
+            worker_id="w", now=t, lease_seconds=0.1, max_attempts=3,
+        ) is not None
+    for bad in ((), "x", 5, {"a": 1}):
+        with pytest.raises(ValueError, match="dead_lettered"):
+            store.claim_next(
+                worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
+                dead_lettered=bad,
+            )
+    with sqlite3.connect(path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+    assert state == "processing"  # untouched: no partial dead-letter
+    # Control: a real list dead-letters normally afterwards.
+    out = []
+    assert store.claim_next(
+        worker_id="w", now=103.0, lease_seconds=0.1, max_attempts=3,
+        dead_lettered=out,
+    ) is None
+    assert [d.job_id for d in out] == [job.job_id]
+
+
+def test_webhook_deliveries_received_at_index_covers_prune(tmp_path):
+    """Regression #858: the retention sweep DELETE full-scanned
+    webhook_deliveries (no received_at index existed; only the PK
+    autoindex), so sweep cost grew with total deliveries ever
+    received. The schema now carries
+    idx_webhook_deliveries_received(received_at) — created at
+    init for fresh AND existing DBs (CREATE INDEX IF NOT EXISTS
+    in _SCHEMA) — and the prune DELETE plans as a SEARCH on it.
+    (Mutation-verified: dropping the index line turns the plan
+    back into a SCAN and fails this test.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = sqlite3.connect(store.path)
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_webhook_deliveries_received'"
+        ).fetchone()
+        assert row is not None
+        assert "received_at" in row[0]
+        plan = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM webhook_deliveries "
+                "WHERE received_at < 1700000000.0 AND job_id IN "
+                "(SELECT job_id FROM review_jobs "
+                "WHERE state IN ('complete', 'blocked', 'failed'))"
+            )
+        )
+    finally:
+        conn.close()
+    assert "SCAN webhook_deliveries" not in plan
+    assert "idx_webhook_deliveries_received" in plan
+
+
+def test_unbindable_identity_params_take_unknown_id_surface(tmp_path):
+    """Regression #854: job_id/attempt_id/command_id/lease-token
+    params bound straight into sqlite3 in 19 methods, so a list
+    raised sqlite3.ProgrammingError and a huge int OverflowError
+    instead of each method's unknown-id surface (False / KeyError
+    / [] / ValueError). Identity params now take that surface
+    up front when not str; real ids are unaffected (sibling
+    suites). #267/#677 exemplars spend_state / get_review_result
+    / spend_cap_state included — they still leaked too.
+    (Mutation-verified: removing a guard re-raises the raw
+    sqlite error at that site.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "1.00")
+    store.reserve_attempt(job.job_id, "att-854", "0.10")
+    bads = (["x"], 10**30)
+    for bad in bads:
+        # False-surface (lease/token commands)
+        assert store.renew_lease(bad, "tok") is False
+        assert store.renew_lease(job.job_id, bad) is False
+        assert store.finish(bad, "tok") is False
+        assert store.finish(job.job_id, bad) is False
+        assert store.claim_command(bad, "tok") is False
+        assert store.renew_command_claim(bad, "tok") is False
+        assert store.release_command(bad, "tok") is False
+        assert store.release_command("cmd-x", bad) is False
+        assert store.mark_command_processed(bad) is False
+        assert store.mark_command_processed("cmd-x", claim_token=bad) is False
+        # []-surface
+        assert store.spend_attempts(bad) == []
+        # KeyError-surface
+        for fn in (
+            lambda b=bad: store.set_review_budget(b, "0.10"),
+            lambda b=bad: store.settle_attempt(b, "att-854", "0.10", details={}),
+            lambda b=bad: store.settle_attempt(job.job_id, b, "0.10", details={}),
+            lambda b=bad: store.record_attempt_response(b, "att-854", details={"generation_id": "g"}),
+            lambda b=bad: store.record_attempt_response(job.job_id, b, details={"generation_id": "g"}),
+            lambda b=bad: store.spend_job_identity(b),
+            lambda b=bad: store.release_attempt(b, "att-854", proof="p"),
+            lambda b=bad: store.release_attempt(job.job_id, b, proof="p"),
+            lambda b=bad: store.save_review_result(b, "m854", {}),
+            lambda b=bad: store.begin_review_post(b, "m854"),
+            lambda b=bad: store.rearm_review_post(b, "m854", "tok", retry_after_s=1.0),
+            lambda b=bad: store.block_review_result(b, "m854", "r"),
+            lambda b=bad: store.mark_review_posted(b, "m854", 1),
+            lambda b=bad: store.get_review_result(b),
+            lambda b=bad: store.spend_cap_state(b),
+        ):
+            with pytest.raises(KeyError):
+                fn()
+        # ValueError-surface
+        with pytest.raises(ValueError):
+            store.reserve_attempt(bad, "att-854z", "0.10")
+        with pytest.raises(ValueError):
+            store.spend_state(bad)
+    # None claim_token on mark_command_processed stays valid.
+    assert store.mark_command_processed("cmd-x", claim_token=None) is False
+
+
+def test_int64_overflow_params_raise_value_error(tmp_path):
+    """Regression #855 (follow-up to #266): the positive-int
+    validators checked `> 0` with no upper bound, so values
+    >= 2^63 bound raw OverflowError into sqlite instead of the
+    documented ValueError — enqueue/record_command numbers and
+    installation ids, source_comment_id, read-side PR numbers
+    (latest_review_comments / previous_review_result /
+    record_feedback number), and review_metrics(since=int).
+    Validators now bound at signed-int64 max; `since` binds
+    via float(). Int64-max values still work (controls).
+    (Mutation-verified: dropping the upper bounds re-raises
+    OverflowError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    big = 2**63
+    top = 2**63 - 1
+    # enqueue_review: number / installation_id
+    for kw in ({"number": big}, {"installation_id": big}):
+        with pytest.raises(ValueError):
+            _enqueue(store, delivery_id=f"d-{kw}", **{
+                k: v for k, v in kw.items()})
+    ok = _enqueue(store, delivery_id="d-max", number=top, head_sha="b" * 40)
+    assert ok.job_id
+    # record_command: number / installation_id / source_comment_id
+    base = {"repo": "owner/repo", "number": 17, "installation_id": 3,
+            "command": "review"}
+    for kw in (
+        {"number": big},
+        {"installation_id": big},
+        {"source_comment_id": big},
+    ):
+        with pytest.raises(ValueError):
+            store.record_command(**{**base, **kw})
+    # Read-side PR numbers.
+    with pytest.raises(ValueError):
+        store.latest_review_comments("owner/repo", big)
+    with pytest.raises(ValueError):
+        store.previous_review_result("owner/repo", big, exclude_head_sha="a" * 40)
+    with pytest.raises(ValueError):
+        store.record_feedback(
+            repo="owner/repo", number=big, comment_id=1,
+            sentiment="positive", reaction_count=1,
+        )
+    # Int64-max read-side number is accepted (returns empty).
+    assert store.latest_review_comments("owner/repo", top) == []
+    # review_metrics(since): finite ints >= 2^63 pass the finite
+    # check but overflowed the int64 bind; binding via float()
+    # accepts them (the float(2**63) control always worked).
+    # Ints too huge for float stay ValueError (#608 path).
+    assert store.review_metrics(since=big) is not None
+    assert store.review_metrics(since=10**30) is not None
+    assert store.review_metrics(since=float(big)) is not None
+    with pytest.raises(ValueError):
+        store.review_metrics(since=10**400)
+
+
+def test_save_review_result_wraps_serialization_errors_as_value_error(tmp_path):
+    """Regression #856: save_review_result validated only the
+    top-level dict, then let json.dumps leak raw TypeError
+    (mixed int/str keys on sort, Decimal/set/object values)
+    and RecursionError (deep nesting). The store contract
+    is ValueError for malformed input: all unserializable
+    results now raise ValueError and persist nothing.
+    (Mutation-verified: unwrapping the dumps re-raises
+    TypeError/RecursionError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    bad_results = [
+        {1: "a", "b": 2},                    # mixed keys: sort TypeError
+        {"v": Decimal("1.0")},              # Decimal: not serializable
+        {"v": {1, 2}},                      # set: not serializable
+        {"v": object()},                    # object: not serializable
+    ]
+    for i, bad in enumerate(bad_results):
+        with pytest.raises(ValueError):
+            store.save_review_result(job.job_id, f"marker-856-{i}", bad)
+    # Deep nesting: a 2000-deep structure must surface RecursionError
+    # as ValueError. The depth is calibrated against the LIVE
+    # recursion limit via a local round-trip (depth at which a bare
+    # json.dumps of the same structure raises RecursionError), so the
+    # leg is deterministic in any environment: capped-limit tricks do
+    # not work because the CPython 3.12 C encoder ignores
+    # sys.setrecursionlimit (probed: depth-150 under limit=120 encodes
+    # fine), and a fixed extreme depth did not raise in CI either.
+    def _raises_recursion(depth):
+        probe = {}
+        cursor = probe
+        for _ in range(depth):
+            cursor["n"] = {}
+            cursor = cursor["n"]
+        try:
+            json.dumps({"v": probe}, sort_keys=True, allow_nan=False)
+        except RecursionError:
+            return True
+        return False
+    deep_depth = 50
+    while not _raises_recursion(deep_depth):
+        deep_depth *= 2
+    probe = {}
+    cursor = probe
+    for _ in range(deep_depth):
+        cursor["n"] = {}
+        cursor = cursor["n"]
+    with pytest.raises(ValueError):
+        store.save_review_result(job.job_id, "marker-856-deep", {"v": probe})
+    # Circular references already raised ValueError (control).
+    circular = {}
+    circular["self"] = circular
+    with pytest.raises(ValueError):
+        store.save_review_result(job.job_id, "marker-856-circ", circular)
+    # Nothing was persisted by any rejected call.
+    with pytest.raises(KeyError):
+        store.get_review_result(job.job_id)
+    # Control: a well-formed result still saves.
+    assert store.save_review_result(job.job_id, "marker-856-ok", {"ok": True})
+
+
+def test_settle_attempt_int_key_details_replay_idempotently(tmp_path):
+    """Regression #856 (settle replay trap): settling with
+    int-keyed details {7: "seven"} succeeded once (JSON coerces
+    keys to "7"), but the idempotent replay merged the raw int
+    key against the stored str key and crashed on sort.
+    Detail keys are normalized to their stored (str) form
+    before merging, so the replay returns False; unserializable
+    detail values raise ValueError, not TypeError.
+    (Mutation-verified: skipping normalization crashes the
+    replay; unwrapping dumps leaks TypeError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-856", "0.40") is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-856", "0.20", details={7: "seven"}
+    ) is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-856", "0.20", details={7: "seven"}
+    ) is False
+    assert store.spend_attempts(job.job_id)[0]["details"] == {"7": "seven"}
+    # Unserializable details values are ValueError on settle.
+    assert store.reserve_attempt(job.job_id, "attempt-856b", "0.10") is True
+    with pytest.raises(ValueError):
+        store.settle_attempt(
+            job.job_id, "attempt-856b", "0.10", details={"v": Decimal("1")}
+        )
+    # The failed settle left the reservation intact and settleable;
+    # mixed int/str keys normalize to their stored str form (#856).
+    assert store.settle_attempt(
+        job.job_id, "attempt-856b", "0.10", details={1: "a", "b": 2}
+    ) is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-856b", "0.10", details={1: "a", "b": 2}
+    ) is False
+
+
+def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
+    """Regression #856 (review follow-up): _normalize_detail_keys
+    only coerced top-level keys, so a nested {7: "seven"} value
+    crashed the FIRST settle with TypeError on the mixed-key sort
+    inside _dumps_json (surfaced as ValueError), and replays could
+    never match the stored str-keyed rows. Nested dicts (also
+    inside lists/tuples) normalize to the stored form, so the
+    first settle persists and the identical replay returns False;
+    a circular detail value still raises the documented
+    ValueError from _dumps_json instead of recursing forever.
+    (Mutation-verified: the pre-fix shallow walk fails the first
+    settle leg with ValueError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    nested = {"meta": {7: "seven", "b": [{"n": {3: "three"}}]}, "top": 1}
+    assert store.reserve_attempt(job.job_id, "attempt-856n", "0.40") is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-856n", "0.20", details=nested
+    ) is True
+    assert store.spend_attempts(job.job_id)[0]["details"] == {
+        "meta": {"7": "seven", "b": [{"n": {"3": "three"}}]}, "top": 1,
+    }
+    assert store.settle_attempt(
+        job.job_id, "attempt-856n", "0.20", details=nested
+    ) is False
+    # record_attempt_response merges nested details too (same walk).
+    assert store.reserve_attempt(job.job_id, "attempt-856r", "0.10") is True
+    response = {"generation_id": "gen-856", "meta": {7: "seven"}}
+    assert store.record_attempt_response(
+        job.job_id, "attempt-856r", response
+    ) is True
+    assert store.record_attempt_response(
+        job.job_id, "attempt-856r", response
+    ) is False
+    # Tuple values persist as JSON arrays and reload as lists, so an
+    # identical tuple-valued replay must compare equal and return
+    # False instead of SpendSettlementConflict (#856 review).
+    # Fresh store: attempt-856r above is still reserved (record does
+    # not settle), which would block a new reserve on the same job.
+    tuple_store = DeliveryStore(tmp_path / "tuple.sqlite3")
+    tuple_job = _enqueue(tuple_store)
+    tuple_store.set_review_budget(tuple_job.job_id, "0.50")
+    assert tuple_store.reserve_attempt(tuple_job.job_id, "attempt-856t", "0.10") is True
+    tuple_response = {"generation_id": "gen-856t", "v": (1, 2)}
+    assert tuple_store.record_attempt_response(
+        tuple_job.job_id, "attempt-856t", tuple_response
+    ) is True
+    assert tuple_store.record_attempt_response(
+        tuple_job.job_id, "attempt-856t", tuple_response
+    ) is False
+    # Circular nested details: documented ValueError, not a hang.
+    circular: dict = {}
+    circular["self"] = circular
+    case = DeliveryStore(tmp_path / "other.sqlite3")
+    job2 = _enqueue(case)
+    case.set_review_budget(job2.job_id, "0.50")
+    assert case.reserve_attempt(job2.job_id, "attempt-856c", "0.10") is True
+    with pytest.raises(ValueError):
+        case.settle_attempt(
+            job2.job_id, "attempt-856c", "0.10", details={"v": circular}
+        )
+    # Key restriction (#856 review): only JSON's own key forms
+    # (str/int/float/bool/None) coerce to their stored forms;
+    # illegal key types (tuple/Decimal/frozenset) take the
+    # documented ValueError and leave the reservation intact,
+    # instead of stringifying to garbage like "(1, 2)".
+    restricted = DeliveryStore(tmp_path / "restricted.sqlite3")
+    job3 = _enqueue(restricted)
+    restricted.set_review_budget(job3.job_id, "99.00")
+    legal = [
+        ({"m": {None: "x"}}, {"m": {"null": "x"}}),
+        ({"m": {True: "x", False: "y"}}, {"m": {"false": "y", "true": "x"}}),
+        ({"m": {1.5: "x", "b": 2}}, {"m": {"1.5": "x", "b": 2}}),
+    ]
+    for index, (details, stored_details) in enumerate(legal):
+        attempt = f"attempt-856-legal-{index}"
+        # Settle each legal shape so no reserved row blocks the next
+        # reserve; the replay-False leg runs inside settle_attempt's
+        # own row. (Leaving one reserved would wedge later reserves
+        # with UnresolvedSpendAttempt, per reserve_attempt's guard.)
+        assert restricted.reserve_attempt(job3.job_id, attempt, "0.40") is True
+        assert restricted.settle_attempt(
+            job3.job_id, attempt, "0.01", details=details
+        ) is True
+        assert restricted.settle_attempt(
+            job3.job_id, attempt, "0.01", details=details
+        ) is False
+        rows = [
+            a
+            for a in restricted.spend_attempts(job3.job_id)
+            if a["attempt_id"] == attempt
+        ][0]
+        assert rows["details"] == stored_details
+    illegal = [
+        {"m": {(1, 2): "x"}},
+        {"m": {Decimal("1.5"): "x"}},
+        {"m": {frozenset({1}): "x"}},
+        {"a": [{"b": {(9,): "z"}}]},
+        {(1, 2): "x"},
+        # Non-finite float keys (#856 review): json_key dumps with
+        # allow_nan=False like _dumps_json, so NaN/Inf keys raise
+        # ValueError instead of being stored as "NaN"/"Infinity".
+        {"m": {float("nan"): "x"}},
+        {"m": {float("inf"): "x"}},
+        {float("-inf"): "x"},
+    ]
+    for index, details in enumerate(illegal):
+        attempt = f"attempt-856-illegal-{index}"
+        # Fresh store per illegal shape: the failed settle leaves
+        # the row reserved, which would block later reserves on
+        # the same job (UnresolvedSpendAttempt guard).
+        illegal_store = DeliveryStore(tmp_path / f"illegal{index}.sqlite3")
+        illegal_job = _enqueue(illegal_store)
+        illegal_store.set_review_budget(illegal_job.job_id, "0.50")
+        assert illegal_store.reserve_attempt(illegal_job.job_id, attempt, "0.10") is True
+        with pytest.raises(ValueError):
+            illegal_store.settle_attempt(
+                illegal_job.job_id, attempt, "0.01", details=details
+            )
+        row = illegal_store.spend_attempts(illegal_job.job_id)[0]
+        assert row["state"] == "reserved"
+    # Deep nesting (#856 review): the normalize walk's own stack
+    # must fail as the documented ValueError, not a raw
+    # RecursionError, and leave the reservation intact. Run in a
+    # subprocess with a controlled stack: a fixed in-process
+    # recursion limit is host-dependent (baseline depth varies by
+    # runner/coverage, and RecursionError could fire in
+    # settle_attempt before the walk, unmapped). Depth-400 under
+    # limit=200 overflows the walk deterministically in a fresh
+    # interpreter; the child prints exactly one token.
+    import subprocess
+    import sys as _sys
+    import textwrap
+
+    deep: dict = {}
+    cursor = deep
+    for _ in range(400):
+        nxt: dict = {}
+        cursor["n"] = nxt
+        cursor = nxt
+    cursor[7] = "x"
+    deep_store = DeliveryStore(tmp_path / "deep.sqlite3")
+    deep_job = _enqueue(deep_store)
+    deep_store.set_review_budget(deep_job.job_id, "0.50")
+    assert deep_store.reserve_attempt(deep_job.job_id, "attempt-856-deep", "0.10") is True
+    _REPO_ROOT = __import__("pathlib").Path(_store_module.__file__).resolve().parent.parent
+    child_code = textwrap.dedent(
+        """
+        import sys
+        sys.path.insert(0, {root!r})
+        from delivery.store import _normalize_detail_keys
+        sys.setrecursionlimit(200)
+        deep = cur = {{}}
+        for _ in range(400):
+            nxt = {{}}; cur["n"] = nxt; cur = nxt
+        cur[7] = "x"
+        try:
+            _normalize_detail_keys(deep)
+            print("NO-RAISE")
+        except ValueError:
+            print("ValueError")
+        except RecursionError:
+            print("RecursionError")
+        """
+    ).format(root=str(_REPO_ROOT))
+    completed = subprocess.run(
+        [_sys.executable, "-c", child_code],
+        capture_output=True, text=True, timeout=30,
+        cwd=str(_REPO_ROOT), env={"PATH": "/usr/bin:/bin", "PYTHONPATH": ""},
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "ValueError"
+    # End-to-end surface: the same depth-400 details driven through
+    # the store. On a host whose stack survives 400 walk frames the
+    # settle legitimately succeeds (replay False); on a shallower
+    # stack it raises the mapped ValueError with the row reserved.
+    # Either way no raw RecursionError escapes settle_attempt —
+    # that contract is what the subprocess leg above pins.
+    try:
+        settled = deep_store.settle_attempt(
+            deep_job.job_id, "attempt-856-deep", "0.01", details=deep
+        )
+    except ValueError:
+        assert deep_store.spend_attempts(deep_job.job_id)[0]["state"] == "reserved"
+    else:
+        assert settled is True
+        assert deep_store.settle_attempt(
+            deep_job.job_id, "attempt-856-deep", "0.01", details=deep
+        ) is False
+
+
+def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
+    """#853: `x not in {...}` hashes x, so unhashable enum values raised
+    raw TypeError instead of the established ValueError at
+    save_review_result(state) and record_command(source_kind); and
+    renew_lease(lease_seconds=Decimal) crashed on
+    `current + lease_seconds` like claim_next did pre-#267. All three
+    must take the ValueError surface; hashable controls already did.
+    (Mutation-verified per leg.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(
+        store, number=853, head_sha="c" * 40, delivery_id="delivery-853"
+    )
+    for bad_state in ([], {}, {"ready"}):
+        with pytest.raises(ValueError):
+            store.save_review_result(
+                job.job_id, f"marker-853-{len(str(bad_state))}", {}, state=bad_state
+            )
+    with pytest.raises(ValueError):
+        store.save_review_result(job.job_id, "marker-853-int", {}, state=123)
+    base = dict(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+    )
+    with pytest.raises(ValueError):
+        store.record_command(**base, source_kind=["issue_comment"])
+    with pytest.raises(ValueError):
+        store.record_command(**base, source_kind={"a": 1})
+    with pytest.raises(ValueError):
+        store.record_command(**base, source_kind=123)
+    with pytest.raises(ValueError):
+        store.renew_lease(
+            job.job_id, "tok", now=100.0, lease_seconds=Decimal("10")
+        )
+    with pytest.raises(ValueError):
+        store.renew_lease(
+            job.job_id, "tok", now=100.0, lease_seconds="10"
+        )
+    # Valid control: a real int/float lease still renews (False: the job
+    # was never claimed, so no live lease row matches).
+    assert store.renew_lease(job.job_id, "tok", now=100.0, lease_seconds=60.0) is False

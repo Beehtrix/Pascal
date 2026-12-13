@@ -358,3 +358,56 @@ def test_apply_gate_rejects_non_int_max_comments():
     # Valid controls still work.
     assert apply_gate([], min_confidence=0.5, allow_nits=False, max_comments=1) == []
     assert apply_gate([], min_confidence=0.5, allow_nits=False) == []
+
+
+def test_added_line_filter_rejects_non_int_lines_without_raising():
+    """Regression #877: the gate's set-membership test let bool/
+    float lines through (`True == 1`, `1.0 == 1`) to sink the
+    entire POST at the adapter, and raised TypeError on
+    unhashable lines. Only a non-bool int is an added-line
+    candidate; everything else is rejected as line_not_added,
+    never raised. (Mutation-verified: dropping either conjunct
+    fails this test.)"""
+    patch = "@@ -1 +1,2 @@\n+one\n+two"
+    files = [{"filename": "a.py", "patch": patch}]
+
+    kept, rejected = filter_added_line_comments(
+        [
+            _c(path="a.py", line=True, title="bool-line"),
+            _c(path="a.py", line=1.0, title="float-line"),
+            _c(path="a.py", line=[1], title="list-line"),
+            _c(path="a.py", line=1, title="good-int"),
+        ],
+        files,
+    )
+
+    assert [c.title for c in kept] == ["good-int"]
+    assert [r["title"] for r in rejected] == [
+        "bool-line",
+        "float-line",
+        "list-line",
+    ]
+    assert all(r["reason"] == "line_not_added" for r in rejected)
+
+
+def test_missing_title_findings_do_not_collapse_or_forge_agreement():
+    """Regression #866: title-less findings (title="") on distant
+    lines of the same file must neither collapse in dedupe via
+    the identical-title clause ("" == "") nor forge expert
+    agreement. Genuine identical real titles at distant lines
+    still agree (control, intended behavior)."""
+    from engine.gate import dedupe, filter_expert_agreement
+
+    # Dedupe: two title-less distant findings both survive.
+    a = _c(line=10, title="", confidence=0.9)
+    b = _c(line=200, title="", confidence=0.8)
+    assert len(dedupe([a, b])) == 2
+    # Expert agreement: title-less findings from two experts at
+    # distant lines do NOT agree (no quorum forged).
+    c = _c(line=10, title="", expert_origin="correctness")
+    d = _c(line=200, title="", expert_origin="security")
+    assert filter_expert_agreement([c, d], min_experts=2) == []
+    # Control: a genuine shared real title at distant lines agrees.
+    e = _c(line=10, title="same bug", expert_origin="correctness")
+    f = _c(line=200, title="Same Bug", expert_origin="security")
+    assert filter_expert_agreement([e, f], min_experts=2) == [e]

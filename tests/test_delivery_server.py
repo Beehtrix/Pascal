@@ -621,3 +621,183 @@ def test_webhook_route_rejects_overlong_content_length_header(tmp_path):
         assert json.loads(body) == {"status": "body_too_large"}
     finally:
         server.server_close()
+
+
+def test_set_env_model_refuses_model_with_line_breaks_or_quotes(tmp_path):
+    """#889: _set_env_model must refuse a model containing line
+    terminators/control chars, whitespace, or quotes. Interpolated
+    verbatim into REVIEW_MODEL=<model>, such a value splits into new
+    physical .env lines on reload (splitlines + first-wins loader),
+    letting an injected line before the real key hijack it (e.g.
+    REVIEW_API_KEY) on restart."""
+    import pytest
+
+    from delivery.server import _set_env_model
+
+    env_path = tmp_path / ".env"
+    original = "REVIEW_MODEL=model-a\nREVIEW_API_KEY=real-key\n"
+    env_path.write_text(original)
+    for bad in (
+        "evil\nREVIEW_API_KEY=pwned-key",
+        "evil\rINJECTED2=pwned2",
+        "evil\x0bINJECTED3=pwned3",
+        "evil\x1cINJECTED4=pwned4",
+        "evil\x85INJECTED5=pwned5",
+        "evil\u2028INJECTED6=pwned6",
+        "gpt 6 luna",
+        '"gpt-6-luna"',
+        "'gpt-6-luna'",
+        " gpt-6-luna",
+        "gpt-6-luna ",
+        "",
+    ):
+        with pytest.raises(ValueError, match="model"):
+            _set_env_model(env_path, bad)
+        assert env_path.read_text() == original
+    # Control: a plain model slug still persists.
+    _set_env_model(env_path, "gpt-6-luna")
+    assert env_path.read_text() == (
+        "REVIEW_MODEL=gpt-6-luna\nREVIEW_API_KEY=real-key\n"
+    )
+
+
+def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
+    """Regression #870: the backup-model route collapsed missing
+    AND non-decimal Content-Length into 413 body_too_large,
+    while the webhook route distinguishes them (411 missing /
+    400 invalid / 413 oversize). Mirror the three-way split on
+    the backup route (which keeps its own 65536 limit)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store, SECRET, settings=_dashboard_settings(), env_path=env_path,
+    )
+    try:
+        def raw_post(extra_headers):
+            lines = [
+                "POST /api/backup-model HTTP/1.1",
+                "Host: 127.0.0.1",
+                f"X-Pascal-Secret: {SECRET}",
+                "Connection: close",
+            ] + list(extra_headers) + ["", ""]
+            request = "\r\n".join(lines).encode()
+            with socket.create_connection(
+                ("127.0.0.1", server.server_port)
+            ) as sock:
+                sock.sendall(request)
+                sock.settimeout(10)
+                response = b""
+                while chunk := sock.recv(4096):
+                    response += chunk
+            head, _, body = response.partition(b"\r\n\r\n")
+            return head, json.loads(body)
+
+        # Missing Content-Length -> 411 (the webhook status).
+        head, body = raw_post([])
+        assert b" 411 " in head, head
+        assert body == {"status": "content_length_required"}
+        # Non-decimal Content-Length -> 400.
+        head, body = raw_post(["Content-Length: abc"])
+        assert b" 400 " in head, head
+        assert body == {"status": "invalid_content_length"}
+        head, body = raw_post(["Content-Length: -1"])
+        assert b" 400 " in head, head
+        assert body == {"status": "invalid_content_length"}
+        # Oversize (but decimal) still 413s on the backup limit.
+        head, body = raw_post(["Content-Length: 65537"])
+        assert b" 413 " in head, head
+        assert body == {"status": "body_too_large"}
+        # .env never touched by any framing failure.
+        assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+    finally:
+        server.server_close()
+
+
+def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
+    """Regression #869: the 10s socket timeout is per-recv, so a
+    client dripping bytes inside an unfinished request line /
+    headers held one of the 32 unauthenticated slots forever
+    (handlers aren't even invoked until headers complete, so a
+    body-read deadline would not cover this phase). A total
+    pre-dispatch deadline now closes such a connection even
+    while bytes are still arriving; a fast complete request
+    still works (controls)."""
+    import select
+    import time
+
+    import delivery.server as server_mod
+
+    monkeypatch.setattr(server_mod, "_HEADER_DEADLINE_S", 1.0)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        # Slow drip inside an unfinished header: 1 byte every 0.4s.
+        # Without the total deadline the per-recv timeout never
+        # fires and the slot is held indefinitely. The drip runs on
+        # its own schedule independent of recv (#869 review): the
+        # server sends nothing before headers complete, so a
+        # recv-driven drip would never actually send past the
+        # initial bytes and would only exercise an idle close that
+        # a shortened per-recv timeout would also pass.
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(b"POST /github/webhook HTTP/1.1\r\nHost: 127.0.0")
+            sock.settimeout(0.1)
+            start = time.monotonic()
+            closed = False
+            drip = b".1\r\nX-GitHub-Event: pull\r\n"
+            sent = 0
+            next_drip = start + 0.4
+            while time.monotonic() - start < 8:
+                now = time.monotonic()
+                if sent < len(drip) and now >= next_drip:
+                    try:
+                        sock.sendall(drip[sent:sent + 1])
+                    except (ConnectionResetError, BrokenPipeError):
+                        closed = True
+                        break
+                    sent += 1
+                    next_drip = now + 0.4
+                    continue
+                # Poll for close without a blocking recv: a blocking
+                # recv(1s timeout) would starve the drip schedule
+                # above (the server closes at ~1s, before the recv
+                # returns, so no byte is ever sent on slow runners).
+                timeout = 0.05
+                if sent < len(drip):
+                    timeout = max(0.0, min(timeout, next_drip - now))
+                readable, _, _ = select.select([sock], [], [], timeout)
+                if not readable:
+                    continue
+                try:
+                    chunk = sock.recv(4096)
+                except (ConnectionResetError, BrokenPipeError):
+                    closed = True
+                    break
+                except socket.timeout:
+                    continue
+                if chunk == b"":
+                    closed = True
+                    break
+                # The server sends nothing before headers complete;
+                # any unexpected bytes are not part of this scenario.
+            elapsed = time.monotonic() - start
+        assert closed, "slow-drip connection was never closed by the server"
+        # The drip really was in flight (server never saw a complete
+        # header block), so only the total deadline could close it.
+        assert sent >= 1, sent
+        # Closed at ~the deadline (1s), far inside the 8s drip window.
+        assert elapsed < 6, elapsed
+        assert store.claim_next(worker_id="w") is None  # nothing enqueued
+
+        # Control: a fast, complete request still works end to end.
+        headers, body = _request()
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", server.server_port
+        )
+        connection.request("POST", "/github/webhook", body=body, headers=headers)
+        response = connection.getresponse()
+        assert response.status == 202, response.read()
+        connection.close()
+    finally:
+        server.server_close()

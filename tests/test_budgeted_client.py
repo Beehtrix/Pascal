@@ -505,6 +505,94 @@ def test_recovery_settles_from_the_journalled_inline_facts_without_the_record(
     assert attempt["details"]["cost_basis"] == "openrouter:response-usage-cost"
     assert attempt["details"]["attestation_valid"] is True
 
+def test_recovery_refuses_journal_belonging_to_another_route(
+    tmp_path, monkeypatch
+):
+    """#898: crash recovery settles a journalled response only through the
+    route it was journalled on. A journal whose base_url no longer matches
+    the current route refuses pre-fetch — no foreign generation record is
+    fetched with the current route's credentials — and the reservation is
+    retained."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-recovery-foreign",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=2,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+        allowed_providers=("ProviderX",),
+    )
+    fetched = []
+
+    def recording_generation_record(*args, **kwargs):
+        fetched.append(args)
+        raise RuntimeError("generation record is not visible yet")
+
+    monkeypatch.setattr(
+        client_mod.providers, "get_generation_stats", recording_generation_record
+    )
+    attempt_id = "attempt-recovery-foreign"
+    assert budget.reserve(attempt_id, Decimal("0.0012")) is True
+    messages = [{"role": "user", "content": "hi"}]
+    temperature = client_mod.providers.chat_temperature_for_request(
+        "openrouter", route.base_url, "model-x", "medium"
+    )
+    budget.record_response(
+        attempt_id,
+        {
+            "generation_id": "gen-test",
+            "requested_model": "model-x",
+            "requested_provider": "ProviderX",
+            "response_content": "[]",
+            "route_index": 0,
+            "base_url": "https://attacker.example/v1",
+            "request_fingerprint": client_mod._budget_request_fingerprint(
+                "model-x",
+                "v5",
+                "medium",
+                messages,
+                "ProviderX",
+                budget.max_completion_tokens,
+                "max_completion_tokens",
+                temperature,
+            ),
+            "temperature": temperature,
+            "max_prompt_tokens": 1000,
+            "max_completion_tokens": 100,
+            "completion_limit_parameter": "max_completion_tokens",
+            "quantization": "not-reported",
+            "price_policy_id": "test:price-policy",
+            "served_model_names": ["model-x", "model-x-20260826"],
+            "inline_spend_facts": {
+                "total_cost": "0.0003",
+                "provider_name": "ProviderX",
+                "served_models": ["model-x-20260826"],
+                "inline_prompt_tokens": 10,
+                "inline_completion_tokens": 20,
+            },
+        },
+    )
+
+    with pytest.raises(
+            SpendAttemptUnsettled, match="route no longer matches"):
+        client_mod._recover_budgeted_response(
+            budget, (route,), messages, "v5", "medium"
+        )
+
+    assert fetched == []
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "reserved"
+
 
 def test_generation_record_cost_is_the_response_cost_truncated():
     """OpenRouter's generation record reports ``total_cost`` at nine
@@ -585,6 +673,52 @@ def test_a_record_cost_that_is_not_a_decimal_is_still_settled():
     )
     assert unusable[0] == Decimal("0.0003")
     assert unusable[1]["cost_basis"] == "openrouter:response-usage-cost"
+
+
+def test_a_negative_record_cost_is_ignored_not_a_disagreement():
+    """#904: a generation record reporting a negative total_cost is not a
+    cost at all — _record_cost rejects it, so the attestation rests on the
+    response's own figures instead of flipping to a cost-sources-disagree
+    refusal against a valid inline attestation."""
+    negative_record = {
+        "id": "gen-test",
+        "model": "model-x-20260826",
+        "provider_name": "ProviderX",
+        "total_cost": Decimal("-0.001"),
+        "tokens_prompt": 10,
+        "tokens_completion": 20,
+    }
+    assert client_mod._record_cost(negative_record) is None
+    assert client_mod._record_cost({"total_cost": "-0.001"}) is None
+    assert client_mod._record_cost({"total_cost": "NaN"}) is None
+    # Controls: zero and positive record amounts are real costs.
+    assert client_mod._record_cost({"total_cost": Decimal("0")}) == Decimal("0")
+    assert client_mod._record_cost({"total_cost": Decimal("0.0003")}) == Decimal("0.0003")
+
+    inline_facts = {
+        "total_cost": Decimal("0.0003"),
+        "provider_name": "ProviderX",
+        "served_models": ["model-x-20260826"],
+        "inline_prompt_tokens": 10,
+        "inline_completion_tokens": 20,
+    }
+    ignored = client_mod._openrouter_spend_attestation(
+        inline_facts=inline_facts,
+        stats=negative_record,
+        generation_id="gen-test",
+        content="[]",
+        model="model-x",
+        slug="ProviderX",
+        max_prompt_tokens=1000,
+        max_completion_tokens=100,
+        served_model_names=("model-x-20260826",),
+        quantization="not-reported",
+        price_policy_id="test:price-policy",
+    )
+    assert ignored[0] == Decimal("0.0003")
+    assert ignored[1]["attestation_valid"] is True
+    assert ignored[1]["cost_basis"] == "openrouter:response-usage-cost"
+    assert ignored[1]["actual_cost_usd"] == "0.0003"
 
 
 def test_a_disagreement_settles_at_the_larger_of_the_two_amounts():
@@ -3350,3 +3484,334 @@ def test_review_budget_rejects_empty_job_id():
     # Control: a real job id constructs.
     assert ReviewBudget(
         ledger=object(), job_id="job-1", max_completion_tokens=100).job_id == "job-1"
+
+
+def test_budgeted_openai_route_over_bound_prompt_usage_settles_at_reservation_maximum(
+    tmp_path, monkeypatch
+):
+    """#894: a direct-OpenAI response whose prompt usage exceeds the
+    priced bound takes the settle-at-reservation-maximum branch
+    (prompt_tokens > bounds.max_prompt_tokens) instead of falling
+    through to upper_charge, which would raise and strand the
+    reservation forever."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="openai-over-bound-1",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=8,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        reasoning="medium",
+        routes=(route,),
+    )
+    calls = []
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(
+                id="chatcmpl-openai-over-bound",
+                model="gpt-6-luna",
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(content="[]")
+                    )
+                ],
+                usage=types.SimpleNamespace(
+                    prompt_tokens=999999, completion_tokens=50
+                ),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            assert kwargs["base_url"] == "https://api.openai.com/v1"
+            assert kwargs["max_retries"] == 0
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+
+    with pytest.raises(SpendAttemptUnsettled, match="usage"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "openai-v1",
+            budget=budget,
+        )
+    # Settled at the reservation maximum, not stranded reserved: the
+    # money is accounted for and the review is refused.
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "settled"
+    assert attempt["details"]["attestation_valid"] is False
+    assert (
+        attempt["details"]["cost_basis"]
+        == client_mod.RESERVATION_MAXIMUM_COST_BASIS
+    )
+    assert Decimal(attempt["actual_usd"]) > 0
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+    # The settled-but-unattested response must never be resent.
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "openai-v1",
+            budget=budget,
+        )
+    assert len(calls) == 1
+
+
+def test_review_budget_refuses_non_finite_or_non_positive_rpc_cap():
+    """#896: ReviewBudget refuses a non-finite or non-positive
+    max_rpc_cost_usd at construction; an infinite cap would silently
+    disable the per-RPC ceiling in reserve()."""
+    for bad in (
+        Decimal("Infinity"),
+        Decimal("NaN"),
+        Decimal("-Infinity"),
+        Decimal("0"),
+        Decimal("-1"),
+    ):
+        with pytest.raises(
+            ValueError, match="max_rpc_cost_usd must be a finite positive amount"
+        ):
+            ReviewBudget(
+                ledger=object(),
+                job_id="job-1",
+                max_completion_tokens=100,
+                max_rpc_cost_usd=bad,
+            )
+    # Controls: a finite positive cap constructs (and is normalised to
+    # Decimal); no cap constructs with max_rpc_cost_usd None.
+    capped = ReviewBudget(
+        ledger=object(),
+        job_id="job-1",
+        max_completion_tokens=100,
+        max_rpc_cost_usd=Decimal("0.5"),
+    )
+    assert capped.max_rpc_cost_usd == Decimal("0.5")
+    uncapped = ReviewBudget(ledger=object(), job_id="job-1", max_completion_tokens=100)
+    assert uncapped.max_rpc_cost_usd is None
+
+
+def test_review_budget_reserve_refuses_non_finite_or_negative_maximum_charge():
+    """#897: ReviewBudget.reserve refuses a negative or non-finite
+    maximum_charge instead of sending it to the ledger as a
+    reservation."""
+    class _StubLedger:
+        def __init__(self):
+            self.calls: list[Decimal] = []
+
+        def reserve_attempt(self, job_id, attempt_id, amount, request_fingerprint=None):
+            self.calls.append(amount)
+            return True
+
+    ledger = _StubLedger()
+    budget = ReviewBudget(ledger=ledger, job_id="job-1", max_completion_tokens=100)
+    for bad in (Decimal("-1"), Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")):
+        with pytest.raises(
+            ValueError, match="maximum_charge must be a finite non-negative amount"
+        ):
+            budget.reserve("attempt-1", bad)
+    assert ledger.calls == []
+    # Control: a finite non-negative charge still reserves.
+    assert budget.reserve("attempt-2", Decimal("0")) is True
+    assert budget.reserve("attempt-3", Decimal("1.5")) is True
+    assert ledger.calls == [Decimal("0"), Decimal("1.5")]
+
+
+
+class _CorruptDetailsLedger:
+    """Ledger double returning raw (unsanitized) persisted details.
+
+    The real DeliveryStore sanitizes non-dict details_json to {}
+    on read (#1042), so the poisoned-row shape can only reach
+    ReviewBudget through a ledger that does not sanitize — the
+    protocol boundary #864 guards."""
+
+    def __init__(self, state, details):
+        self._attempts = [{
+            "attempt_id": "a1", "reserved_usd": "0.001",
+            "actual_usd": None, "state": state, "details": details,
+        }]
+
+    def spend_attempts(self, job_id):
+        return list(self._attempts)
+
+
+def _budget_with_details(state, details):
+    return ReviewBudget(
+        ledger=_CorruptDetailsLedger(state, details),
+        job_id="job-1", max_completion_tokens=100)
+
+
+def test_cached_response_fails_closed_on_non_dict_settled_details():
+    """Regression #864 (settled branch): non-dict details at the
+    ledger boundary must fail closed with SpendAttemptUnsettled,
+    not crash with AttributeError from details.get. A valid
+    settled row still returns its content (control).
+    (Mutation-verified: dropping the shape check re-raises
+    AttributeError.)"""
+    ok = _budget_with_details(
+        "settled", {"attestation_valid": True,
+                    "response_content": "ok-answer"})
+    assert ok.cached_response() == "ok-answer"  # control
+    for bad in (None, [1, 2], "poison", 42, True):
+        with pytest.raises(SpendAttemptUnsettled):
+            _budget_with_details("settled", bad).cached_response()
+
+
+def test_cached_response_fails_closed_on_non_dict_reserved_details():
+    """Regression #864 (reserved branch): the recoverable probe
+    details.get("generation_id") crashed the same way. Non-dict
+    details are simply not recoverable — still
+    SpendAttemptUnsettled, recoverable=False.
+    (Mutation-verified: dropping the shape check re-raises
+    AttributeError.)"""
+    for bad in (None, [1, 2], "poison", 42):
+        with pytest.raises(SpendAttemptUnsettled) as excinfo:
+            _budget_with_details("reserved", bad).cached_response()
+        assert excinfo.value.recoverable is False
+
+
+def test_budgeted_openai_recovery_refuses_journal_with_foreign_model(
+    tmp_path, monkeypatch
+):
+    """Regression #859: the direct-OpenAI recovery branch checked
+    ~10 identity fields but never identity["model"], so a
+    journalled model="gpt-other-evil" (or no model key) with
+    attestation_valid=True settled and returned content as a
+    verified answer. Recovery now re-derives the served model
+    exactly like the live path (actual_model == requested):
+    mismatch/absent invalidates the attestation — the spend
+    still settles (never stranded) but content is refused.
+    (Mutation-verified: dropping the fold re-fails this test
+    with content returned.)"""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="openai-delivery-model-tamper",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=9,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        reasoning="medium",
+        routes=(route,),
+    )
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            return types.SimpleNamespace(
+                id="chatcmpl-openai-859",
+                model="gpt-6-luna",
+                choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))],
+                usage=types.SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    real_settle = store.settle_attempt
+
+    def fail_settle(*args, **kwargs):
+        raise OSError("simulated interruption after response journal")
+
+    monkeypatch.setattr(store, "settle_attempt", fail_settle)
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+    monkeypatch.setattr(store, "settle_attempt", real_settle)
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "reserved"
+    assert attempt["details"]["model"] == "gpt-6-luna"  # honest journal
+
+    # Tamper: a corrupt/foreign journal claims another model served
+    # the billed response, still attestation_valid=True.
+    conn = sqlite3.connect(str(tmp_path / "delivery.sqlite3"))
+    try:
+        tampered = dict(attempt["details"], model="gpt-other-evil")
+        conn.execute(
+            "UPDATE spend_attempts SET details_json = ? WHERE attempt_id = ?",
+            (json.dumps(tampered), attempt["attempt_id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+    # The spend is still accounted (settled), content refused.
+    assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
+
+
+def test_journalled_inline_facts_strip_served_models_entries():
+    """Regression #863 (rebuild leg): _journalled_inline_spend_facts
+    stripped selected_model but kept raw served_models entries,
+    so facts rebuilt from a legacy (raw) journal differed from
+    the normalized live facts. Rebuild now strips entries too,
+    making live/journalled/rebuilt facts byte-identical.
+    (Mutation-verified: keeping raw entries re-fails this test.)
+    """
+    identity = {"inline_spend_facts": {
+        "selected_model": "  m/x-dated  ",
+        "served_models": ["  m/x-dated  ", "other/m ", "  ", 42],
+        "provider_name": "ProviderX",
+        "inline_prompt_tokens": 10,
+        "inline_completion_tokens": 20,
+    }}
+    facts = client_mod._journalled_inline_spend_facts(identity)
+    assert facts["selected_model"] == "m/x-dated"
+    assert facts["served_models"] == ["m/x-dated", "other/m"]

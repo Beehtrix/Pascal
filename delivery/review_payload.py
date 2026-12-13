@@ -32,7 +32,9 @@ def build_inline_comments(
         # GitHub suggestion block and post the remainder as raw
         # comment text. Drop such suggestions entirely.
         suggestion = comment.suggestion
-        if suggestion and (len(suggestion) > 500 or "```" in suggestion):
+        if not isinstance(suggestion, str):
+            suggestion = ""
+        elif suggestion and (len(suggestion) > 500 or "```" in suggestion):
             suggestion = ""
         if suggestion:
             body += f"\n\n```suggestion\n{suggestion}\n```"

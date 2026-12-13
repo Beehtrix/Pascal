@@ -732,3 +732,95 @@ def test_gitlab_token_expectation_documented():
     security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
     assert "read/write_api" in security or "api" in security.lower()
     assert "GitLab" in security
+
+
+# ── 1b. SDK chat-completions POSTs (#886) ─────────────────────────────
+# The dominant per-review model call is not a raw `_http("POST", ...)`
+# site: it is `client.chat.completions.create(...)` from the OpenAI
+# SDK, POSTing to the configured route endpoint. The raw-HTTP scanner
+# above structurally cannot see it, so SECURITY.md's "only POSTs"
+# sentence previously omitted the main model traffic entirely while
+# claiming this file pins the allowlist. These tests pin the SDK
+# sites by exact count (legacy chat + budgeted route in
+# engine/client.py), and pin SECURITY.md's list to name them.
+_PINNED_SDK_CHAT_COMPLETIONS_CREATE: dict[str, int] = {
+    # engine/client.py: legacy chat() retry loop + _call_budgeted_route.
+    "engine/client.py": 2,
+}
+
+
+def _sdk_create_sites(tree: ast.AST) -> list[int]:
+    """Linenos of `….chat.completions.create(...)` call sites.
+
+    Structural (AST), so comments/docstrings mentioning the shape
+    never count, and quote style cannot blind the scan."""
+    sites: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "create":
+            continue
+        completions = node.func.value
+        if isinstance(completions, ast.Attribute) and completions.attr == "completions" \
+                and isinstance(completions.value, ast.Attribute) \
+                and completions.value.attr == "chat":
+            sites.append(node.lineno)
+    return sites
+
+
+def test_only_pinned_sdk_chat_completions_sites_exist():
+    """Every `chat.completions.create` call site in the review path
+    must be a pinned SDK POST to the configured route endpoint. A new
+    site (or a removed one) fails here until someone deliberately
+    re-pins the count with justification in the same PR."""
+    problems = []
+    seen_by_file: dict[str, list[int]] = {}
+    for path in _source_files():
+        tree = ast.parse(_read(path), filename=str(path))
+        sites = _sdk_create_sites(tree)
+        if sites:
+            seen_by_file[str(path.relative_to(ROOT))] = sites
+    for rel, pinned in _PINNED_SDK_CHAT_COMPLETIONS_CREATE.items():
+        seen = seen_by_file.get(rel, [])
+        if len(seen) != pinned:
+            problems.append(
+                f"{rel}: {len(seen)} chat.completions.create site(s) at {seen}, "
+                f"pinned {pinned}"
+            )
+    for rel, sites in seen_by_file.items():
+        if rel not in _PINNED_SDK_CHAT_COMPLETIONS_CREATE:
+            problems.append(
+                f"{rel}:{sites}: chat.completions.create site(s) in a file "
+                "with no pin — add a justified entry to "
+                "_PINNED_SDK_CHAT_COMPLETIONS_CREATE"
+            )
+    assert not problems, "\n".join(sorted(problems))
+
+
+def test_security_md_lists_sdk_chat_completions_post():
+    """SECURITY.md's POST inventory must name the SDK
+    chat-completions POST to the configured route endpoint — the
+    dominant per-review model call — alongside the raw-HTTP POSTs
+    this file's allowlist pins, or a reader auditing egress from
+    SECURITY.md misses the main model traffic entirely (#886)."""
+    security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    assert "chat.completions.create" in security
+    assert "configured route endpoint" in " ".join(security.split())
+
+
+def test_ci_smoke_healthz_curls_bypass_proxy():
+    """Regression #882: both CI docker-smoke probes curled
+    http://127.0.0.1:8765/healthz without --noproxy; on a proxied
+    (e.g. self-hosted) runner http_proxy reroutes the loopback probe
+    and the job goes red against a healthy container. Every curl to
+    the loopback healthz in the CI workflow must carry
+    --noproxy "127.0.0.1", mirroring delivery/entrypoint.sh and the
+    Dockerfile HEALTHCHECK (#701/#531 twins)."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    curls = [
+        line.strip() for line in ci.splitlines()
+        if "curl" in line and "127.0.0.1" in line and "healthz" in line
+    ]
+    assert curls, "expected at least one CI smoke healthz curl"
+    for line in curls:
+        assert '--noproxy "127.0.0.1"' in line, line

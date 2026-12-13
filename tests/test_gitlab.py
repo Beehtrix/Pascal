@@ -740,3 +740,63 @@ def test_gitlab_list_directory_404_returns_empty_and_non404_propagates():
     client = _client([("/repository/tree", server_error)])
     with pytest.raises(urllib.error.HTTPError):
         client.list_directory("group/proj", "missing/dir", ref, 42)
+
+
+def test_gitlab_webhook_non_dict_body_is_invalid_payload_not_ignored(tmp_path):
+    """Regression #872: a signed/token-valid non-object JSON body
+    (list/str/int/null) was lumped under `object_kind !=
+    merge_request` -> 202 ignored, indistinguishable from a
+    genuine non-MR event; the GitHub twin returns
+    400 invalid_payload for the same shape
+    (delivery/webhook.py). Non-dict payloads now return
+    400 invalid_payload before the object_kind test; a dict
+    with a non-MR kind still 202s as ignored (control)."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    for body in (b"[1, 2]", b'"hello"', b"42", b"null", b"true"):
+        headers = {"X-Gitlab-Token": "secret", "X-Gitlab-Event-UUID": "evt-x"}
+        assert handle_gitlab_webhook(headers, body, "secret", store) == (
+            400, {"status": "invalid_payload"},
+        ), body
+        assert store.claim_next(worker_id="w") is None
+    # Control: a dict with a non-merge_request kind still ignores.
+    headers, body = _gitlab_request({"object_kind": "push"})
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202, {"status": "ignored"},
+    )
+
+
+def test_create_status_rejects_unhashable_state_with_value_error():
+    """Regression #871: `state not in state_map` hashed the key,
+    so a list/dict state raised TypeError: unhashable instead of
+    the function's own ValueError; the GitHub twin uses tuple
+    membership and raises ValueError for every shape. Every
+    malformed state (unhashable, wrong type, wrong case) now
+    raises the one ValueError, and nothing is posted.
+    (Mutation-verified: restoring dict membership re-raises
+    TypeError on the unhashable cases.)"""
+    import pytest
+
+    seen = []
+
+    def record(request):
+        seen.append(json.loads(request.data))
+        return {}
+
+    client = _client([("/statuses/", record)])
+    bad_states = (
+        ["success"], {"s": 1}, 123, None, True, "SUCCESS", b"success", "",
+        1.5,
+    )
+    for bad in bad_states:
+        with pytest.raises(
+            ValueError, match="status state must be pending, success, error, or failure"
+        ):
+            client.create_status("g/p", "a" * 40, 1, bad, "d")
+    assert seen == []  # nothing was posted
+    # Controls: every valid state still posts with the mapped value.
+    for state, mapped in (
+        ("pending", "pending"), ("success", "success"),
+        ("failure", "failed"), ("error", "failed"),
+    ):
+        client.create_status("g/p", "a" * 40, 1, state, "d")
+        assert seen[-1]["state"] == mapped

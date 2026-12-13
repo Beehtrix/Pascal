@@ -675,6 +675,23 @@ def test_readme_config_table_lists_live_delivery_vars():
     assert "github" in platform_row.split("|")[2]
 
 
+def test_readme_structure_tree_describes_entrypoint_supervision():
+    """Regression #887: the README structure tree described the Docker
+    entrypoint as "server (bg) + worker (fg)", but delivery/entrypoint.sh
+    backgrounds both children under shell supervision — a foreground
+    worker would have hidden a server death (the very failure the
+    supervision loop exists to catch)."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    tree_line = next(
+        line for line in text.splitlines() if "entrypoint.sh #" in line
+    )
+    assert "worker (fg)" not in tree_line
+    assert "server (bg)" in tree_line
+    assert "worker (bg)" in tree_line
+
+
 def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
     """Regression #809: load_dotenv() with install_dir=True reads the
     .env beside the engine package (the Pascal install), never the
@@ -794,3 +811,119 @@ def test_settings_expert_categories_drops_blank_entries(tmp_path, monkeypatch):
     # Control: a blank entry alongside two real categories is dropped.
     ok = Settings(**base, expert_categories=("correctness", " ", "security"))
     assert ok.expert_categories == ("correctness", "security")
+
+
+def test_readme_prerequisites_list_all_required_permissions():
+    """Regression #888: the Quick Start Prerequisites line omitted
+    Commit statuses and Issues, which the detailed permission list
+    below requires and the adapters call (create_status,
+    create_issue_comment) — an operator following the first summary
+    alone creates an under-permissioned app."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    prereq = next(
+        line for line in text.splitlines() if line.startswith("- A GitHub App with **")
+    )
+    for permission in (
+        "**Pull requests: Read & Write**",
+        "**Contents: Read**",
+        "**Commit statuses: Read & Write**",
+        "**Issues: Read & Write**",
+        "**Webhooks: Active**",
+    ):
+        assert permission in prereq, permission
+
+
+def test_docker_local_model_docs_use_review_local_base_url(tmp_path, monkeypatch):
+    """Regression #885: README + .env.example routed Docker operators
+    to the host model via REVIEW_BASE_URL (the experiment hatch in
+    engine/config.py), which never consults LOCAL_API_KEY — its key
+    resolves from REVIEW_API_KEY / keyed routes / OPENROUTER_API_KEY,
+    so the documented sequence sent a placeholder cloud key to the
+    host model — while the correct knob, REVIEW_LOCAL_BASE_URL with
+    LOCAL_API_KEY + REVIEW_MODEL=auto, was documented three lines
+    later. The Step-6 Docker block also set only LOCAL_API_KEY, i.e.
+    container-localhost, where no model listens."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = " ".join((root / "README.md").read_text().split())
+    env_example = " ".join((root / ".env.example").read_text().split())
+    # The correct Docker knob, with key + model pin alongside it.
+    assert "REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1" in readme
+    assert "-e REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1" in readme
+    assert "-e REVIEW_MODEL=auto" in readme
+    assert "with REVIEW_LOCAL_BASE_URL # (e.g. a sidecar" in env_example
+    # The hatch must not be presented as the Docker local-model path.
+    assert "REVIEW_BASE_URL=http://host.docker.internal:8080/v1" not in readme
+    assert "host/sidecar model with REVIEW_BASE_URL" not in env_example
+
+    # The documented knob actually works: LOCAL_API_KEY +
+    # REVIEW_LOCAL_BASE_URL=host.docker.internal resolves to the
+    # local route carrying the local key (not a cloud fallback key).
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCAL_API_KEY", "your-local-key")
+    monkeypatch.setenv("REVIEW_MODEL", "auto")
+    monkeypatch.setenv(
+        "REVIEW_LOCAL_BASE_URL", "http://host.docker.internal:8080/v1"
+    )
+    s = Settings.from_env()
+    assert s.routes[0].provider == "local"
+    assert s.base_url == "http://host.docker.internal:8080/v1"
+    assert s.api_key == "your-local-key"
+
+
+def test_from_env_strips_whitespace_only_and_padded_review_base_url(
+    tmp_path, monkeypatch
+):
+    """Regression #878: REVIEW_BASE_URL whitespace-only became a
+    literal "   " explicit route and a padded one kept its trailing
+    space, because from_env read it with `or None` only. Both now
+    strip at the read site: whitespace-only -> no explicit route
+    (default chain), padded -> trimmed URL, and the padded keyed
+    route still matches the explicit base URL."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+
+    monkeypatch.setenv("REVIEW_BASE_URL", "   ")
+    s = Settings.from_env()
+    assert s.routes[0].provider == "openrouter"
+    assert s.base_url == "https://openrouter.ai/api/v1"
+
+    monkeypatch.setenv("REVIEW_BASE_URL", " https://openrouter.ai/api/v1 ")
+    s = Settings.from_env()
+    assert s.base_url == "https://openrouter.ai/api/v1"
+    assert len(s.routes) == 1
+    assert s.routes[0].provider == "explicit"
+    assert s.routes[0].base_url == "https://openrouter.ai/api/v1"
+
+
+def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):
+    """Regression #878: a padded cloud REVIEW_MODEL pin was refused
+    by exact-match lookup (`model in _models_of(s)` on the
+    unstripped value) while the hatch path stripped and accepted
+    the same padded model. Both read sites now strip, so a padded
+    valid pin promotes its route exactly like the clean pin, and a
+    whitespace-only REVIEW_MODEL falls back to the default chain
+    instead of a literal " " route."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+
+    clean = Settings.from_env(model="z-ai/glm-5.3-flash")
+    monkeypatch.setenv("REVIEW_MODEL", "  z-ai/glm-5.3-flash  ")
+    padded = Settings.from_env()
+    assert [(r.provider, r.model) for r in padded.routes] == [
+        (r.provider, r.model) for r in clean.routes
+    ]
+    assert padded.model == "z-ai/glm-5.3-flash"
+
+    monkeypatch.setenv("REVIEW_MODEL", "  ")
+    s = Settings.from_env()
+    assert s.routes[0].provider == "openrouter"
+    assert s.model == "meta/muse-ember-1.1:free"

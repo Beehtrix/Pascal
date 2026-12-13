@@ -436,6 +436,23 @@ def test_per_request_error_clears_claim(tmp_path, monkeypatch):
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_completed_result_with_empty_choices_clears_claim(tmp_path, monkeypatch):
+    """#901: our completed result with choices=[] ran and failed — the
+    empty-choices guard raises BatchRequestError so call() clears the
+    claim for one retry instead of stranding it behind an IndexError
+    that escapes _extract (call catches only BatchRequestError)."""
+    monkeypatch.chdir(tmp_path)
+    _install(monkeypatch, [
+        _submitted("b-8"),
+        (200, {"data": {"status": "completed", "results": [{
+            "custom_id": KEY, "error": None,
+            "response": {"status_code": 200, "body": {"choices": []}}}]}}),
+    ])
+    with pytest.raises(batch.BatchRequestError, match="no choices"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
 def test_completed_batch_missing_result_keeps_claim(tmp_path, monkeypatch):
     """A completed batch with no result for us is a state that must not
     trigger a resubmit — the batch billed."""
@@ -658,3 +675,46 @@ def test_reconcile_length_truncated_answer_not_cached_claim_kept(tmp_path, monke
     assert batch.reconcile(OR, "k") == []
     assert cache.read(KEY) is None
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_submit_202_without_batch_id_refuses_and_keeps_claim(tmp_path, monkeypatch):
+    """#895: a 202 response carrying no usable batch id must stop at
+    submit — do not poll a None id, and keep the claim so the possibly
+    billed batch is never resubmitted (never-two-submissions)."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [(202, {})])
+    with pytest.raises(batch.BatchError, match="without a usable id"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == [("POST", "/batches", fake.calls[0][2])]
+    claim_path = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert claim_path.exists()
+    claim = json.loads(claim_path.read_text())
+    assert claim["batch_id"] is None
+    # The unresolved claim blocks any resubmit by a later call.
+    with pytest.raises(batch.BatchError, match="refusing to resubmit"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert len([c for c in fake.calls if c[0] == "POST"]) == 1
+
+
+def test_batch_call_rejects_string_provider_only(tmp_path, monkeypatch):
+    """Regression #865: provider_only="StreamLake" built the
+    payload pin char-by-char (['S','t','r',...]) — a string where
+    a sequence-of-strings is annotated must raise TypeError
+    before any submit; a real list still submits the pin intact
+    (control). (Mutation-verified: dropping the guard re-fails
+    this test with the char-split pin; nothing is submitted.)"""
+    import os
+
+    os.chdir(tmp_path)
+    fake = _install(monkeypatch, [_submitted(), _completed("k1")])
+    with pytest.raises(TypeError, match="provider_only"):
+        batch.call(OR, KEY, "model-x", "k1",
+                   {"messages": []}, provider_only="StreamLake", wait_s=1)
+    assert fake.calls == []  # nothing submitted
+    # Control: a real list pin submits verbatim.
+    fake2 = _install(monkeypatch, [_submitted(), _completed("k2")])
+    out = batch.call(OR, KEY, "model-x", "k2",
+                     {"messages": []}, provider_only=["StreamLake"], wait_s=1)
+    assert out == "batch-answer"
+    assert fake2.calls[0][2]["provider"] == {
+        "only": ["StreamLake"], "allow_fallbacks": False}

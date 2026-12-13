@@ -817,3 +817,139 @@ def test_legacy_chat_refuses_length_truncated_and_never_caches_it(
     assert calls["n"] == 2  # retried, then refused
     key = cache.cache_key("m", "v1", None, msgs)
     assert cache.read(key) is None  # truncated text never cached
+
+
+def test_spend_details_refuses_record_served_by_another_provider():
+    """#893: _spend_details must not attest a generation record served
+    by a provider other than the priced slug; the provider match is
+    case-insensitive."""
+    common = dict(
+        actual_cost=Decimal("0.0011"),
+        generation_id="gen-893",
+        content="[]",
+        model="model-x",
+        slug="ProviderX",
+        max_prompt_tokens=1000,
+        max_completion_tokens=100,
+        served_model_names=(),
+        quantization="not-reported",
+        price_policy_id="openrouter:live-provider-catalog",
+    )
+    wrong = client_mod._spend_details(
+        {
+            "model": "model-x",
+            "provider_name": "OtherProvider",
+            "tokens_prompt": 10,
+            "tokens_completion": 5,
+        },
+        **common,
+    )
+    assert wrong["attestation_valid"] is False
+    right = client_mod._spend_details(
+        {
+            "model": "model-x",
+            "provider_name": "providerx",
+            "tokens_prompt": 10,
+            "tokens_completion": 5,
+        },
+        **common,
+    )
+    assert right["attestation_valid"] is True
+
+
+def test_inline_spend_details_refuses_record_served_by_another_provider():
+    """#893 twin: _inline_spend_details must not attest inline facts
+    served by a provider other than the priced slug; the provider
+    match is case-insensitive."""
+    common = dict(
+        generation_id="gen-893-inline",
+        content="[]",
+        model="model-x",
+        slug="ProviderX",
+        max_prompt_tokens=1000,
+        max_completion_tokens=100,
+        served_model_names=(),
+        quantization="not-reported",
+        price_policy_id="openrouter:live-provider-catalog",
+    )
+    wrong_facts = {
+        "total_cost": Decimal("0.0011"),
+        "provider_name": "OtherProvider",
+        "served_models": ["model-x"],
+        "selected_model": "model-x",
+        "inline_prompt_tokens": 10,
+        "inline_completion_tokens": 5,
+    }
+    _, wrong = client_mod._inline_spend_details(wrong_facts, **common)
+    assert wrong["attestation_valid"] is False
+    right_facts = dict(wrong_facts, provider_name="providerx")
+    _, right = client_mod._inline_spend_details(right_facts, **common)
+    assert right["attestation_valid"] is True
+
+
+def test_inline_spend_details_refuses_garbage_costs():
+    """Regression #860: _inline_spend_details attested
+    total_cost=Decimal("-1") / "garbage" / NaN as valid and
+    returned the garbage as the settle amount — unlike sibling
+    _record_cost it never validated finite/non-negative. Invalid
+    costs now yield attestation_valid=False and a None settle
+    amount; a valid cost still attests (control).
+    (Mutation-verified: restoring the raw cost re-fails this
+    test.)"""
+    common = dict(
+        generation_id="gen-860", content="[]", model="model-x",
+        slug="ProviderX", max_prompt_tokens=1000,
+        max_completion_tokens=100, served_model_names=("model-x-dated",),
+        quantization="not-reported", price_policy_id="p",
+    )
+    good = {
+        "total_cost": Decimal("0.0003"), "provider_name": "ProviderX",
+        "served_models": ["model-x-dated"],
+        "selected_model": "model-x-dated",
+        "inline_prompt_tokens": 10, "inline_completion_tokens": 20,
+    }
+    cost, ok = client_mod._inline_spend_details(good, **common)
+    assert ok["attestation_valid"] is True
+    assert cost == Decimal("0.0003")
+    for bad in (Decimal("-1"), "garbage", float("nan"), float("inf"),
+                True, [1], {"a": 1}):
+        c, details = client_mod._inline_spend_details(
+            dict(good, total_cost=bad), **common)
+        assert details["attestation_valid"] is False, bad
+        assert c is None, bad
+
+
+def test_inline_spend_details_tolerates_non_list_served_models():
+    """Regression #860 (crash leg): served_models as a dict/int
+    raised KeyError/TypeError out of the builder at
+    served_models[0]. A non-list served_models now degrades to
+    "no served models reported" (the selected_model/requested
+    fallback still applies) instead of crashing.
+    (Mutation-verified: dropping the isinstance guard re-raises
+    KeyError/TypeError.)"""
+    common = dict(
+        generation_id="gen-860b", content="[]", model="model-x",
+        slug="ProviderX", max_prompt_tokens=1000,
+        max_completion_tokens=100, served_model_names=("model-x-dated",),
+        quantization="not-reported", price_policy_id="p",
+    )
+    # No selected_model: the builder falls back to
+    # served_models[0] — exactly where a non-list served_models
+    # used to crash (KeyError/TypeError) before the guard.
+    # With the guard, a non-list degrades to "none reported"
+    # (actual_model None -> invalid, fail-closed, no crash);
+    # a real list still names the served model (control).
+    base_facts = {
+        "total_cost": Decimal("0.0003"), "provider_name": "ProviderX",
+        "selected_model": None,
+        "inline_prompt_tokens": 10, "inline_completion_tokens": 20,
+    }
+    for bad in ({"a": 1}, 5, "model-x-dated", None):
+        cost, details = client_mod._inline_spend_details(
+            dict(base_facts, served_models=bad), **common)
+        assert details["attestation_valid"] is False, bad
+        assert cost == Decimal("0.0003"), bad
+    cost, details = client_mod._inline_spend_details(
+        dict(base_facts, served_models=["model-x-dated"]), **common)
+    assert details["attestation_valid"] is True
+    assert cost == Decimal("0.0003")

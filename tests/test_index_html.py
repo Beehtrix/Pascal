@@ -157,3 +157,89 @@ setTimeout(() => {
     assert data["text"] == "Press Ctrl+C"
     assert data["rangeOnCode"] is True
     assert data["appended"] is False  # primary path; no textarea created
+
+
+def test_mobile_nav_links_stay_visible_at_small_widths() -> None:
+    """Regression #884: at ≤860px the in-page nav links (#why/#how/
+    #start) were `display:none` — removed from tab order and the AT —
+    leaving only the GitHub link in the Primary landmark and no
+    menu/disclosure replacement. The section links must stay visible
+    at small widths (the header wraps instead)."""
+    html = PAGE.read_text(encoding="utf-8")
+    mobile = re.search(r"@media \(max-width:860px\)\{(.*?)\n\}", html, re.S)
+    assert mobile is not None
+    block = re.sub(r"/\*.*?\*/", "", mobile.group(1), flags=re.S)
+    assert "display:none" not in block.replace(" ", "")
+    # The header must be allowed to wrap so links + brand coexist.
+    assert "header.top{display:flex" in html and "flex-wrap:wrap" in html
+    # The three section links live in the Primary nav.
+    for anchor in ('href="#why"', 'href="#how"', 'href="#start"'):
+        assert anchor in html
+
+
+def test_copy_fallback_failure_shows_failure_label() -> None:
+    """Regression #881: if Range selection throws AND the textarea
+    fallback throws (e.g. appendChild blocked), selectCmd() returns
+    false and the caller only reset for true/'kept' — the button
+    stayed "Copy" with no feedback. The false return must show the
+    same failure label/reset as the catch path."""
+    script = _script()
+    probe = """
+const listeners = {};
+const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
+const code = { innerText: 'cmd-text' };
+global.document = {
+  querySelector: () => button,
+  getElementById: (id) => (id === 'cmd' ? code : null),
+  createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() {}, focus: function() {} }),
+  createRange: () => { throw new Error('range blowup'); },
+  body: { appendChild: function() { throw new Error('appendChild blocked'); }, removeChild: function() {} } };
+global.document.execCommand = () => false;
+Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+global.window = { getSelection: () => { throw new Error('no selection'); } };
+__SCRIPT__
+let clickThrew = null;
+try { listeners['click']({ currentTarget: button }); } catch (e) { clickThrew = String(e); }
+setTimeout(() => {
+  console.log(JSON.stringify({ text: button.textContent, threw: clickThrew }));
+}, 10);
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    data = json.loads(out)
+    assert data["threw"] is None
+    assert data["text"] == "Press Ctrl+C"
+
+
+def test_copy_sync_clipboard_throw_routes_to_selection_fallback() -> None:
+    """Regression #881: a synchronous throw from
+    navigator.clipboard.writeText must route into the same .catch
+    selection fallback instead of propagating out of the handler
+    (skipping the fallback entirely, label stuck on "Copy")."""
+    script = _script()
+    probe = """
+const listeners = {};
+const button = { textContent: 'Copy', addEventListener: (ev, fn) => { listeners[ev] = fn; } };
+const code = { innerText: 'cmd-text' };
+global.document = {
+  querySelector: () => button,
+  getElementById: (id) => (id === 'cmd' ? code : null),
+  createElement: (tag) => ({ tagName: tag, value: '', style: {}, select: function() {}, focus: function() {} }),
+  createRange: () => { throw new Error('range blowup'); },
+  body: { appendChild: function() {}, removeChild: function() {} } };
+global.document.execCommand = () => false;
+const __ta = { value: '', style: {}, parentNode: null, select: function() {}, focus: function() {} };
+global.document.getElementById = (id) => (id === 'cmd' ? code : (id === 'copy-ta' ? __ta : null));
+Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: () => { throw new Error('sync clipboard blowup'); } } }, configurable: true });
+global.window = { getSelection: () => ({ removeAllRanges: function() {}, addRange: function() {} }) };
+__SCRIPT__
+let clickThrew = null;
+try { listeners['click']({ currentTarget: button }); } catch (e) { clickThrew = String(e); }
+setTimeout(() => {
+  console.log(JSON.stringify({ text: button.textContent, threw: clickThrew, taValue: __ta.value }));
+}, 10);
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    data = json.loads(out)
+    assert data["threw"] is None
+    assert data["text"] == "Press Ctrl+C"
+    assert data["taValue"] == "cmd-text"

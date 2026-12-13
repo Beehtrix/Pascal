@@ -193,3 +193,51 @@ def test_run_check_rejects_empty_or_invalid_argv(tmp_path):
     # Control: a valid command still runs.
     ok = run_check([sys.executable, "-c", "print('ok')"], workspace=tmp_path)
     assert ok.returncode == 0 and ok.error is None
+
+
+def test_scrubbed_env_drops_empty_and_relative_path_segments(tmp_path, monkeypatch):
+    """Regression #879: _scrubbed_env preserved PATH verbatim. With
+    PATH="" or a `.`/empty segment, execvp searches the ephemeral
+    workspace — populated with PR-fetched files — so a bare-name
+    check command (make/pytest) can be shadowed by a PR-planted
+    executable of the same name in the workspace root, fabricating
+    verification evidence. Empty and relative segments must be
+    dropped; absolute segments kept; a sane absolute default pinned
+    when nothing survives."""
+    from engine.executor import _scrubbed_env
+
+    cases = {
+        "": "/usr/bin:/bin",
+        ".": "/usr/bin:/bin",
+        ".:/usr/bin": "/usr/bin",
+        "bin:/usr/bin:/bin": "/usr/bin:/bin",
+        "::/usr/bin:": "/usr/bin",
+        "/usr/bin:/bin": "/usr/bin:/bin",
+        "/opt/xustom/bin:/usr/bin": "/opt/xustom/bin:/usr/bin",
+    }
+    for given, expected in cases.items():
+        monkeypatch.setenv("PATH", given)
+        assert _scrubbed_env(tmp_path)["PATH"] == expected, given
+    monkeypatch.delenv("PATH", raising=False)
+    assert _scrubbed_env(tmp_path)["PATH"] == "/usr/bin:/bin"
+
+
+def test_run_check_bare_name_not_shadowed_by_planted_workspace_binary(
+    tmp_path, monkeypatch
+):
+    """Regression #879 (behavioral): with a broken worker PATH (""
+    or "."-prefixed), a PR-planted executable in the workspace root
+    must not resolve for a bare-name check command — execvp would
+    otherwise search the workspace first."""
+    import stat as _stat
+
+    planted = tmp_path / "pascal-nonexistent-barecmd-879"
+    planted.write_text("#!/bin/sh\necho PLANTED-EXECUTED\n")
+    planted.chmod(planted.stat().st_mode | _stat.S_IWRITE | _stat.S_IXUSR)
+    for broken in ("", ".", ".:/usr/bin"):
+        monkeypatch.setenv("PATH", broken)
+        result = run_check(["pascal-nonexistent-barecmd-879"], workspace=tmp_path)
+        assert result.returncode is None, (broken, result)
+        assert result.error, (broken, result)
+        assert "PLANTED-EXECUTED" not in result.stdout_tail
+        assert "PLANTED-EXECUTED" not in result.evidence_text()

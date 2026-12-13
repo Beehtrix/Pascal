@@ -29,7 +29,7 @@
 
 ### 1. Prerequisites
 - Python 3.12+
-- A GitHub App with **Pull requests: Read & Write**, **Contents: Read**, **Webhooks: Active**
+- A GitHub App with **Pull requests: Read & Write**, **Contents: Read**, **Commit statuses: Read & Write**, **Issues: Read & Write**, **Webhooks: Active**
 - A local model server (Ollama, vLLM, llama.cpp) on `http://localhost:8765/v1` **or** an API key for a remote provider
 
 ### 2. Install
@@ -84,6 +84,8 @@ docker run -d \
   -e REVIEW_MAX_REVIEW_COST_USD=0.50 \
   -e REVIEW_MAX_COMPLETION_TOKENS=2048 \
   -e LOCAL_API_KEY=your-local-key \
+  -e REVIEW_MODEL=auto \
+  -e REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1 \
   -v /host/path/to/key.pem:/app/private-key.pem:ro \
   -v pascal-data:/app/data \
   -p 8765:8765 \
@@ -279,6 +281,7 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `GITHUB_APP_ID` | — | GitHub App id (worker, required on the GitHub platform) |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | — | Path to the GitHub App private key (worker) |
 | `GITHUB_WEBHOOK_SECRET` | — | Webhook signing secret (server refuses to start without it) |
+| `PASCAL_ALLOWED_INSTALLATIONS` | — | Comma-separated installation ids the server will act for. Unset = all (pre-existing behavior); set = default-deny, so a public App installed by another account cannot queue reviews on this deployment |
 | `PASCAL_PLATFORM` | github | Delivery platform: `github` \| `gitlab` (must match on server and worker) |
 | `GITLAB_TOKEN` | — | GitLab API token (required when `PASCAL_PLATFORM=gitlab`) |
 | `GITLAB_API_URL` | https://gitlab.com/api/v4 | GitLab API base URL |
@@ -342,7 +345,7 @@ Any OpenAI-compatible server on `http://localhost:8080/v1` works:
 - **vLLM**: `vllm serve <model> --port 8080`
 - **llama.cpp**: `./server -m model.gguf --port 8080`
 
-Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In Docker, use `REVIEW_BASE_URL=http://host.docker.internal:8080/v1` to reach the host model.
+Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In Docker, use `REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1` (with `LOCAL_API_KEY` + `REVIEW_MODEL=auto`) to reach the host model; `REVIEW_BASE_URL` is the separate experiment hatch and never sends `LOCAL_API_KEY`.
 
 ## Development
 
@@ -374,7 +377,7 @@ pascal/
 │   ├── worker.py     # Queue consumer, dry-run review
 │   ├── github.py     # GitHub App auth, PR fetch, review post
 │   ├── store.py      # SQLite queue, leases, spend ledger
-│   └── entrypoint.sh # Docker: server (bg) + worker (fg)
+│   └── entrypoint.sh # Docker: server (bg) + worker (bg), shell-supervised
 ├── scripts/          # simple_review: one-off local review runner
 └── tests/            # Unit + integration tests
 ```
