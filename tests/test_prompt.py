@@ -568,3 +568,27 @@ def test_non_string_linked_and_memory_fields_drop_not_str_coerce():
          "signal": "confirmed-useful", "positive": 1, "negative": 0},
     ]
     assert "['a', 'b']" not in msgs[1]["content"]
+
+
+def test_rules_payload_skips_empty_text_entries():
+    """Regression #939: _rules_payload's `if entry["text"]:` guard —
+    replacing it with `if True:` injects text='' rule entries into
+    the prompt (mutation-verified, suite stayed green). Dict rules
+    are the probe shape (issue's verified baseline: empty-text 's.md'
+    dropped, non-empty 'ok.md' kept); a Rule object with empty text
+    must skip the same way via its as_payload()."""
+    from engine.prompt import _rules_payload
+
+    assert _rules_payload(
+        [{"source": "s.md", "text": ""}, {"source": "ok.md", "text": "hi"}]
+    ) == [{"source": "ok.md", "text": "hi"}]
+    # Missing/None text normalizes to "" and must also skip.
+    assert _rules_payload([{"source": "s.md"}, {"source": "ok.md", "text": "hi"}]) == [
+        {"source": "ok.md", "text": "hi"}
+    ]
+
+    class _Rule:
+        def as_payload(self):
+            return {"source": "r.md", "text": ""}
+
+    assert _rules_payload([_Rule()]) == []
