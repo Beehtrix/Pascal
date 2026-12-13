@@ -1382,7 +1382,10 @@ def test_serialized_prompt_bound_refuses_deeply_nested_messages():
     """Regression #1044: deeply nested messages raise UnpriceableRoute,
     never leak RecursionError out of any pricing caller."""
     deep = 1
-    for _ in range(5000):
+    # Scaled past any plausible recursion limit: CI runners raise the
+    # interpreter limit (and 3.12's C encoder tolerates more), so a
+    # fixed 5000 barely trips locally but not in CI (#1044 follow-on).
+    for _ in range(100_000):
         deep = [deep]
     messages = [{"role": "user", "content": deep}]
     with pytest.raises(providers.UnpriceableRoute, match="not safely serializable"):
