@@ -3338,3 +3338,15 @@ def test_budgeted_openai_recovers_truncated_journal_at_usage_charge_and_refuses(
     )
     assert settled["details"]["attestation_valid"] is False
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+def test_review_budget_rejects_empty_job_id():
+    """#907: ReviewBudget refuses an empty/non-string job_id at
+    construction instead of deferring failure to opaque ledger
+    behavior at reserve time."""
+    for bad in ("", None, 5, b"x"):
+        with pytest.raises(ValueError, match="job_id is required"):
+            ReviewBudget(ledger=object(), job_id=bad, max_completion_tokens=100)
+    # Control: a real job id constructs.
+    assert ReviewBudget(
+        ledger=object(), job_id="job-1", max_completion_tokens=100).job_id == "job-1"

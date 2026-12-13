@@ -134,6 +134,18 @@ def test_parse_repo_config_huge_int_min_confidence_falls_back():
     assert parse_repo_config("min_confidence = inf\n").min_confidence is None
 
 
+def test_parse_repo_config_rejects_bool_min_confidence():
+    """#928: TOML booleans are not numbers here — `true` must fall
+    back to the default (None), never become a 1.0 gate floor."""
+    assert parse_repo_config("min_confidence = true\n").min_confidence is None
+    assert parse_repo_config("min_confidence = false\n").min_confidence is None
+    # A valid sibling still applies alongside the rejected bool.
+    config = parse_repo_config("min_confidence = true\nallow_nits = true\n")
+    assert config.min_confidence is None and config.allow_nits is True
+    # Control: a real number is accepted.
+    assert parse_repo_config("min_confidence = 0.5\n").min_confidence == 0.5
+
+
 @pytest.mark.parametrize("value", ["true", "0", "-1", "1.5", '"3"'])
 def test_parse_repo_config_rejects_non_positive_or_non_int_max_comments(value):
     assert parse_repo_config(f"max_comments = {value}").max_comments is None

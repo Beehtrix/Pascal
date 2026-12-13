@@ -759,3 +759,61 @@ def test_per_file_v7_evidence_quote_must_be_in_batch(monkeypatch):
     out = reviewer.review_pr(
         pr, _settings(prompt_version="v7", pass_mode="per_file"))
     assert [c.title for c in out] == ["OwnQuote"]
+
+
+def test_verify_bool_index_is_malformed(monkeypatch, caplog):
+    """#926: a bool verdict index is malformed, never coerced to 1 —
+    {\"index\": true} must NOT refute finding 1, and the pass flags
+    verify_failed for the uncovered finding."""
+    import logging
+    verdicts = json.dumps([
+        {"index": True, "verdict": "refuted", "evidence": "guard exists"},
+        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    # Both findings kept: the bool-indexed refutation is discarded.
+    assert titles == ["KeepMe", "RefutedOne"]
+    assert pr.get("verify_failed") is True
+
+
+def test_verify_out_of_range_index_malformed(monkeypatch, caplog):
+    """#933: an out-of-range verdict index (99 / -1) is malformed —
+    the pass flags verify_failed, and the sibling valid verdict
+    for a real finding still applies."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+        {"index": 99, "verdict": "refuted", "evidence": "ghost"},
+        {"index": -1, "verdict": "refuted", "evidence": "ghost"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
+
+
+def test_parse_findings_v7_discards_nonverbatim_evidence_quote():
+    """#925: a v7 finding whose evidence_quote is absent from the
+    supplied source is discarded by the parser (verbatim guard)."""
+    pr = {"files": [{"path": "a.py",
+                     "patch": "@@ -0,0 +1 @@\n+real source line\n",
+                     "context": ""}]}
+
+    def finding(ev):
+        return {"path": "a.py", "line": 1, "confidence": 0.9,
+                "evidence_quote": ev}
+
+    # Verbatim quote survives.
+    ok = reviewer.parse_findings_v7(json.dumps([finding("real source line")]), pr)
+    assert [d["evidence_quote"] for d in ok] == ["real source line"]
+    # Absent quote is discarded.
+    assert reviewer.parse_findings_v7(
+        json.dumps([finding("quote not in source")]), pr) == []
+    # Mixed: only the verbatim finding survives.
+    mixed = reviewer.parse_findings_v7(
+        json.dumps([finding("quote not in source"),
+                    finding("real source line")]), pr)
+    assert [d["evidence_quote"] for d in mixed] == ["real source line"]
