@@ -381,11 +381,10 @@ def _class_start(glob: str, end: int) -> int | None:
     ``]`` must start at a ``[`` whose forward scan lands exactly
     there. (#943)
     """
-    close = end - 1
     for i in range(len(glob)):
         if glob[i] == "[" and _class_end(glob, i) == end:
             return i
-    # The class ending at `close` starts at the FIRST `[` whose scan
+    # The class ending at `end-1` starts at the FIRST `[` whose scan
     # reaches it; earlier identical starts were consumed by it.
     return None
 
