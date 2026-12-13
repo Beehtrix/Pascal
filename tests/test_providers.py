@@ -960,6 +960,33 @@ def test_cost_bound_refuses_endpoint_without_supported_parameter_list(monkeypatc
         "https://openrouter.ai/api/v1", "m/x", "Pinned", "k")
     assert bounds.completion_limit_parameter == "max_completion_tokens"
 
+def test_cost_bound_refuses_provider_outside_route_allowlist(monkeypatch):
+    """#900: a pinned provider not in the route allowlist is refused by
+    provider_cost_bounds itself (the last-line guard after upstream
+    filtering); an allowlist entry matching case-insensitively, or a
+    blank-only allowlist (no restriction), still prices."""
+    endpoint = _ep(
+        "Pinned", "0.000001", "0.000002", context_length=4000,
+        supported_parameters=["max_completion_tokens"])
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [endpoint])
+    with pytest.raises(
+            providers.UnpriceableRoute, match="violates the route allowlist"):
+        providers._catalog_cache.clear()
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1", "m/x", "Pinned", "k",
+            allowed_providers=("Other",))
+    # Control: case-insensitive match, and blank-only allowlist, price.
+    providers._catalog_cache.clear()
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k",
+        allowed_providers=("pinned",))
+    assert bounds.prompt_rate == Decimal("0.000001")
+    providers._catalog_cache.clear()
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k",
+        allowed_providers=("", None))
+    assert bounds.prompt_rate == Decimal("0.000001")
+
 
 def test_cost_bound_uses_a_supported_token_limit_alias(monkeypatch):
     endpoint = _ep(
