@@ -412,38 +412,70 @@ class DeliveryStore:
                 job_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 }
+                # Structural 4-col UNIQUE detection via PRAGMA
+                # index_list/index_info (#971): SQLite stores the
+                # creator's verbatim DDL, so a case-sensitive regex on
+                # table sql misses lowercase/non-canonical spellings
+                # and the #47 symptom recurs. The regex (now
+                # case-insensitive) stays as a belt-and-braces fallback
+                # for autoindexes index_list might not surface.
                 table_row = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'review_jobs'"
                 ).fetchone()
                 table_sql = table_row[0] if table_row and table_row[0] else ""
-                needs_rebuild = bool(
-                    re.search(
-                        r"UNIQUE\s*\(\s*repo,\s*number,\s*head_sha,\s*prompt_version\s*\)",
-                        table_sql,
+                _four = ["repo", "number", "head_sha", "prompt_version"]
+                needs_rebuild = False
+                for _idx in conn.execute("PRAGMA index_list(review_jobs)"):
+                    # (seq, name, unique, origin, partial)
+                    if not _idx[2]:
+                        continue
+                    _cols = [r[2] for r in conn.execute(
+                        f"PRAGMA index_info({_idx[1]!r})")]
+                    # index_info row: (seqno, cid, name); expression
+                    # indexes yield name=None and never match _four.
+                    if _cols == _four:
+                        needs_rebuild = True
+                        break
+                if not needs_rebuild:
+                    needs_rebuild = bool(
+                        re.search(
+                            r"UNIQUE\s*\(\s*repo,\s*number,\s*head_sha,\s*prompt_version\s*\)",
+                            table_sql, re.IGNORECASE,
+                        )
                     )
-                )
                 needs_pass_mode = "pass_mode" not in job_columns
+                # #969 convergence gate: after the pre-#89 migration a
+                # redundant uq_review_jobs_unique could persist forever
+                # beside the 5-col table constraint (fresh schema has
+                # no such standalone index). Detect table-constraint
+                # + standalone-duplicate and drop the duplicate here.
+                def _index_cols(name):
+                    return [r[2] for r in conn.execute(
+                        f"PRAGMA index_info({name!r})")]
+                _five = ["repo", "number", "head_sha", "prompt_version", "pass_mode"]
+                _has_uq_dup = any(
+                    row[1] == "uq_review_jobs_unique" and row[3] == "c"
+                    and _index_cols(row[1]) == _five
+                    for row in conn.execute("PRAGMA index_list(review_jobs)")
+                )
+                _has_table_unique = any(
+                    row[3] == "u" and _index_cols(row[1]) == _five
+                    for row in conn.execute("PRAGMA index_list(review_jobs)")
+                )
+                needs_converge = _has_uq_dup and _has_table_unique
                 # #970: a pass_mode-present table with NO 5-col
-                # uniqueness satisfied neither gate above, so init
-                # was a silent no-op and the DB-level dedup guarantee
-                # the fresh schema promises was never restored.
-                # Detect it structurally (verbatim-DDL regexes miss
-                # too much, cf. #971) and restore via the else-branch
-                # unique index below.
-                def _has_five_col_unique() -> bool:
-                    want = ["repo", "number", "head_sha", "prompt_version", "pass_mode"]
-                    if "pass_mode" not in job_columns:
-                        return True  # ALTER path below handles it
-                    for idx in conn.execute("PRAGMA index_list(review_jobs)"):
-                        if not idx[2]:
-                            continue
-                        cols = [r[2] for r in conn.execute(
-                            f"PRAGMA index_info({idx[1]!r})")]
-                        if cols == want:
-                            return True
-                    return False
-                needs_unique = not _has_five_col_unique()
-                if needs_pass_mode or needs_rebuild or needs_unique:
+                # uniqueness at all satisfied none of the gates above,
+                # so init was a silent no-op and the DB-level dedup
+                # guarantee the fresh schema promises was never
+                # restored. Detect it structurally (verbatim-DDL
+                # regexes miss too much, cf. #971) and restore via the
+                # else-branch unique index below. A missing pass_mode
+                # column is handled by the ALTER path, not here.
+                _has_five_col_unique = _has_table_unique or _has_uq_dup
+                needs_unique_restore = (
+                    "pass_mode" in job_columns and not _has_five_col_unique
+                )
+                if needs_pass_mode or needs_rebuild or needs_converge or needs_unique_restore:
                     # Snapshot FK violations before migrating (#702):
                     # the post-rebuild check below must only fail on
                     # orphans the rebuild itself introduces, not on
@@ -454,6 +486,8 @@ class DeliveryStore:
                         tuple(row)
                         for row in conn.execute("PRAGMA foreign_key_check")
                     }
+                    if needs_converge:
+                        conn.execute("DROP INDEX IF EXISTS uq_review_jobs_unique")
                     if needs_pass_mode:
                         conn.execute(
                             "ALTER TABLE review_jobs ADD COLUMN "
@@ -534,8 +568,18 @@ class DeliveryStore:
                         conn.execute("DROP TABLE review_jobs")
                         conn.execute("ALTER TABLE review_jobs_new RENAME TO review_jobs")
                         for index_sql in indexes:
+                            # #969: review_jobs_new already carries
+                            # the 5-col table UNIQUE; replaying a
+                            # redundant uq_review_jobs_unique (same
+                            # tuple, origin c) would persist forever
+                            # on migrated DBs that fresh DBs lack.
+                            if "uq_review_jobs_unique" in index_sql:
+                                continue
                             conn.execute(index_sql)
-                    else:
+                    elif not needs_converge:
+                        # #969: on the converge path the duplicate was
+                        # just dropped and the table constraint already
+                        # enforces the tuple — do not recreate it.
                         conn.execute(
                             "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_jobs_unique "
                             "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"

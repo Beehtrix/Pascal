@@ -4,6 +4,8 @@ import json
 import sys
 import urllib.error
 
+import pytest
+
 from delivery.gitlab import GitLabClient, handle_gitlab_webhook
 from delivery.store import DeliveryStore
 
@@ -147,12 +149,29 @@ def test_list_pull_files_maps_diffs():
             # Real GitLab shape: file headers precede the hunks.
             "diff": "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n+x\n",
         },
-        {"new_path": "big.py", "old_path": "big.py", "diff": None, "too_large": True},
+        {"new_path": "bin.png", "old_path": "bin.png", "diff": None},
     ])])
     files = client.list_pull_files("g/p", 7, 1)
     assert files == [
         {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n+x\n"},
-        {"filename": "big.py", "patch": ""},
+        {"filename": "bin.png", "patch": ""},
+    ]
+
+
+def test_list_pull_files_rejects_too_large_or_collapsed():
+    """Regression #967: withheld diffs must fail closed, not map to ""."""
+    for flags in ({"too_large": True}, {"collapsed": True}):
+        client = _client([("/diffs", [
+            {"new_path": "big.py", "old_path": "big.py", "diff": None, **flags},
+        ])])
+        with pytest.raises(ValueError, match="diff incomplete"):
+            client.list_pull_files("g/p", 7, 1)
+    # Non-strict-True oddities follow the normal mapping (cf. #804).
+    client = _client([("/diffs", [
+        {"new_path": "odd.py", "old_path": "odd.py", "diff": None, "too_large": 1},
+    ])])
+    assert client.list_pull_files("g/p", 7, 1) == [
+        {"filename": "odd.py", "patch": ""}
     ]
 
 

@@ -1188,6 +1188,38 @@ def _legacy_pre_pass_mode_db(path, *, stale_scratch=False, orphan=False):
     return path
 
 
+def test_pre_pass_mode_rebuild_detects_lowercase_unique(tmp_path):
+    """Regression #971: lowercase 4-col UNIQUE must still trigger rebuild."""
+    path = tmp_path / "lower.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "create table review_jobs ("
+        "job_id text primary key, repo text not null, "
+        "number integer not null, head_sha text not null, "
+        "installation_id integer not null, prompt_version text not null, "
+        "state text not null, created_at real not null, "
+        "updated_at real not null, attempt_count integer not null default 0, "
+        "lease_owner text, lease_token text, lease_until real, "
+        "unique (repo, number, head_sha, prompt_version))"
+    )
+    conn.execute(
+        "insert into review_jobs (job_id, repo, number, head_sha, "
+        "installation_id, prompt_version, state, created_at, updated_at) "
+        "values ('legacy-job', 'owner/repo', 17, ?, 3, 'v5', 'queued', 1, 1)",
+        ("a" * 40,),
+    )
+    conn.commit()
+    conn.close()
+    store = DeliveryStore(path)
+    # pass_mode now part of the key: second pass_mode for same head queues.
+    res1 = _enqueue(store, delivery_id="d1", digest="a" * 64,
+                    head_sha="a" * 40, pass_mode="single")
+    res2 = _enqueue(store, delivery_id="d2", digest="b" * 64,
+                    head_sha="a" * 40, pass_mode="per_file")
+    assert res1.job_id == "legacy-job"  # dedupe onto rebuilt row
+    assert res2.created or res2.job_id != res1.job_id
+
+
 def test_pascal_commands_column_order_not_contract(tmp_path):
     """Regression #972: ALTER-appended vs fresh order both serve queries."""
     # Fresh path (source_kind before created_at in _SCHEMA).
@@ -1265,6 +1297,40 @@ def test_pass_mode_table_without_uniqueness_gets_unique_restored(tmp_path):
     conn.close()
     # Reopen is a stable no-op.
     DeliveryStore(path)
+
+
+def test_uq_review_jobs_unique_converges_with_fresh_schema(tmp_path):
+    """Regression #969: redundant uq index beside table constraint drops."""
+    src = tmp_path / "fresh.sqlite3"
+    DeliveryStore(src)
+    # Simulate an old-migrated DB: add the redundant standalone index.
+    conn = sqlite3.connect(src)
+    conn.execute(
+        "CREATE UNIQUE INDEX uq_review_jobs_unique "
+        "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"
+    )
+    conn.commit()
+    conn.close()
+    DeliveryStore(src)  # reopen must drop the duplicate
+    conn = sqlite3.connect(src)
+    names = [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='review_jobs'")]
+    conn.close()
+    assert "uq_review_jobs_unique" not in names
+    # And #970-style duplicate insert still rejected by table constraint.
+    store = DeliveryStore(src)
+    _enqueue(store, delivery_id="d1", digest="a" * 64, head_sha="a" * 40)
+    conn = sqlite3.connect(src)
+    import pytest as _pt
+    with _pt.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+            "installation_id, prompt_version, pass_mode, state, created_at, updated_at) "
+            "VALUES ('dupe', 'owner/repo', 17, ?, 3, 'v5', 'single', 'queued', 2, 2)",
+            ("a" * 40,),
+        )
+    conn.close()
+
 
 
 def test_pre_pass_mode_migration_drops_stale_scratch_table(tmp_path):
