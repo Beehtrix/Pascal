@@ -1399,9 +1399,9 @@ def test_read_only_store_rejects_every_write(tmp_path):
         store.record_worker_heartbeat("worker-1")
 
 
-@pytest.mark.parametrize("poison", ["NOT-JSON", '"junk"', "[1,2]", "42", "null"])
+@pytest.mark.parametrize("poison", ["NOT-JSON", '"junk"', "[1,2]", "42", "null", "[" * 3000 + "]" * 3000, '{"cost_usd": ' + "9" * 5000 + "}"])
 def test_corrupt_spend_details_do_not_wedge_spend_lifecycle(tmp_path, poison):
-    """Regression #1042: a corrupt/non-dict persisted details_json reads
+    """Regression #1042/#1245: a corrupt/non-dict persisted details_json reads
     as {} — reserve raises the typed unresolved error, settle/record
     self-heal with well-formed JSON, spend_attempts returns {}."""
     import json as _json

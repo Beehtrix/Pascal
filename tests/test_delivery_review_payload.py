@@ -136,6 +136,27 @@ def test_build_inline_comments_drops_fence_bearing_suggestion():
     assert "```suggestion\nclean = 1\n```" in bodies[2]
 
 
+def test_build_inline_comments_strips_bracket_from_category():
+    """Regression #991: a ] in the category terminates the
+    [severity/category] header early for every reader, splitting the
+    finding class and polluting the title. The emitter strips ] from
+    the category it writes (the reader cannot tell a category ] from
+    a title ]); a non-string category degrades to 'correctness'
+    instead of being stringified into the header."""
+    from dataclasses import replace
+
+    files = [{"filename": "src/a.py", "patch": "@@ -1 +1,3 @@\n+one\n+two\n+three"}]
+    comments = [
+        replace(_comment(line=1, title="Bracket cat"), category="correct]ness"),
+        replace(_comment(line=2, title="Non-string cat"), category=123),
+        replace(_comment(line=3, title="Clean"), category="correctness"),
+    ]
+    valid, _ = build_inline_comments(comments, files)
+    assert valid[0]["body"].startswith("**[major/correctness] Bracket cat**")
+    assert valid[1]["body"].startswith("**[major/correctness] Non-string cat**")
+    assert valid[2]["body"].startswith("**[major/correctness] Clean**")
+
+
 def test_non_string_body_emits_title_only_comment():
     """Regression #963: the `isinstance(comment.body, str)` guard in
     build_inline_comments is load-bearing — a Comment reaching the

@@ -554,7 +554,11 @@ def test_settings_rejects_bool_numeric_knobs(tmp_path, monkeypatch, field, bad):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("NVIDIA_API_KEY", "nv")
     settings = Settings.from_env()
+    # 0.0 is a valid value for every knob except timeout_s, which
+    # must be > 0 (#1241); use 0.5 there.
     for good in (0.5, 1.0, 0.0):
+        if field == "timeout_s" and good == 0.0:
+            continue
         replace(settings, **{field: good})  # real numbers still pass
     with pytest.raises(ValueError, match=f"{field} must be finite"):
         replace(settings, **{field: bad})
@@ -927,3 +931,37 @@ def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):
     s = Settings.from_env()
     assert s.routes[0].provider == "openrouter"
     assert s.model == "meta/muse-ember-1.1:free"
+
+
+def test_settings_rejects_nonsensical_finite_bounds(tmp_path, monkeypatch):
+    """Regression #1241: Settings accepted finite-but-nonsensical
+    values — negative/zero timeouts, negative rates, confidence
+    outside [0,1] — starting workers that instantly time out or
+    drop every finding. Bounds: timeout_s > 0, rates/waits >= 0,
+    min_confidence in [0,1]; category_thresholds values finite
+    numbers in [0,1] (else passes_gate raises at review time)."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    route = Settings.from_env().routes[0]
+    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
+                min_confidence=0.7, allow_nits=False, routes=(route,))
+    for kwargs in (
+        dict(timeout_s=-3600.0),
+        dict(timeout_s=0.0),
+        dict(batch_wait_s=-1.0),
+        dict(max_blended_rate=-1.0),
+        dict(min_confidence=2.0),
+        dict(min_confidence=-1.0),
+        dict(category_thresholds={"style": "high"}),
+        dict(category_thresholds={"style": float("nan")}),
+        dict(category_thresholds={"style": 1.5}),
+        dict(category_thresholds={"style": True}),
+        dict(category_thresholds=["style"]),
+    ):
+        with pytest.raises(ValueError):
+            Settings(**{**base, **kwargs})
+    # Boundary-valid values accepted.
+    ok = Settings(**{**base, "min_confidence": 0.0}, timeout_s=0.001,
+                  batch_wait_s=0.0, max_blended_rate=0.0,
+                  category_thresholds={"style": 0.5, "correctness": 1})
+    assert ok.min_confidence == 0.0
