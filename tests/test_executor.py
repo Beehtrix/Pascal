@@ -241,3 +241,12 @@ def test_run_check_bare_name_not_shadowed_by_planted_workspace_binary(
         assert result.error, (broken, result)
         assert "PLANTED-EXECUTED" not in result.stdout_tail
         assert "PLANTED-EXECUTED" not in result.evidence_text()
+
+
+def test_ephemeral_workspace_prefix_collision_raises_valueerror_before_write():
+    """#1250: file/dir prefix collision ({"a","a/b"}) must raise the
+    documented ValueError up front, not a raw FileExistsError mid-write."""
+    for files in ({"a": "x", "a/b": "y"}, {"a/b": "y", "a": "x"}, {"a/b": "1", "a/b/c": "2"}):
+        with pytest.raises(ValueError):
+            with ephemeral_workspace(files):
+                pass

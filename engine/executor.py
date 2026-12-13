@@ -193,9 +193,39 @@ def ephemeral_workspace(files: dict[str, str]):
     escaping paths raise ValueError before anything is written.
     The directory is deleted on exit.
     """
+    # Validate every path and detect file/dir prefix collisions up
+    # front (#1250): {"a": ..., "a/b": ...} used to die mid-write with
+    # a raw FileExistsError after some files had landed, silently
+    # disabling verify-exec for the whole review. The documented
+    # contract is ValueError before anything is written.
+    validated: list[tuple[str, str]] = []
+    seen_targets: set[str] = set()
+    for relative, content in files.items():
+        if (
+            not isinstance(relative, str) or not relative
+            or relative.startswith("/")
+            or any(part in ("", ".", "..") for part in relative.split("/"))
+        ):
+            raise ValueError(f"unsafe workspace path {relative!r}")
+        if relative in seen_targets:
+            raise ValueError(f"duplicate workspace path {relative!r}")
+        parts = relative.split("/")
+        for i in range(1, len(parts)):
+            prefix = "/".join(parts[:i])
+            if prefix in seen_targets:
+                raise ValueError(
+                    f"workspace path {relative!r} collides with file {prefix!r}"
+                )
+        for other in seen_targets:
+            if relative.startswith(other + "/") or other.startswith(relative + "/"):
+                raise ValueError(
+                    f"workspace path {relative!r} collides with file {other!r}"
+                )
+        seen_targets.add(relative)
+        validated.append((relative, content))
     with tempfile.TemporaryDirectory(prefix="pascal-exec-") as tmp:
         root = Path(tmp).resolve()
-        for relative, content in files.items():
+        for relative, content in validated:
             if (
                 not isinstance(relative, str) or not relative
                 or relative.startswith("/")
