@@ -158,6 +158,24 @@ def test_added_line_filter_is_shared_and_rejects_unanchored_comments():
     ]
 
 
+def test_added_line_filter_rejects_absolute_paths():
+    """#927: an absolute comment path is invalid_path even when the
+    PR changed a file at that exact absolute path."""
+    patch = "@@ -0,0 +1 @@\n+x\n"
+    files = [{"filename": "/etc/a.py", "patch": patch}]
+    comment = _c(path="/etc/a.py", line=1, title="absolute path")
+
+    kept, rejected = filter_added_line_comments([comment], files)
+
+    assert kept == []
+    assert rejected == [{"title": "absolute path", "reason": "invalid_path"}]
+    # Control: the same relative path is kept.
+    kept, rejected = filter_added_line_comments(
+        [_c(path="a.py", line=1)], [{"filename": "a.py", "patch": patch}]
+    )
+    assert [c.path for c in kept] == ["a.py"] and rejected == []
+
+
 def test_added_line_can_contain_leading_plus_characters():
     comment = _c(path="src/a.py", line=1, title="valid plus-prefixed line")
     files = [{"path": "src/a.py", "patch": "@@ -0,0 +1 @@\n+++ actual code"}]
