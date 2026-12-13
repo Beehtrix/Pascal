@@ -3484,3 +3484,29 @@ def test_review_budget_rejects_empty_job_id():
     # Control: a real job id constructs.
     assert ReviewBudget(
         ledger=object(), job_id="job-1", max_completion_tokens=100).job_id == "job-1"
+
+
+def test_review_budget_reserve_refuses_non_finite_or_negative_maximum_charge():
+    """#897: ReviewBudget.reserve refuses a negative or non-finite
+    maximum_charge instead of sending it to the ledger as a
+    reservation."""
+    class _StubLedger:
+        def __init__(self):
+            self.calls: list[Decimal] = []
+
+        def reserve_attempt(self, job_id, attempt_id, amount, request_fingerprint=None):
+            self.calls.append(amount)
+            return True
+
+    ledger = _StubLedger()
+    budget = ReviewBudget(ledger=ledger, job_id="job-1", max_completion_tokens=100)
+    for bad in (Decimal("-1"), Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")):
+        with pytest.raises(
+            ValueError, match="maximum_charge must be a finite non-negative amount"
+        ):
+            budget.reserve("attempt-1", bad)
+    assert ledger.calls == []
+    # Control: a finite non-negative charge still reserves.
+    assert budget.reserve("attempt-2", Decimal("0")) is True
+    assert budget.reserve("attempt-3", Decimal("1.5")) is True
+    assert ledger.calls == [Decimal("0"), Decimal("1.5")]
