@@ -1230,6 +1230,39 @@ def test_pascal_commands_column_order_not_contract(tmp_path):
     assert kinds == ["issue_comment", "issue_comment"]
 
 
+def test_uq_review_jobs_unique_converges_with_fresh_schema(tmp_path):
+    """Regression #969: redundant uq index beside table constraint drops."""
+    src = tmp_path / "fresh.sqlite3"
+    DeliveryStore(src)
+    # Simulate an old-migrated DB: add the redundant standalone index.
+    conn = sqlite3.connect(src)
+    conn.execute(
+        "CREATE UNIQUE INDEX uq_review_jobs_unique "
+        "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"
+    )
+    conn.commit()
+    conn.close()
+    DeliveryStore(src)  # reopen must drop the duplicate
+    conn = sqlite3.connect(src)
+    names = [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='review_jobs'")]
+    conn.close()
+    assert "uq_review_jobs_unique" not in names
+    # And #970-style duplicate insert still rejected by table constraint.
+    store = DeliveryStore(src)
+    _enqueue(store, delivery_id="d1", digest="a" * 64, head_sha="a" * 40)
+    conn = sqlite3.connect(src)
+    import pytest as _pt
+    with _pt.raises(sqlite3.IntegrityError):
+        conn.execute(
+            "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+            "installation_id, prompt_version, pass_mode, state, created_at, updated_at) "
+            "VALUES ('dupe', 'owner/repo', 17, ?, 3, 'v5', 'single', 'queued', 2, 2)",
+            ("a" * 40,),
+        )
+    conn.close()
+
+
 def test_pre_pass_mode_migration_drops_stale_scratch_table(tmp_path):
     """Regression #702: a leftover review_jobs_new from an interrupted
     legacy rebuild must not wedge DeliveryStore init forever."""
