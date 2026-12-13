@@ -159,6 +159,7 @@ python -m delivery.server
 
 ### Production Deployment Checklist
 - [ ] GitHub App created with correct permissions
+- Run `python -m scripts.redeliver` from cron (more often than every 3 days): GitHub does not redeliver failed deliveries itself, so events lost during a restart/deploy would otherwise never be reviewed (#1237).
 - [ ] Private key stored securely (not in repo)
 - [ ] Webhook URL points to production server (HTTPS)
 - [ ] Webhook secret matches `.env`
