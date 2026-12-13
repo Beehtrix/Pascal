@@ -577,6 +577,8 @@ def test_history_limit_is_clamped_to_bounds(tmp_path):
             jobs = json.loads(body)["jobs"]
             if not expected_empty:
                 assert len(jobs) == 1  # clamped to 1 when limit<1; 1 seeded
+    finally:
+        server.server_close()
 
 
 def test_webhook_route_rejects_overlong_content_length_header(tmp_path):
