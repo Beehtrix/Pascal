@@ -463,7 +463,19 @@ class DeliveryStore:
                     for row in conn.execute("PRAGMA index_list(review_jobs)")
                 )
                 needs_converge = _has_uq_dup and _has_table_unique
-                if needs_pass_mode or needs_rebuild or needs_converge:
+                # #970: a pass_mode-present table with NO 5-col
+                # uniqueness at all satisfied none of the gates above,
+                # so init was a silent no-op and the DB-level dedup
+                # guarantee the fresh schema promises was never
+                # restored. Detect it structurally (verbatim-DDL
+                # regexes miss too much, cf. #971) and restore via the
+                # else-branch unique index below. A missing pass_mode
+                # column is handled by the ALTER path, not here.
+                _has_five_col_unique = _has_table_unique or _has_uq_dup
+                needs_unique_restore = (
+                    "pass_mode" in job_columns and not _has_five_col_unique
+                )
+                if needs_pass_mode or needs_rebuild or needs_converge or needs_unique_restore:
                     # Snapshot FK violations before migrating (#702):
                     # the post-rebuild check below must only fail on
                     # orphans the rebuild itself introduces, not on
@@ -490,9 +502,22 @@ class DeliveryStore:
                                 "AND sql IS NOT NULL"
                             )
                         ]
+                        # Intersect with the new table's columns (#973):
+                        # an extra old column (e.g. a future ALTER landed
+                        # before this rebuild block) must be dropped
+                        # explicitly instead of wedging every init with
+                        # "table review_jobs_new has no column named ...".
+                        new_columns = [
+                            "job_id", "repo", "number", "head_sha",
+                            "installation_id", "prompt_version", "pass_mode",
+                            "state", "created_at", "updated_at",
+                            "attempt_count", "lease_owner", "lease_token",
+                            "lease_until",
+                        ]
                         columns = [
                             row[1]
                             for row in conn.execute("PRAGMA table_info(review_jobs)")
+                            if row[1] in new_columns
                         ]
                         column_list = ", ".join(columns)
                         # A leftover review_jobs_new means an interrupted

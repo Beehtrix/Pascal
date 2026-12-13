@@ -53,6 +53,7 @@ def handle_webhook(
     """
     if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
+    secret = secret.strip()  # #976: padded config must match stripped HMAC key
     if not isinstance(body, bytes):
         return _response(400, "invalid_body")
     if len(body) > MAX_BODY_BYTES:
