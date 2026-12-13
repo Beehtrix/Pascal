@@ -687,3 +687,30 @@ def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
     finally:
         os.environ.clear()
         os.environ.update(saved_env)
+
+
+def test_parse_category_thresholds_skips_invalid_entries_keeps_valid(monkeypatch, caplog):
+    """Regression #948: one invalid REVIEW_CATEGORY_THRESHOLDS entry
+    silently discarded ALL valid thresholds (fail-open gate). Invalid
+    entries are skipped with a warning; valid ones survive."""
+    import logging
+
+    from engine.config import _parse_category_thresholds
+
+    monkeypatch.setenv(
+        "REVIEW_CATEGORY_THRESHOLDS",
+        '{"correctness": 0.8, "style": "strict", "security": 0.9, '
+        '"perf": 2, "flag": true}',
+    )
+    with caplog.at_level(logging.WARNING, logger="engine.config"):
+        result = _parse_category_thresholds()
+    assert result == {"correctness": 0.8, "security": 0.9}
+    assert "skipping invalid entry 'style'" in caplog.text
+    # All-invalid mapping still disables thresholds entirely.
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"style": "strict"}')
+    assert _parse_category_thresholds() is None
+    # Unset/empty still None; a clean mapping is untouched.
+    monkeypatch.delenv("REVIEW_CATEGORY_THRESHOLDS", raising=False)
+    assert _parse_category_thresholds() is None
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"correctness": 0.8}')
+    assert _parse_category_thresholds() == {"correctness": 0.8}
