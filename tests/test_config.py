@@ -776,3 +776,21 @@ def test_parse_category_thresholds_skips_invalid_entries_keeps_valid(monkeypatch
     assert _parse_category_thresholds() is None
     monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", '{"correctness": 0.8}')
     assert _parse_category_thresholds() == {"correctness": 0.8}
+
+
+def test_settings_expert_categories_drops_blank_entries(tmp_path, monkeypatch):
+    """#934: blank/whitespace-only expert_categories are dropped before
+    the at-least-two check, so ('correctness', '') raises the documented
+    ValueError instead of constructing a '' category."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    route = Settings.from_env().routes[0]
+    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
+                min_confidence=0.7, allow_nits=False, routes=(route,))
+
+    for cats in (("correctness", ""), ("correctness", "  ")):
+        with pytest.raises(ValueError, match="at least two specialists"):
+            Settings(**base, expert_categories=cats)
+    # Control: a blank entry alongside two real categories is dropped.
+    ok = Settings(**base, expert_categories=("correctness", " ", "security"))
+    assert ok.expert_categories == ("correctness", "security")
