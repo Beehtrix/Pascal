@@ -366,7 +366,11 @@ def apply_suggestions(
             )
         ),
         key=lambda c: -c.confidence,
-    )[:MAX_FIX_SUGGESTIONS_PER_ITERATION]
+    )
+    # No cap slice here (#1244): suggestions that can never apply
+    # (missing file, line out of range) burned every slot before
+    # applicability was checked. The cap counts APPLIED suggestions
+    # (enforced at the bottom of the per-file loop).
     seen: set[tuple[str, int]] = set()
     by_file: dict[str, list[Comment]] = {}
     for comment in candidates:
@@ -378,6 +382,8 @@ def apply_suggestions(
 
     applied: list[dict] = []
     for path in sorted(by_file):
+        if len(applied) >= MAX_FIX_SUGGESTIONS_PER_ITERATION:
+            break
         # Lexical path first (#349): resolve() follows symlinks, so a
         # symlinked component (dir or final file) must be refused
         # before resolving — otherwise the write lands on the link
@@ -416,6 +422,10 @@ def apply_suggestions(
         )
         file_applied = []
         for comment in sorted(by_file[path], key=lambda c: -c.line):
+            # Cap on APPLIED suggestions (#1244): once the iteration
+            # budget is spent, stop — later files never get read.
+            if len(applied) + len(file_applied) >= MAX_FIX_SUGGESTIONS_PER_ITERATION:
+                break
             if 1 <= comment.line <= real_line_count:
                 original = lines[comment.line - 1]
                 had_cr = original.endswith("\r")
