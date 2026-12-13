@@ -37,10 +37,14 @@ def test_dockerfile_runs_nonroot_with_deps_split():
         line.strip().startswith("COPY . .")
         for line in dockerfile.splitlines()
     )
-    for needed in ("COPY --chown=pascal:pascal engine/ engine/",
-                   "COPY --chown=pascal:pascal delivery/ delivery/",
-                   "COPY --chown=pascal:pascal scripts/ scripts/"):
+    # #988: code tree must be root-owned (no --chown to pascal) so the
+    # runtime UID cannot overwrite entrypoint/engine; data/ stays owned.
+    for needed in ("COPY engine/ engine/",
+                   "COPY delivery/ delivery/",
+                   "COPY scripts/ scripts/"):
         assert needed in dockerfile
+    assert "--chown=pascal" not in dockerfile.split("RUN mkdir -p data")[0].split("# Copy only")[1] if "# Copy only" in dockerfile else True
+    assert "chown pascal:pascal data" in dockerfile
     lines = [line.strip() for line in dockerfile.splitlines()]
     assert "USER pascal" in lines
     assert lines.index("USER pascal") < lines.index(
