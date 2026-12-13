@@ -115,3 +115,31 @@ def test_load_pr_still_accepts_an_object_record(tmp_path):
     pr_file.write_text('{"title": "t", "files": []}\n')
 
     assert simple_review._load_pr(pr_file) == {"title": "t", "files": []}
+
+
+def test_load_pr_rejects_all_whitespace_file(tmp_path):
+    """#929: a PR file with no JSON line raises ValueError, not None."""
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text("   \n\n  \n")
+
+    with pytest.raises(ValueError, match="contains no JSON data"):
+        simple_review._load_pr(pr_file)
+
+
+def test_main_all_whitespace_pr_file_is_clean_error(tmp_path, capsys):
+    """#929: main() turns the no-JSON guard into rc=1, not a traceback."""
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text("   \n\n  \n")
+
+    assert simple_review.main([str(pr_file)]) == 1
+    err = capsys.readouterr().err
+    assert "Error loading PR" in err
+    assert "contains no JSON data" in err
+
+
+def test_load_pr_still_accepts_object_after_blank_lines(tmp_path):
+    """#929: blank leading lines before a real record still load."""
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text("\n\n{\"title\": \"t\", \"files\": []}\n")
+
+    assert simple_review._load_pr(pr_file) == {"title": "t", "files": []}
