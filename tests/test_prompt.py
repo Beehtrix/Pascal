@@ -612,6 +612,21 @@ def test_rules_payload_skips_empty_text_entries():
     assert _rules_payload([_Rule()]) == []
 
 
+def test_linked_issues_payload_drops_nonpositive_numbers():
+    """#931: linked issues with number <= 0 are dropped at the prompt
+    boundary, never injected as #0/#-3."""
+    from engine.prompt import _linked_issues_payload
+
+    good = {"number": 5, "title": "t", "body": "b", "state": "open"}
+    assert _linked_issues_payload([good]) == [
+        {"number": 5, "title": "t", "body": "b", "state": "open"}
+    ]
+    for bad in (0, -3):
+        assert _linked_issues_payload([dict(good, number=bad)]) == []
+    mixed = [dict(good, number=0), dict(good, number=-3), good]
+    assert [e["number"] for e in _linked_issues_payload(mixed)] == [5]
+
+
 def test_memory_payload_drops_negative_counts():
     """#932: entries with negative positive/negative counts are dropped
     at the prompt boundary, never injected into the payload."""
