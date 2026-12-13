@@ -177,7 +177,15 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
 def _bounded_cache_put(cache: dict, key, value, max_entries: int) -> None:
     with _CATALOG_CACHE_LOCK:
         if len(cache) >= max_entries and key not in cache:
-            cache.clear()
+            # Evict ONE oldest entry (#1047): clearing the whole cache on
+            # the 65th distinct key discarded every warm entry and forced
+            # a refetch per key on the next pass. Updates to existing keys
+            # never evict. A non-positive bound keeps the old clear-all
+            # fail-safe (no entry may be retained).
+            if max_entries > 0:
+                del cache[next(iter(cache))]
+            else:
+                cache.clear()
         cache[key] = value
 
 
