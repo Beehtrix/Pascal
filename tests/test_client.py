@@ -743,3 +743,36 @@ def test_chat_reconciles_open_batches(tmp_path, monkeypatch):
                 api_key="k", models=("m/nv",)),)
     client_mod.chat([{"role": "user", "content": "hi"}], _settings(routes=nv), "v2")
     assert n["calls"] == 1                    # unchanged — no OpenRouter route
+
+
+def test_legacy_chat_refuses_length_truncated_and_never_caches_it(
+        tmp_path, monkeypatch):
+    """Regression #995: legacy chat() must refuse finish_reason=length
+    and never cache/return the partial."""
+    monkeypatch.chdir(tmp_path)
+    fake_openai = types.ModuleType("openai")
+    calls = {"n": 0}
+
+    class _Completions:
+        def create(self, **kw):
+            calls["n"] += 1
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(
+                finish_reason="length",
+                message=types.SimpleNamespace(content='{"cut'))])
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            self.chat = types.SimpleNamespace(completions=_Completions())
+        def close(self):
+            pass
+
+    fake_openai.OpenAI = _FakeClient
+    monkeypatch.setitem(sys.modules, "openai", fake_openai)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 2)
+    msgs = [{"role": "user", "content": "hi"}]
+    with pytest.raises(Exception, match="truncated"):
+        client_mod.chat(msgs, _settings(), "v1")
+    assert calls["n"] == 2  # retried, then refused
+    key = cache.cache_key("m", "v1", None, msgs)
+    assert cache.read(key) is None  # truncated text never cached
