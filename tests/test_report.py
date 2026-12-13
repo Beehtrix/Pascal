@@ -91,8 +91,6 @@ def test_review_metrics_aggregates(tmp_path):
 def test_review_metrics_since_excludes_future_jobs(tmp_path):
     """Regression #990: --since-days window must end at now."""
     db_path = _seed(tmp_path)
-    store = DeliveryStore(db_path, read_only=True)
-    future = store  # seed a future-dated posted job via API
     w = DeliveryStore(db_path)
     job = w.enqueue_review(
         delivery_id="future-1", payload_sha256="f" * 64, repo="owner/repo",
