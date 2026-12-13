@@ -1205,11 +1205,21 @@ def _recover_budgeted_response(
                     bounds.completion_limit_parameter,
                     temperature,
                 )
+                # Token counts are required ONLY for usage pricing. The
+                # reservation-maximum branch below was journalled precisely
+                # because usage was missing/unverifiable, so requiring both
+                # counts here strands that journal forever (#1035): the
+                # attempt stays reserved and no later recovery can settle
+                # it. The max-basis branch instead bounds the recorded
+                # charge against the durable reservation.
+                usage_basis = (
+                    identity.get("cost_basis")
+                    == "conservative_uncached_usage_upper_bound"
+                )
                 if (
                     requested_model not in route.models
                     or identity.get("temperature") != temperature
-                    or prompt_tokens is None
-                    or completion_tokens is None
+                    or (usage_basis and (prompt_tokens is None or completion_tokens is None))
                     or identity.get("request_fingerprint") != expected_fingerprint
                     or identity.get("max_prompt_tokens") != bounds.max_prompt_tokens
                     or identity.get("max_completion_tokens") != budget.max_completion_tokens
@@ -1236,7 +1246,22 @@ def _recover_budgeted_response(
                 else:
                     # The usage was never verifiable, so the spend was
                     # settled at the reservation maximum, which bounds the
-                    # real charge from above.
+                    # real charge from above. Verify the journalled charge
+                    # against the durable reservation before settling at
+                    # it: a charge above the amount actually reserved
+                    # cannot be honored (#1035).
+                    try:
+                        reserved_cost = Decimal(str(attempt["reserved_usd"]))
+                    except Exception:
+                        reserved_cost = None
+                    if (
+                        reserved_cost is None
+                        or not reserved_cost.is_finite()
+                        or saved_cost > reserved_cost
+                    ):
+                        raise ValueError(
+                            "saved OpenAI maximum charge exceeds its reservation"
+                        )
                     actual_cost = saved_cost
                 details = identity
                 budget.settle(attempt["attempt_id"], actual_cost, details=details)
