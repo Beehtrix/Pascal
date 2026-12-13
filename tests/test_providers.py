@@ -1705,31 +1705,45 @@ def test_upper_charge_rejects_out_of_bounds_usage():
     assert bounds.upper_charge(0, 0) == Decimal("0.000000")
 
 
-def test_read_bounded_rejects_non_finite_or_negative_timeout():
-    """Regression #862: timeout_s=NaN made the deadline
-    comparison never fire (reads past the promised hard bound);
-    inf voids it the same way; a negative timeout is a nonsense
-    deadline. All raise ValueError at entry, before any read,
-    and a string/bool timeout raises TypeError. Valid timeouts
-    still read (control). (Mutation-verified: dropping the
-    validation re-reads past a NaN deadline.)"""
-    import math
+def test_endpoint_candidates_rejects_string_allowed_providers():
+    """Regression #865: allowed_providers="StreamLake" iterated
+    char-by-char into the approved set {'s','t','r',...} — no
+    slug matched, the legacy pin became None, and the call went
+    unpinned to any provider (allowlist fail-open). A str/bytes
+    where a sequence-of-strings is annotated must raise TypeError
+    before iteration; tuples/lists/sets/None keep working.
+    (Mutation-verified: dropping the guard re-fails this test.)"""
+    eps = [
+        _ep("StreamLake", "0.000001", "0.000001"),
+        _ep("Other", "0.000002", "0.000002"),
+    ]
+    for bad in ("StreamLake", b"StreamLake"):
+        with pytest.raises(TypeError, match="allowed_providers"):
+            providers._endpoint_candidates(eps, None, bad)
+    # Controls: real sequences restrict; empty/None unrestricted.
+    assert providers._endpoint_candidates(eps, None, ("StreamLake",)) == [
+        (1e-06, None, None, "StreamLake")
+    ]
+    assert providers._endpoint_candidates(eps, None, ["Other"]) == [
+        (2e-06, None, None, "Other")
+    ]
+    assert len(providers._endpoint_candidates(eps, None, ())) == 2
+    assert len(providers._endpoint_candidates(eps, None, None)) == 2
 
-    for bad in (math.nan, math.inf, -math.inf, -1.0):
-        resp = _FakeResp(b"x" * 10)
-        with pytest.raises(ValueError):
-            providers.read_bounded(resp, timeout_s=bad)
-        assert resp._offset == 0  # nothing read
-    for bad in ("10", True, object()):
-        with pytest.raises(TypeError):
-            providers.read_bounded(_FakeResp(b"x"), timeout_s=bad)
-    # Controls: finite timeout and None still read to completion.
-    assert providers.read_bounded(_FakeResp(b"abc"), timeout_s=5.0) == b"abc"
-    assert providers.read_bounded(_FakeResp(b"abc"), timeout_s=None) == b"abc"
-    # timeout_s=0 means the deadline is already expired: any
-    # bytes read past it raise TimeoutError (existing semantics).
-    with pytest.raises(TimeoutError):
-        providers.read_bounded(_FakeResp(b"abc"), timeout_s=0)
+
+def test_provider_cost_bounds_rejects_string_allowed_providers():
+    """Regression #865 (bounds site): provider_cost_bounds built
+    its approved set char-by-char from a string allowlist, so a
+    pinned slug never matched the char set and raised the wrong
+    error (or, with approved empty, skipped the check). Strings
+    raise TypeError before iteration. (Mutation-verified:
+    dropping the guard re-fails this test.)"""
+    for bad in ("StreamLake", b"StreamLake"):
+        with pytest.raises(TypeError, match="allowed_providers"):
+            providers.provider_cost_bounds(
+                "https://openrouter.ai/api/v1", "m", "StreamLake", "k",
+                allowed_providers=bad,
+            )
 
 
 def test_get_generation_stats_rejects_bad_wait_s_before_polling(monkeypatch):
@@ -1767,3 +1781,30 @@ def test_get_generation_stats_rejects_bad_wait_s_before_polling(monkeypatch):
         providers.get_generation_stats(
             "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=0)
     assert len(opens) == 1
+
+
+def test_read_bounded_rejects_non_finite_or_negative_timeout():
+    """Regression #862: timeout_s=NaN made the deadline
+    comparison never fire (reads past the promised hard bound);
+    inf voids it the same way; a negative timeout is a nonsense
+    deadline. All raise ValueError at entry, before any read,
+    and a string/bool timeout raises TypeError. Valid timeouts
+    still read (control). (Mutation-verified: dropping the
+    validation re-reads past a NaN deadline.)"""
+    import math
+
+    for bad in (math.nan, math.inf, -math.inf, -1.0):
+        resp = _FakeResp(b"x" * 10)
+        with pytest.raises(ValueError):
+            providers.read_bounded(resp, timeout_s=bad)
+        assert resp._offset == 0  # nothing read
+    for bad in ("10", True, object()):
+        with pytest.raises(TypeError):
+            providers.read_bounded(_FakeResp(b"x"), timeout_s=bad)
+    # Controls: finite timeout and None still read to completion.
+    assert providers.read_bounded(_FakeResp(b"abc"), timeout_s=5.0) == b"abc"
+    assert providers.read_bounded(_FakeResp(b"abc"), timeout_s=None) == b"abc"
+    # timeout_s=0 means the deadline is already expired: any
+    # bytes read past it raise TimeoutError (existing semantics).
+    with pytest.raises(TimeoutError):
+        providers.read_bounded(_FakeResp(b"abc"), timeout_s=0)

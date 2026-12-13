@@ -3642,3 +3642,57 @@ def test_review_budget_reserve_refuses_non_finite_or_negative_maximum_charge():
     assert budget.reserve("attempt-2", Decimal("0")) is True
     assert budget.reserve("attempt-3", Decimal("1.5")) is True
     assert ledger.calls == [Decimal("0"), Decimal("1.5")]
+
+
+
+class _CorruptDetailsLedger:
+    """Ledger double returning raw (unsanitized) persisted details.
+
+    The real DeliveryStore sanitizes non-dict details_json to {}
+    on read (#1042), so the poisoned-row shape can only reach
+    ReviewBudget through a ledger that does not sanitize — the
+    protocol boundary #864 guards."""
+
+    def __init__(self, state, details):
+        self._attempts = [{
+            "attempt_id": "a1", "reserved_usd": "0.001",
+            "actual_usd": None, "state": state, "details": details,
+        }]
+
+    def spend_attempts(self, job_id):
+        return list(self._attempts)
+
+
+def _budget_with_details(state, details):
+    return ReviewBudget(
+        ledger=_CorruptDetailsLedger(state, details),
+        job_id="job-1", max_completion_tokens=100)
+
+
+def test_cached_response_fails_closed_on_non_dict_settled_details():
+    """Regression #864 (settled branch): non-dict details at the
+    ledger boundary must fail closed with SpendAttemptUnsettled,
+    not crash with AttributeError from details.get. A valid
+    settled row still returns its content (control).
+    (Mutation-verified: dropping the shape check re-raises
+    AttributeError.)"""
+    ok = _budget_with_details(
+        "settled", {"attestation_valid": True,
+                    "response_content": "ok-answer"})
+    assert ok.cached_response() == "ok-answer"  # control
+    for bad in (None, [1, 2], "poison", 42, True):
+        with pytest.raises(SpendAttemptUnsettled):
+            _budget_with_details("settled", bad).cached_response()
+
+
+def test_cached_response_fails_closed_on_non_dict_reserved_details():
+    """Regression #864 (reserved branch): the recoverable probe
+    details.get("generation_id") crashed the same way. Non-dict
+    details are simply not recoverable — still
+    SpendAttemptUnsettled, recoverable=False.
+    (Mutation-verified: dropping the shape check re-raises
+    AttributeError.)"""
+    for bad in (None, [1, 2], "poison", 42):
+        with pytest.raises(SpendAttemptUnsettled) as excinfo:
+            _budget_with_details("reserved", bad).cached_response()
+        assert excinfo.value.recoverable is False

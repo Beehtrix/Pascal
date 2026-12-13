@@ -273,6 +273,12 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
     chat-completions shape; it must NOT set ``model`` (it inherits the
     batch-level value) or ``stream`` (rejected in batch).
     """
+    # Reject str/bytes pins before iteration (#865): list("Slug")
+    # would submit the pin char-by-char. Fail before any submit.
+    if isinstance(provider_only, (str, bytes)):
+        raise TypeError(
+            "provider_only must be a sequence of provider slugs, not a string"
+        )
     owner = _owner_identity(base_url, provider_only)
     cached = cache.read(custom_id)
     if cached is not None:
