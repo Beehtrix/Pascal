@@ -1506,6 +1506,26 @@ def test_maximum_charge_rejects_non_positive_tokens():
     assert bounds.maximum_charge(500) == Decimal("2.000000")
 
 
+def test_serialized_prompt_bound_rejects_empty_messages():
+    """#906: _serialized_prompt_bound refuses empty/non-list messages
+    instead of pricing an empty prompt (which would return a bound
+    sized only by the constant slack)."""
+    from engine.providers import (
+        UnpriceableRoute,
+        _serialized_prompt_bound,
+        direct_cost_bounds,
+    )
+
+    for bad in ([], None, "x", 0):
+        with pytest.raises(UnpriceableRoute, match="non-empty chat messages"):
+            _serialized_prompt_bound(bad, "test-route")
+    with pytest.raises(UnpriceableRoute, match="non-empty chat messages"):
+        direct_cost_bounds("local", "http://localhost:1234/v1", "m", [])
+    # Control: non-empty messages bound.
+    assert _serialized_prompt_bound(
+        [{"role": "user", "content": "hi"}], "test-route") == 4256
+
+
 def test_upper_charge_rejects_out_of_bounds_usage():
     """#905: upper_charge's bounds guard refuses usage outside the
     priced route (over max_prompt_tokens, negative, bool, or non-int
