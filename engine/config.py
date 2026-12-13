@@ -19,7 +19,9 @@ def _parse_category_thresholds() -> dict | None:
     """Parse REVIEW_CATEGORY_THRESHOLDS env var as JSON mapping category->threshold.
     
     Example: '{"style": 0.3, "formatting": 0.3, "correctness": 0.5, "security": 0.5}'
-    Returns None if not set or empty.
+    Returns None if not set or empty. Individual invalid entries are
+    skipped with a warning (fail-closed per entry): one mistyped key
+    must not silently discard every valid threshold (#948).
     """
     raw = os.environ.get("REVIEW_CATEGORY_THRESHOLDS")
     if not raw or not raw.strip():
@@ -28,11 +30,19 @@ def _parse_category_thresholds() -> dict | None:
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             return None
-        # Validate all values are floats in [0, 1]
+        thresholds: dict[str, float] = {}
         for k, v in parsed.items():
-            if not isinstance(v, (int, float)) or not (0 <= v <= 1):
-                return None
-        return {str(k): float(v) for k, v in parsed.items()}
+            # Skip (loudly) any entry that is not a real number in
+            # [0, 1] — booleans (#370), strings, out-of-range numbers —
+            # rather than discarding the whole mapping (#948).
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 <= v <= 1):
+                logging.getLogger(__name__).warning(
+                    "REVIEW_CATEGORY_THRESHOLDS: skipping invalid entry %r=%r "
+                    "(must be a number in [0, 1])", k, v,
+                )
+                continue
+            thresholds[str(k)] = float(v)
+        return thresholds or None
     except (json.JSONDecodeError, ValueError):
         return None
 

@@ -566,3 +566,31 @@ def test_create_server_rejects_empty_secret(tmp_path):
             assert "secret is required" in str(exc)
         else:
             raise AssertionError(f"empty secret {bad_secret!r} accepted")
+
+
+def test_webhook_route_rejects_overlong_content_length_header(tmp_path):
+    """Regression #951: the `len(raw_length) > 10 -> 413` guard is
+    load-bearing — deleting it dropped the connection on a
+    5000-digit Content-Length (int() digit-limit ValueError escaped
+    do_POST). An overlong-but-decimal header must 413 cleanly."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    try:
+        request = (
+            f"POST /github/webhook HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\n"
+            f"Content-Length: {'9' * 5000}\r\n"
+            f"Connection: close\r\n"
+            f"\r\n"
+        ).encode()
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(request)
+            sock.shutdown(socket.SHUT_WR)
+            response = b""
+            while chunk := sock.recv(4096):
+                response += chunk
+        head, _, body = response.partition(b"\r\n\r\n")
+        assert b" 413 " in head
+        assert json.loads(body) == {"status": "body_too_large"}
+    finally:
+        server.server_close()
