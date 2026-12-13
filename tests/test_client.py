@@ -192,10 +192,9 @@ def test_route_failure_falls_through_to_next_route(tmp_path, monkeypatch):
     assert out == "[]"
     assert calls["n"] == 7                       # 6 failures + 1 success
     # cached under the live model, not the dead one
-    import hashlib
-    import json
-    live_key = hashlib.sha1(
-        ("live-model::v1::None::" + json.dumps(msgs, sort_keys=True)).encode()).hexdigest()
+    live_key = cache.cache_key(
+        "live-model", "v1", None, msgs,
+        route=client_mod._route_cache_identity(routes[1], "live-model", None))
     assert (tmp_path / "data" / "cache" / f"{live_key}.json").exists()
 
 
@@ -438,8 +437,13 @@ def test_group_selects_cheapest_pins_provider_and_caches_under_it(
     assert seen["model"] == "pricey-model"
     assert seen["extra_body"]["provider"] == {"only": ["Cheap"],
                                               "allow_fallbacks": False}
+    _route = _group_route(["cheap-model", "pricey-model"])
+    # Union of #981 (pin="Cheap") and #982 (route identity): the sweep
+    # reads and the send writes both components.
     key = cache.cache_key("pricey-model", "v1", None,
-                          [{"role": "user", "content": "hi"}])
+                          [{"role": "user", "content": "hi"}],
+                          route=client_mod._route_cache_identity(_route, "pricey-model", None),
+                          pin="Cheap")
     assert (tmp_path / "data" / "cache" / f"{key}.json").exists()
 
 
@@ -546,10 +550,43 @@ def test_single_model_openrouter_over_cap_raises(tmp_path, monkeypatch):
 
 
 def _seed_cache(tmp_path, model, prompt_version, reasoning, messages, content):
-    key = cache.cache_key(model, prompt_version, reasoning, messages)
+    # Seed under the union sweep key (#981 pin + #982 route identity):
+    # the default OpenRouter group route used by the seeding tests,
+    # with the member's would-be pin ("" for non-winner members —
+    # unpriceable in tests, so they resolve unpinned). See
+    # client._pin_slug / client._route_cache_identity.
+    route = _group_route([model])
+    key = cache.cache_key(model, prompt_version, reasoning, messages,
+                          route=client_mod._route_cache_identity(route, model, reasoning),
+                          pin="")
     d = tmp_path / "data" / "cache"
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{key}.json").write_text(json.dumps({"content": content}))
+
+
+def test_pin_flip_misses_cached_entry(tmp_path, monkeypatch):
+    """Regression #981: pin A->B flip must miss A's entry, send under B."""
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    _install_fake_openai(monkeypatch, seen)
+    msgs = [{"role": "user", "content": "hi"}]
+    route = _or_route()
+    # provider_pin flips between calls via a mutable holder
+    holder = {"slug": "ProviderA"}
+    def pin_stub(*a, **kw):
+        return {"provider": {"only": [holder["slug"]], "allow_fallbacks": False}}
+    monkeypatch.setattr(client_mod.providers, "provider_pin", pin_stub)
+    out1 = client_mod.chat(msgs, _settings(routes=route), "v1")
+    assert out1 == "[]"
+    assert seen["n"] == 1
+    assert seen["extra_body"]["provider"] == {"only": ["ProviderA"], "allow_fallbacks": False}
+    holder["slug"] = "ProviderB"
+    client_mod.chat(msgs, _settings(routes=route), "v1")
+    assert seen["n"] == 2  # missed A's entry, re-sent under B
+    assert seen["extra_body"]["provider"] == {"only": ["ProviderB"], "allow_fallbacks": False}
+    # Same pin again -> cached hit
+    client_mod.chat(msgs, _settings(routes=route), "v1")
+    assert seen["n"] == 2
 
 
 def test_group_serves_any_members_cached_answer_on_price_flip(tmp_path, monkeypatch):
@@ -648,7 +685,11 @@ def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
     assert calls["model"] == "m/x:batch"
     assert calls["provider_only"] == ["Anthropic"]        # pin from ranking
     assert calls["wait_s"] == 1800.0                      # default budget
-    assert calls["custom_id"] == cache.cache_key("m/x:batch", "v1", None, msgs)
+    assert calls["custom_id"] == cache.cache_key(
+        "m/x:batch", "v1", None, msgs,
+        route=client_mod._route_cache_identity(
+            _group_route(["m/x", "m/x:batch"]), "m/x:batch", None),
+        pin="Anthropic")
     assert cache.read(calls["custom_id"]) == "batch-answer"  # filed + cached
 
 
