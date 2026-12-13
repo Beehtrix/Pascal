@@ -1842,7 +1842,8 @@ def test_lease_renewal_retries_next_tick_after_transient_failure(tmp_path, monke
     deadline = _time.monotonic() + 5
     while calls["n"] < 3 and _time.monotonic() < deadline:
         _time.sleep(0.02)
-    stop.set(); thread.join(timeout=5)
+    stop.set()
+    thread.join(timeout=5)
     assert calls["n"] >= 3
     # Retry gaps: with fix next_renewal = now+slice(0.05) -> gap1, gap2 << interval(0.4)
     gaps = [attempt_times[i+1]-attempt_times[i] for i in range(len(attempt_times)-1)]
