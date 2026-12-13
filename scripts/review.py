@@ -31,6 +31,7 @@ worker (local model included — see README "Local Model Setup").
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -435,8 +436,12 @@ def apply_suggestions(
                 existing_mode = stat.S_IMODE(target.stat().st_mode)
                 if not existing_mode & stat.S_IWUSR:
                     continue
+                # Fixed short prefix (#880): the target's basename can
+                # be up to 255 bytes, so prefixing with it blows the
+                # filename cap (ENAMETOOLONG) and the write silently
+                # never happened.
                 fd, tmp = tempfile.mkstemp(
-                    dir=target.parent, prefix=target.name + ".", suffix=".tmp"
+                    dir=target.parent, prefix=".pascal-fix-", suffix=".tmp"
                 )
                 try:
                     with os.fdopen(fd, "wb") as fh:
@@ -462,8 +467,14 @@ def apply_suggestions(
                         pass  # best-effort: the rename already committed
                     finally:
                         os.close(dir_fd)
-            except OSError:
-                continue  # unwritable target: skip like the read path
+            except OSError as exc:
+                # Surface everything except a stale ENAMETOOLONG
+                # (now impossible with the fixed prefix, but keep the
+                # guard): a blanket swallow under-reported what
+                # --fix did (#880).
+                if exc.errno == errno.ENAMETOOLONG:
+                    continue
+                raise
             applied.extend(file_applied)
     return applied
 
