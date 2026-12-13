@@ -93,17 +93,44 @@ def _dumps_json(obj) -> str:
 
 
 def _normalize_detail_keys(details: dict) -> dict:
-    """Coerce detail keys to their stored (JSON str) form (#856).
+    """Coerce detail keys to their stored (JSON str) form (#856),
+    recursively.
 
     JSON turns int keys into strings on write, so a replay that
     merges raw int keys against the stored str-keyed row compares
-    unequal and crashes sorting the mixed dict. Normalizing the
-    incoming keys before merging makes first calls and replays
-    see one key space."""
-    return {
-        key if isinstance(key, str) else str(key): value
-        for key, value in details.items()
-    }
+    unequal and crashes sorting the mixed dict. Nested dict values
+    had the same trap one level down: `{"meta": {7: "x"}}` sorted
+    against the stored `{"meta": {"7": "x"}}` row raised TypeError
+    at the first dumps. Normalizing the whole incoming structure
+    makes first calls and replays see one key space. Circular
+    structures are left to _dumps_json to reject as ValueError;
+    the memo preserves identity so a self-reference stays a cycle
+    instead of recursing forever."""
+    memo: dict[int, object] = {}
+
+    def walk(value):
+        if isinstance(value, dict):
+            seen = memo.get(id(value))
+            if seen is not None:
+                return seen
+            out: dict = {}
+            memo[id(value)] = out
+            for key, item in value.items():
+                out[key if isinstance(key, str) else str(key)] = walk(item)
+            return out
+        if isinstance(value, list):
+            seen_list = memo.get(id(value))
+            if seen_list is not None:
+                return seen_list
+            out_list: list = []
+            memo[id(value)] = out_list
+            out_list.extend(walk(item) for item in value)
+            return out_list
+        if isinstance(value, tuple):
+            return tuple(walk(item) for item in value)
+        return value
+
+    return walk(details)
 # SQLite INTEGER is signed 64-bit; larger ints raise OverflowError
 # at bind time instead of the documented ValueError (#855).
 _SQLITE_INT64_MAX = 2**63 - 1

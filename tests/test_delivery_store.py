@@ -2023,6 +2023,55 @@ def test_settle_attempt_int_key_details_replay_idempotently(tmp_path):
     assert store.settle_attempt(
         job.job_id, "attempt-856b", "0.10", details={1: "a", "b": 2}
     ) is False
+
+
+def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
+    """Regression #856 (review follow-up): _normalize_detail_keys
+    only coerced top-level keys, so a nested {7: "seven"} value
+    crashed the FIRST settle with TypeError on the mixed-key sort
+    inside _dumps_json (surfaced as ValueError), and replays could
+    never match the stored str-keyed rows. Nested dicts (also
+    inside lists/tuples) normalize to the stored form, so the
+    first settle persists and the identical replay returns False;
+    a circular detail value still raises the documented
+    ValueError from _dumps_json instead of recursing forever.
+    (Mutation-verified: the pre-fix shallow walk fails the first
+    settle leg with ValueError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    nested = {"meta": {7: "seven", "b": [{"n": {3: "three"}}]}, "top": 1}
+    assert store.reserve_attempt(job.job_id, "attempt-856n", "0.40") is True
+    assert store.settle_attempt(
+        job.job_id, "attempt-856n", "0.20", details=nested
+    ) is True
+    assert store.spend_attempts(job.job_id)[0]["details"] == {
+        "meta": {"7": "seven", "b": [{"n": {"3": "three"}}]}, "top": 1,
+    }
+    assert store.settle_attempt(
+        job.job_id, "attempt-856n", "0.20", details=nested
+    ) is False
+    # record_attempt_response merges nested details too (same walk).
+    assert store.reserve_attempt(job.job_id, "attempt-856r", "0.10") is True
+    response = {"generation_id": "gen-856", "meta": {7: "seven"}}
+    assert store.record_attempt_response(
+        job.job_id, "attempt-856r", response
+    ) is True
+    assert store.record_attempt_response(
+        job.job_id, "attempt-856r", response
+    ) is False
+    # Circular nested details: documented ValueError, not a hang.
+    circular: dict = {}
+    circular["self"] = circular
+    case = DeliveryStore(tmp_path / "other.sqlite3")
+    job2 = _enqueue(case)
+    case.set_review_budget(job2.job_id, "0.50")
+    assert case.reserve_attempt(job2.job_id, "attempt-856c", "0.10") is True
+    with pytest.raises(ValueError):
+        case.settle_attempt(
+            job2.job_id, "attempt-856c", "0.10", details={"v": circular}
+        )
+
 def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
     """#853: `x not in {...}` hashes x, so unhashable enum values raised
     raw TypeError instead of the established ValueError at
