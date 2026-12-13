@@ -3484,3 +3484,102 @@ def test_review_budget_rejects_empty_job_id():
     # Control: a real job id constructs.
     assert ReviewBudget(
         ledger=object(), job_id="job-1", max_completion_tokens=100).job_id == "job-1"
+
+
+def test_budgeted_openai_route_over_bound_prompt_usage_settles_at_reservation_maximum(
+    tmp_path, monkeypatch
+):
+    """#894: a direct-OpenAI response whose prompt usage exceeds the
+    priced bound takes the settle-at-reservation-maximum branch
+    (prompt_tokens > bounds.max_prompt_tokens) instead of falling
+    through to upper_charge, which would raise and strand the
+    reservation forever."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="openai-over-bound-1",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=8,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        reasoning="medium",
+        routes=(route,),
+    )
+    calls = []
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(
+                id="chatcmpl-openai-over-bound",
+                model="gpt-6-luna",
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(content="[]")
+                    )
+                ],
+                usage=types.SimpleNamespace(
+                    prompt_tokens=999999, completion_tokens=50
+                ),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            assert kwargs["base_url"] == "https://api.openai.com/v1"
+            assert kwargs["max_retries"] == 0
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+
+    with pytest.raises(SpendAttemptUnsettled, match="usage"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "openai-v1",
+            budget=budget,
+        )
+    # Settled at the reservation maximum, not stranded reserved: the
+    # money is accounted for and the review is refused.
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "settled"
+    assert attempt["details"]["attestation_valid"] is False
+    assert (
+        attempt["details"]["cost_basis"]
+        == client_mod.RESERVATION_MAXIMUM_COST_BASIS
+    )
+    assert Decimal(attempt["actual_usd"]) > 0
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+    # The settled-but-unattested response must never be resent.
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "openai-v1",
+            budget=budget,
+        )
+    assert len(calls) == 1
