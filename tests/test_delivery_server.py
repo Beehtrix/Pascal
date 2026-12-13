@@ -621,3 +621,41 @@ def test_webhook_route_rejects_overlong_content_length_header(tmp_path):
         assert json.loads(body) == {"status": "body_too_large"}
     finally:
         server.server_close()
+
+
+def test_set_env_model_refuses_model_with_line_breaks_or_quotes(tmp_path):
+    """#889: _set_env_model must refuse a model containing line
+    terminators/control chars, whitespace, or quotes. Interpolated
+    verbatim into REVIEW_MODEL=<model>, such a value splits into new
+    physical .env lines on reload (splitlines + first-wins loader),
+    letting an injected line before the real key hijack it (e.g.
+    REVIEW_API_KEY) on restart."""
+    import pytest
+
+    from delivery.server import _set_env_model
+
+    env_path = tmp_path / ".env"
+    original = "REVIEW_MODEL=model-a\nREVIEW_API_KEY=real-key\n"
+    env_path.write_text(original)
+    for bad in (
+        "evil\nREVIEW_API_KEY=pwned-key",
+        "evil\rINJECTED2=pwned2",
+        "evil\x0bINJECTED3=pwned3",
+        "evil\x1cINJECTED4=pwned4",
+        "evil\x85INJECTED5=pwned5",
+        "evil\u2028INJECTED6=pwned6",
+        "gpt 6 luna",
+        '"gpt-6-luna"',
+        "'gpt-6-luna'",
+        " gpt-6-luna",
+        "gpt-6-luna ",
+        "",
+    ):
+        with pytest.raises(ValueError, match="model"):
+            _set_env_model(env_path, bad)
+        assert env_path.read_text() == original
+    # Control: a plain model slug still persists.
+    _set_env_model(env_path, "gpt-6-luna")
+    assert env_path.read_text() == (
+        "REVIEW_MODEL=gpt-6-luna\nREVIEW_API_KEY=real-key\n"
+    )

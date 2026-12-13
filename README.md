@@ -374,7 +374,7 @@ pascal/
 │   ├── worker.py     # Queue consumer, dry-run review
 │   ├── github.py     # GitHub App auth, PR fetch, review post
 │   ├── store.py      # SQLite queue, leases, spend ledger
-│   └── entrypoint.sh # Docker: server (bg) + worker (fg)
+│   └── entrypoint.sh # Docker: server (bg) + worker (bg), shell-supervised
 ├── scripts/          # simple_review: one-off local review runner
 └── tests/            # Unit + integration tests
 ```
