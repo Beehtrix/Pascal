@@ -1,4 +1,5 @@
 """TDD for engine.cache pruning/bounds (issue #56)."""
+import pytest
 import os
 import time
 
@@ -210,3 +211,20 @@ def test_prune_ignores_unrelated_json_in_shared_cache_dir(tmp_path):
     owned = [p for p in tmp_path.glob("*.json") if cache._is_cache_owned(p)]
     assert len(owned) == 1
     assert fresh.exists() and not second.exists()
+
+
+def test_cache_key_unkeyable_messages_raise_typed():
+    """Regression #1243: deep/unserializable messages raised raw
+    RecursionError/TypeError out of cache_key, killing chat() before
+    any route handling. They now raise the typed UnkeyableMessages;
+    well-formed messages key exactly as before."""
+    deep = {}
+    cur = deep
+    for _ in range(3000):
+        cur["a"] = {}
+        cur = cur["a"]
+    for msgs in ([{"content": deep}], [{"content": {1, 2}}],
+                 [{"content": b"\xff"}]):
+        with pytest.raises(cache.UnkeyableMessages):
+            cache.cache_key("m", "v1", None, msgs)
+    assert cache.cache_key("m", "v1", None, [{"content": "hi"}])

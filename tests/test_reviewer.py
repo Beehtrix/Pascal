@@ -840,3 +840,30 @@ def test_to_comment_missing_title_is_empty_not_fabricated_untitled():
     assert to_comment({**base, "title": ""}).title == ""
     assert to_comment({**base, "title": "   "}).title == ""
     assert to_comment({**base, "title": "real bug"}).title == "real bug"
+
+
+def test_review_parsers_tolerate_deep_and_huge_int_model_output():
+    """Regression #1240: json.loads on model output raised raw
+    RecursionError (deep nesting) / ValueError (>4300-digit int)
+    out of every parser, killing the whole review instead of
+    degrading to no-findings — unlike the experts path (#654).
+    All five parse sites must return their fail-open result."""
+    from engine.reviewer import (
+        parse_findings,
+        parse_findings_v7,
+        parse_findings_v8,
+        parse_review_v15,
+    )
+
+    deep_array = "[" * 5000 + "]" * 5000
+    huge_int_array = '[{"path":"a.py","line":' + "9" * 5000 + "}]"
+    for text in (deep_array, huge_int_array):
+        assert parse_findings(text) == []
+        assert parse_findings_v7(text, {"files": []}) == []
+        assert parse_findings_v8(text, {"files": []}) == []
+    for text in (
+        '{"findings":' + "[" * 5000 + "]" * 5000 + "}",
+        '{"findings":[{"line":' + "9" * 5000 + "}]}",
+    ):
+        summary, findings, _extras = parse_review_v15(text, {})
+        assert findings == []
