@@ -21,6 +21,7 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
+from engine.gate import file_path_key
 from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
@@ -198,7 +199,7 @@ def _label_names(pull: dict) -> set[str]:
 
 
 def _path_skipped(file: dict, globs: tuple[str, ...]) -> bool:
-    path = file.get("filename") or file.get("path") if isinstance(file, dict) else None
+    path = file_path_key(file)
     return isinstance(path, str) and any(fnmatch.fnmatch(path, g) for g in globs)
 
 
@@ -1365,8 +1366,8 @@ class DeliveryWorker:
         for f in files:
             if not isinstance(f, dict):
                 continue
-            name = f.get("filename") or f.get("path")
-            if not isinstance(name, str) or not name:
+            name = file_path_key(f)
+            if not name:
                 continue
             patch_text = f.get("patch")
             clean.append({

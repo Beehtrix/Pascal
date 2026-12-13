@@ -280,11 +280,9 @@ def parse_rule_file(source: str, text: str) -> Rule:
 
 def rules_for_files(rules: list[Rule], files: list[dict]) -> list[Rule]:
     """Rules applicable to at least one changed file (pathless rules always)."""
-    paths = [
-        f.get("filename") or f.get("path")
-        for f in files
-        if isinstance(f.get("filename") or f.get("path"), str)
-    ]
+    from .gate import file_path_key  # local: rules stays importable standalone
+
+    paths = [p for p in (file_path_key(f) for f in files) if p is not None]
     return [r for r in rules if not r.paths or any(r.applies_to(p) for p in paths)]
 
 
