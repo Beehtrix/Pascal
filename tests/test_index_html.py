@@ -159,6 +159,24 @@ setTimeout(() => {
     assert data["appended"] is False  # primary path; no textarea created
 
 
+def test_mobile_nav_links_stay_visible_at_small_widths() -> None:
+    """Regression #884: at ≤860px the in-page nav links (#why/#how/
+    #start) were `display:none` — removed from tab order and the AT —
+    leaving only the GitHub link in the Primary landmark and no
+    menu/disclosure replacement. The section links must stay visible
+    at small widths (the header wraps instead)."""
+    html = PAGE.read_text(encoding="utf-8")
+    mobile = re.search(r"@media \(max-width:860px\)\{(.*?)\n\}", html, re.S)
+    assert mobile is not None
+    block = re.sub(r"/\*.*?\*/", "", mobile.group(1), flags=re.S)
+    assert "display:none" not in block.replace(" ", "")
+    # The header must be allowed to wrap so links + brand coexist.
+    assert "header.top{display:flex" in html and "flex-wrap:wrap" in html
+    # The three section links live in the Primary nav.
+    for anchor in ('href="#why"', 'href="#how"', 'href="#start"'):
+        assert anchor in html
+
+
 def test_copy_fallback_failure_shows_failure_label() -> None:
     """Regression #881: if Range selection throws AND the textarea
     fallback throws (e.g. appendChild blocked), selectCmd() returns
