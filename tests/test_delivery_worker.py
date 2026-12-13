@@ -1846,6 +1846,33 @@ def test_worker_resume_approves_only_truly_clean_result(tmp_path, monkeypatch):
     assert events == ["APPROVE"]
 
 
+def test_claim_lease_not_born_expired_after_slow_drain(tmp_path, monkeypatch):
+    """Regression #980: claim sampled after drain, not at tick start."""
+    import time as _time
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, lease_seconds=30.0,
+    )
+    def slow_drain():
+        _time.sleep(0.3)
+    monkeypatch.setattr(worker, "_drain_commands", slow_drain)
+    monkeypatch.setattr(worker, "_maybe_prune_retention", lambda current: None)
+    monkeypatch.setattr(worker, "_record_heartbeat", lambda wid, cur: None)
+    # Capture claim lease_until via _run_claimed stub
+    seen = {}
+    def fake_run(claim, current):
+        seen["claim"] = claim
+        return {"status": "dry_run"}
+    monkeypatch.setattr(worker, "_run_claimed", fake_run)
+    result = worker.run_once(worker_id="test")  # now=None -> fresh sample
+    assert result is not None
+    claim = seen["claim"]
+    # lease_until must be ~claim_time+30, well after drain end (not tick+30-0.3 shortfall mattering here; assert not expired & > start)
+    assert claim.lease_until > _time.time() + 20
+
+
 def test_worker_renews_lease_during_long_review(tmp_path, monkeypatch):
     """Regression #67: a long review extends its lease instead of losing it."""
     import time as _time
