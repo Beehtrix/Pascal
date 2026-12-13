@@ -134,3 +134,18 @@ def test_build_inline_comments_drops_fence_bearing_suggestion():
     assert "```suggestion" not in bodies[0]
     assert "```suggestion" not in bodies[1]
     assert "```suggestion\nclean = 1\n```" in bodies[2]
+
+
+def test_non_string_body_emits_title_only_comment():
+    """Regression #963: the `isinstance(comment.body, str)` guard in
+    build_inline_comments is load-bearing — a Comment reaching the
+    emitter with body=123 (direct construction / stored-result
+    rehydration) must degrade to a title-only comment, not crash
+    with AttributeError on `.strip()`. Mutation-verified: deleting
+    the guard fails this test."""
+    files = [{"filename": "src/a.py", "patch": "@@ -1 +1,2 @@\n+added\n+second"}]
+    valid, _ = build_inline_comments(
+        [_comment(line=1, body=123), _comment(line=2, body=None)], files
+    )
+    assert valid[0]["body"] == "**[major/correctness] Finding**"
+    assert valid[1]["body"] == "**[major/correctness] Finding**"
