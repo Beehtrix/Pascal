@@ -405,3 +405,26 @@ def test_rule_equality_hash_repr_ignore_matcher():
     assert hash(a) == hash(b)
     assert "_matcher" not in repr(a)
     assert "match" not in repr(a) or "(?s" not in repr(a)
+
+
+def test_parse_rule_file_preserves_non_newline_separators_in_body():
+    """Regression #1041: splitlines()/join rewrote VT/FF/NEL/U+2028/
+    U+2029 inside frontmatter-bearing rule bodies to "\\n". The parser
+    now splits on "\\n" only, so the body reaches the prompt byte-identical."""
+    repro = parse_rule_file(
+        "s.md", '---\npaths: ["a.py"]\n---\nline one\x0cline two\u2028line three'
+    )
+    assert "\x0c" in repro.text
+    assert "\u2028" in repro.text
+    assert repro.text == "line one\x0cline two\u2028line three"
+
+    mixed = parse_rule_file(
+        "s.md", '---\npaths: ["a.py"]\n---\nA\u2028B\u2029C\x0bD\x85E'
+    )
+    assert mixed.text == "A\u2028B\u2029C\x0bD\x85E"
+
+    # Pure-\n bodies and the no-frontmatter path are unchanged.
+    plain = parse_rule_file("s.md", '---\npaths: ["a.py"]\n---\nA\nB')
+    assert plain.text == "A\nB"
+    plain_no_fm = parse_rule_file("t.md", "no-frontmatter a\x0cb")
+    assert plain_no_fm.text == "no-frontmatter a\x0cb"
