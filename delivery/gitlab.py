@@ -618,7 +618,15 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         # rejection of over-long integers; RecursionError covers deeply
         # nested bodies. Both are deterministic 400s, not 500s (#389).
         return 400, {"status": "invalid_json"}
-    if not isinstance(payload, dict) or payload.get("object_kind") != "merge_request":
+    if not isinstance(payload, dict):
+        # A signed/token-valid non-object body is malformed, not an
+        # ignorable event kind (#872, mirroring the GitHub twin at
+        # delivery/webhook.py): 400 invalid_payload, not 202 ignored.
+        logger.warning(
+            "gitlab webhook %s rejected: invalid_payload", delivery_id
+        )
+        return 400, {"status": "invalid_payload"}
+    if payload.get("object_kind") != "merge_request":
         return 202, {"status": "ignored"}
     attrs = payload.get("object_attributes")
     if not isinstance(attrs, dict) or _GITLAB_ACTIONS.get(attrs.get("action")) is None:

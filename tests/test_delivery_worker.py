@@ -3371,3 +3371,112 @@ def test_deliver_blocks_missing_head_sha_instead_of_crashing(tmp_path):
         assert stored["state"] == "blocked"
         assert "head changed" in (stored.get("reason") or "")
         assert github.create_count == 0
+
+
+class _PostingGitHub(FakeGitHub):
+    """FakeGitHub whose create_review succeeds (FakeGitHub's raises
+    TimeoutError to model an uncertain post)."""
+
+    def create_review(
+        self,
+        repo,
+        number,
+        installation_id,
+        *,
+        commit_id,
+        body,
+        comments,
+        event="COMMENT",
+    ):
+        self.create_count += 1
+        self.reviews.append(
+            {"id": 42, "body": body, "commit_id": commit_id, "comments": comments}
+        )
+        return 42
+
+def test_worker_ctor_rejects_non_string_review_bodies(tmp_path):
+    """Regression #876: the ctor never type-checked review_body /
+    comment_body, so a non-str body (None/int via direct ctor)
+    sailed through to _review_body, whose `"\\n\\n".join(segments)`
+    raised TypeError *after* begin_review_post had claimed the
+    one-shot POST — stranding the result in `posting` and blocking
+    it on reclaim as "previous GitHub POST outcome unresolved"
+    although create_review was never called. Non-str bodies are a
+    ctor ValueError now (like the other ctor validations), and
+    str bodies still construct."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad in (None, 123, b"body", ["x"], True):
+        with pytest.raises(ValueError, match="review_body|comment_body"):
+            DeliveryWorker(
+                store,
+                cast(GitHubApp, FakeGitHub()),
+                _settings(),
+                budget_usd="0.01",
+                max_completion_tokens=100,
+                review_body=bad,
+            )
+        with pytest.raises(ValueError, match="review_body|comment_body"):
+            DeliveryWorker(
+                store,
+                cast(GitHubApp, FakeGitHub()),
+                _settings(),
+                budget_usd="0.01",
+                max_completion_tokens=100,
+                comment_body=bad,
+            )
+    # Control: ordinary str bodies construct fine.
+    DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        review_body="approve body",
+        comment_body="comment body",
+    )
+
+def test_deliver_builds_body_before_claiming_the_post(tmp_path, monkeypatch):
+    """Regression #876: _deliver claimed the one-shot POST
+    (begin_review_post) *before* building the body, so any local
+    body-build failure stranded the result in `posting` with no
+    POST attempted — reclaim then blocked it under a false
+    "outcome unresolved" reason. The body must be built before
+    the claim: a body-build TypeError now defers (retry_later via
+    run_once's catch-all) with the stored state untouched
+    (not posting) and create_review never called. A clean body
+    still posts normally. (Mutation-verified: moving the claim
+    back above the body build fails this test.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = _PostingGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+
+    def _boom(self, result, event):
+        raise TypeError("body build exploded (simulated non-str join)")
+
+    monkeypatch.setattr(DeliveryWorker, "_review_body", _boom)
+    now = time.time()
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "retry_later"
+    assert github.create_count == 0
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] != "posting"
+    assert stored["state"] == "ready"
+
+    # Control: with the real body builder restored, the same job
+    # posts normally on reclaim.
+    monkeypatch.undo()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    second = worker.run_once(worker_id="second", now=now + 11)
+    assert second is not None and second["status"] == "posted"
+    assert github.create_count == 1
+    assert store.get_review_result(job.job_id)["state"] == "posted"
