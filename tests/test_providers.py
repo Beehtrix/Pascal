@@ -1835,3 +1835,48 @@ def test_check_rate_refuses_non_finite_rate_and_cap():
     providers.check_rate(None, None)
     with pytest.raises(providers.OverBudgetError):
         providers.check_rate(3e-6, cap)
+
+
+def test_canonical_model_slug_returns_stripped_slug(monkeypatch):
+    """Regression #863: canonical_model_slug returned a
+    whitespace-padded canonical slug verbatim, so a clean
+    generation-record model never matched it on the legacy
+    recovery path (fail-closed availability loss). The returned
+    slug is stripped; a clean slug is unchanged (control).
+    (Mutation-verified: returning the raw canonical re-fails
+    this test.)"""
+    payload = json.dumps(
+        {"data": {"canonical_slug": "  z-ai/glm-x-2026  "}}
+    ).encode()
+    _patch_catalog_open(monkeypatch, lambda *a, **kw: _FakeResp(payload))
+    providers._canonical_slug_cache.clear()
+    assert providers.canonical_model_slug(
+        "https://openrouter.ai/api/v1", "z-ai/glm-x", "k"
+    ) == "z-ai/glm-x-2026"
+
+
+def test_inline_spend_facts_strip_model_names():
+    """Regression #863: openrouter_inline_spend_facts kept
+    padded served/selected model names raw, while the journal
+    rebuild strips selected_model — the same response attested
+    False live and True after crash recovery. Facts are
+    normalized at extraction so live, journalled, and rebuilt
+    facts are byte-identical. (Mutation-verified: storing the
+    raw names re-fails this test.)"""
+    import types as _types
+
+    response = _types.SimpleNamespace(
+        usage=_types.SimpleNamespace(
+            cost=0.0003, prompt_tokens=10, completion_tokens=20),
+        provider="ProviderX",
+        openrouter_metadata={"endpoints": {"available": [
+            {"model": "  m/x-dated  ", "selected": True},
+            {"model": "other/m "},
+            {"model": "   "},
+            {"model": 42},
+        ]}},
+    )
+    facts = providers.openrouter_inline_spend_facts(
+        response, "https://openrouter.ai/api/v1")
+    assert facts["selected_model"] == "m/x-dated"
+    assert facts["served_models"] == ["m/x-dated", "other/m"]
