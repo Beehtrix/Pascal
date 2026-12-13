@@ -563,6 +563,43 @@ class DeliveryWorker:
                 logger.warning("lease renewal lost for job %s", claim.job_id)
                 return
 
+    def _renew_command_loop(
+        self, command_id: str, claim_token: str, stop: threading.Event
+    ) -> None:
+        """Extend a live command claim periodically while handling (#1077).
+
+        Mirrors _renew_lease_loop for review jobs: ticks at a third of
+        the store's command lease while the handler runs, so a slow
+        handler never loses its claim to a second poller. Stops when
+        the stream signals stop or the claim is no longer ours.
+        Renewal failures are retried next tick; persistent failure
+        just means the claim may expire — finish-time token checks in
+        mark_command_processed remain the guard.
+        """
+        interval = max(0.05, self.store._COMMAND_LEASE_S / 3)
+        consecutive_failures = 0
+        while not stop.wait(interval):
+            try:
+                renewed = self.store.renew_command_claim(command_id, claim_token)
+            except Exception as exc:  # noqa: BLE001 — retry next tick
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    logger.warning(
+                        "command claim renewal for %s failing repeatedly (%s); "
+                        "claim may expire and be reclaimed",
+                        command_id, type(exc).__name__,
+                    )
+                else:
+                    logger.debug(
+                        "command claim renewal for %s failed (%s)",
+                        command_id, type(exc).__name__,
+                    )
+                continue
+            consecutive_failures = 0
+            if not renewed:
+                logger.warning("command claim renewal lost for %s", command_id)
+                return
+
     def _run_claimed(self, claim: JobClaim, current: float) -> dict:
         try:
             # A budget row already registered for this job governs its
@@ -674,12 +711,24 @@ class DeliveryWorker:
         processed only after a successful attempt; a failure releases
         the claim so the next drain retries it — a crash mid-handling
         may repeat the effect (a re-enqueue dedups by PR head; an
-        explain reply may duplicate), never silently lose the command.
+        explain replies are prevented by claim renewal during handling
+        (#1077)), never silently lose the command.
         """
         for command in self.store.pending_commands(limit=limit):
             claim_token = uuid.uuid4().hex
             if not self.store.claim_command(command["command_id"], claim_token):
                 continue
+            # Renew the claim while handling (#1077): without this a
+            # handler slower than the 300s command lease loses its
+            # claim to a second poller, which executes the same
+            # command and duplicates the effect (two explain replies).
+            stop_renewal = threading.Event()
+            renewal = threading.Thread(
+                target=self._renew_command_loop,
+                args=(command["command_id"], claim_token, stop_renewal),
+                daemon=True,
+            )
+            renewal.start()
             try:
                 self._handle_command(command)
             except Exception as exc:  # noqa: BLE001 — retry on the next drain, don't drop
@@ -689,9 +738,20 @@ class DeliveryWorker:
                 )
                 self.store.release_command(command["command_id"], claim_token)
                 continue
-            self.store.mark_command_processed(
+            finally:
+                stop_renewal.set()
+                renewal.join(timeout=1)
+            if not self.store.mark_command_processed(
                 command["command_id"], claim_token=claim_token
-            )
+            ):
+                # Claim lost mid-flight (expired and reclaimed, or the
+                # renewal failed): the effect may already have been
+                # applied twice — surface it instead of dropping quietly.
+                logger.warning(
+                    "pascal command %s claim lost before marking processed; "
+                    "effect may have run twice",
+                    command["command_id"],
+                )
 
     def _handle_command(self, command: dict) -> None:
         if command["command"] == "explain":

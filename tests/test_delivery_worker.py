@@ -3049,3 +3049,56 @@ def test_review_body_escapes_marker_injection_via_intent_proof_and_path():
     # the neutralised copies survive as inert visible text, never as
     # the matchable marker token
     assert posted.count("<! -- pascal:lgtm:") == 4
+
+
+
+def test_slow_explain_handler_renews_claim_no_duplicate_reply(tmp_path, monkeypatch):
+    """Regression #1077: a handler slower than the command lease must
+    renew its claim mid-flight so a second poller cannot reclaim the
+    command and post a duplicate explain reply.
+
+    The store lease is shrunk to 0.6s (renewal tick = lease/3 = 0.2s)
+    and the fake clock's `time` is patched in both modules — the
+    handler's POST jumps the clock past the original claim's expiry,
+    B drains (must find the claim live, renewed), then A posts once.
+    """
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    store.record_command(
+        repo="owner/repo", number=17, installation_id=3,
+        command="explain", argument="1", actor="alice",
+    )
+    monkeypatch.setattr(store, "_COMMAND_LEASE_S", 0.6)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("delivery.store.time.time", lambda: clock["now"])
+    monkeypatch.setattr("delivery.worker.time.time", lambda: clock["now"])
+
+    class SlowGitHub(ConversationalGitHub):
+        def __init__(self):
+            super().__init__()
+            self.other_worker = None
+
+        def create_issue_comment(self, repo, number, installation_id, body):
+            if self.other_worker is not None:
+                other = self.other_worker
+                self.other_worker = None
+                clock["now"] += 1.0  # handler runs past the 0.6s lease
+                time.sleep(0.3)  # renewal thread tick (0.2s cadence)
+                other._drain_commands()  # B must find the claim live
+            return super().create_issue_comment(repo, number, installation_id, body)
+
+    github_a = SlowGitHub()
+    github_b = ConversationalGitHub()
+    worker_a = DeliveryWorker(
+        store, cast(GitHubApp, github_a), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+    )
+    worker_b = DeliveryWorker(
+        store, cast(GitHubApp, github_b), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+    )
+    github_a.other_worker = worker_b
+    worker_a._drain_commands()
+    assert len(github_a.issue_comments) == 1
+    assert github_b.issue_comments == []
+    assert store.pending_commands() == []
