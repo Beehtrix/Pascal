@@ -656,3 +656,48 @@ def test_review_pr_experts_parse_crashes_below_quorum_propagate(monkeypatch):
     monkeypatch.setattr(reviewer, "chat", fake_chat)
     with __import__("pytest").raises(RuntimeError, match="route down"):
         reviewer.review_pr(_expert_pr(), _settings(pass_mode="experts"))
+
+
+@pytest.mark.parametrize(
+    "index_value",
+    [0.0, "0.0", 1.0, "1.0"],
+    ids=["float0", "str-float0", "float1", "str-float1"],
+)
+def test_verify_integral_float_index_honored(monkeypatch, index_value):
+    """Regression #998: integral-float verdict indices (0.0 / "0.0")
+    must be honored like int indices — to_comment already accepts
+    integral-float lines, so the verdict parser dropping them
+    silently posted refuted findings unverified."""
+    refuted_idx = 0 if (index_value in (0.0, "0.0")) else 1
+    confirmed_idx = 1 - refuted_idx
+    # _two_findings order: [0]=KeepMe (line10), [1]=RefutedOne (line20)
+    verdicts = [
+        {"index": index_value, "verdict": "refuted", "evidence": "guard exists"},
+        {"index": confirmed_idx, "verdict": "confirmed", "evidence": "yes"},
+    ]
+    pr, titles = _two_findings(monkeypatch, json.dumps(verdicts))
+    if refuted_idx == 0:
+        # Refuting KeepMe keeps RefutedOne (title naming aside, the
+        # second finding is the confirmed one here).
+        assert titles == ["RefutedOne"]
+    else:
+        assert titles == ["KeepMe"]
+    assert not pr.get("verify_failed")
+
+
+@pytest.mark.parametrize("index_value", [0.5, "0.5", "1e2", float("inf"), float("nan")])
+def test_verify_nonintegral_or_nonfinite_index_skipped(monkeypatch, caplog, index_value):
+    """#998 boundary: non-integral / \"1e2\" / non-finite indices stay
+    malformed — coerced only when finite and integral (and 1e2 as a
+    string is integral 100 but out of range for 2 comments)."""
+    import logging
+    verdicts = [
+        {"index": index_value, "verdict": "refuted", "evidence": "guard exists"},
+        {"index": 1, "verdict": "confirmed", "evidence": "yes"},
+    ]
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, json.dumps(verdicts, allow_nan=True))
+    # Refutation dropped as malformed; both kept (one uncovered).
+    assert titles == ["KeepMe", "RefutedOne"]
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
