@@ -1776,3 +1776,37 @@ def test_claim_next_rejects_non_list_dead_lettered_up_front(tmp_path):
         dead_lettered=out,
     ) is None
     assert [d.job_id for d in out] == [job.job_id]
+
+
+def test_webhook_deliveries_received_at_index_covers_prune(tmp_path):
+    """Regression #858: the retention sweep DELETE full-scanned
+    webhook_deliveries (no received_at index existed; only the PK
+    autoindex), so sweep cost grew with total deliveries ever
+    received. The schema now carries
+    idx_webhook_deliveries_received(received_at) — created at
+    init for fresh AND existing DBs (CREATE INDEX IF NOT EXISTS
+    in _SCHEMA) — and the prune DELETE plans as a SEARCH on it.
+    (Mutation-verified: dropping the index line turns the plan
+    back into a SCAN and fails this test.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = sqlite3.connect(store.path)
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_webhook_deliveries_received'"
+        ).fetchone()
+        assert row is not None
+        assert "received_at" in row[0]
+        plan = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM webhook_deliveries "
+                "WHERE received_at < 1700000000.0 AND job_id IN "
+                "(SELECT job_id FROM review_jobs "
+                "WHERE state IN ('complete', 'blocked', 'failed'))"
+            )
+        )
+    finally:
+        conn.close()
+    assert "SCAN webhook_deliveries" not in plan
+    assert "idx_webhook_deliveries_received" in plan
