@@ -247,8 +247,9 @@ def _call_route(
             request_body["reasoning"] = {"effort": settings.reasoning}
         return batch.call(
             base_url=route.base_url, api_key=route.api_key or "", model=model,
-            custom_id=cache.cache_key(model, prompt_version,
-                                      settings.reasoning, messages),
+            custom_id=cache.cache_key(
+                model, prompt_version, settings.reasoning, messages,
+                route=_route_cache_identity(route, model, settings.reasoning)),
             request_body=request_body, provider_only=only,
             wait_s=settings.batch_wait_s)
 
