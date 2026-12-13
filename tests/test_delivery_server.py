@@ -550,3 +550,17 @@ def test_access_log_includes_request_line_and_splits_error_path(tmp_path):
         r.strip() == "webhook HTTP Unsupported method ('HEAD')" for r in records
     ), records
     assert "HEAD /healthz" in joined, records
+
+
+def test_create_server_rejects_empty_secret(tmp_path):
+    """Regression #949: create_server rejects an empty/blank secret —
+    deleting the guard served the dashboard unauthenticated (empty
+    provided secret matched the empty configured secret)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for bad_secret in ("", "   ", None):
+        try:
+            create_server(store=store, secret=bad_secret, port=0)
+        except ValueError as exc:
+            assert "secret is required" in str(exc)
+        else:
+            raise AssertionError(f"empty secret {bad_secret!r} accepted")
