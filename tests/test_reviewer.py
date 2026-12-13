@@ -596,6 +596,22 @@ def test_verify_weird_digit_string_indices_skipped(monkeypatch, caplog):
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
 
+def test_verify_unicode_decimal_digit_indices_skipped(monkeypatch, caplog):
+    """Regression #947: str.isdecimal() is Unicode-aware — an
+    Arabic-Indic "١" index coerced to 1 and silently refuted that
+    finding with verify_failed left unset. Non-ASCII decimal digits
+    must be malformed (fail open, flagged), matching #723/#648."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+        {"index": "١", "verdict": "refuted", "evidence": "bad finding"},
+    ], ensure_ascii=False)
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe", "RefutedOne"]  # malformed -> kept, flagged
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
+
 
 def _deep_json_crashes(monkeypatch):
     """Make parsing of the deep-nesting payload crash deterministically.
@@ -701,3 +717,45 @@ def test_verify_nonintegral_or_nonfinite_index_skipped(monkeypatch, caplog, inde
     assert titles == ["KeepMe", "RefutedOne"]
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
+
+
+
+def test_per_file_v7_evidence_quote_must_be_in_batch(monkeypatch):
+    """Regression #944/#404: per-file v7 discarded on quote-absent,
+    but the source scanned was the whole PR — a quote from another
+    file's patch survived. Batch parse now scopes source to the
+    batch's own files (and stops the quadratic full-PR re-join)."""
+    # Large patches -> one file per batch (token estimate >8000/batch).
+    filler = "x padding line\n" * 4000
+    payload_a = "@@ -1 +1 @@\n+alpha line in a\n" + filler
+    payload_b = "@@ -1 +1 @@\n+beta secret line in b\n" + filler
+    pr = {
+        "number": 39, "title": "t", "body": "",
+        "files": [
+            {"path": "a.py", "patch": payload_a},
+            {"path": "b.py", "patch": payload_b},
+        ],
+    }
+    batches = reviewer._group_files_for_review(pr["files"])
+    assert len(batches) == 2  # one file per batch, as intended
+
+    finding = json.dumps([{
+        "path": "a.py", "line": 1, "severity": "major",
+        "category": "correctness", "title": "CrossQuote", "body": "b",
+        "confidence": 0.9, "evidence_quote": "beta secret line in b",
+    }])
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: finding)
+    out = reviewer.review_pr(
+        pr, _settings(prompt_version="v7", pass_mode="per_file"))
+    assert [c.title for c in out] == []  # quote outside batch -> discarded (v7)
+
+    # Control: quote from the batch's own patch survives.
+    finding_ok = json.dumps([{
+        "path": "a.py", "line": 1, "severity": "major",
+        "category": "correctness", "title": "OwnQuote", "body": "b",
+        "confidence": 0.9, "evidence_quote": "alpha line in a",
+    }])
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: finding_ok)
+    out = reviewer.review_pr(
+        pr, _settings(prompt_version="v7", pass_mode="per_file"))
+    assert [c.title for c in out] == ["OwnQuote"]

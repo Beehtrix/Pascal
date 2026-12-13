@@ -77,6 +77,12 @@ class Rule:
     _matcher: re.Pattern[str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    # Literal prefix/suffix EVERY glob in `paths` must match (the
+    # longest common run across globs). A path missing either can
+    # never match, so `rules_for_files` rejects it with two cheap
+    # string ops instead of one 100-glob alternation regex (#943).
+    _required_prefix: str = field(default="", init=False, repr=False, compare=False)
+    _required_suffix: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # One combined regex per rule (#749): at the documented caps
@@ -87,16 +93,38 @@ class Rule:
         # normcased at compile time and the path at match time so
         # fnmatch's OS-case folding is preserved (#749 review).
         if self.paths:
+            normcased = [os.path.normcase(g) for g in self.paths]
             combined = "(?:" + "|".join(
-                fnmatch.translate(os.path.normcase(g)).removesuffix("\\Z")
-                for g in self.paths
+                fnmatch.translate(g).removesuffix("\\Z") for g in normcased
             ) + ")\\Z"
             object.__setattr__(self, "_matcher", re.compile(combined))
+            runs = [_glob_literal_runs(g) for g in normcased]
+            object.__setattr__(
+                self, "_required_prefix", _common_prefix([p for p, _ in runs])
+            )
+            object.__setattr__(
+                self, "_required_suffix", _common_suffix([s for _, s in runs])
+            )
 
     def applies_to(self, path: str) -> bool:
         if not self.paths:
             return True
-        return self._matcher.match(os.path.normcase(path)) is not None
+        return self._matches_normcased(os.path.normcase(path))
+
+    def _matches_normcased(self, normcased_path: str) -> bool:
+        # Sound pre-filter (#943): every glob's literal run must be a
+        # prefix/suffix of any string it matches, so a path missing
+        # the common run cannot match. Survivors go through the exact
+        # combined regex (false positives allowed, false negatives not).
+        if self._required_prefix and not normcased_path.startswith(
+            self._required_prefix
+        ):
+            return False
+        if self._required_suffix and not normcased_path.endswith(
+            self._required_suffix
+        ):
+            return False
+        return self._matcher.match(normcased_path) is not None
 
     def as_payload(self) -> dict:
         entry = {"source": self.source, "text": self.text}
@@ -283,14 +311,160 @@ def parse_rule_file(source: str, text: str) -> Rule:
     return Rule(source=source, text=body.strip(), paths=paths, severity=severity)
 
 
+def _glob_literal_runs(glob: str) -> tuple[str, str]:
+    """Leading/trailing literal runs of a glob, tokenised like fnmatch.
+
+    `*` and `?` each consume a character position; a well-formed
+    ``[...]`` class likewise (so it ends any leading run and starts
+    no trailing run). An unterminated ``[`` is a literal per
+    fnmatch.translate, so scanning continues past it. Only literals
+    present in EVERY match of the glob are collected — the leading
+    run up to the first non-literal, the trailing run after the
+    last non-literal. (#943)
+    """
+    n = len(glob)
+    i = 0
+    prefix = ""
+    while i < n:
+        c = glob[i]
+        if c == "[" and _class_end(glob, i) is not None:
+            break
+        if c in "*?":
+            break
+        prefix += c
+        i += 1
+    suffix = ""
+    j = n
+    suffix_start = None
+    while j > 0:
+        if suffix_start is None:
+            suffix_start = j
+        c = glob[j - 1]
+        if c in "*?":
+            break
+        if c == "]" and _class_start(glob, j) is not None:
+            break
+        suffix = c + suffix
+        j -= 1
+    else:  # glob had no non-literal at all: suffix == whole glob
+        return glob, glob
+    if suffix_start is None or j == suffix_start:
+        suffix = ""
+    return prefix, suffix
+
+
+def _class_end(glob: str, i: int) -> int | None:
+    """Index just past the ``]`` closing the class at ``i``, or None
+    if fnmatch would treat the ``[`` as a literal (unterminated).
+
+    Mirrors fnmatch.translate's own scan: optional ``!``, then an
+    optional literal ``]`` as the first member, then up to the
+    closing ``]``.
+    """
+    n = len(glob)
+    j = i + 1
+    if j < n and glob[j] == "!":
+        j += 1
+    if j < n and glob[j] == "]":
+        j += 1
+    while j < n and glob[j] != "]":
+        j += 1
+    return j + 1 if j < n else None
+
+
+def _class_start(glob: str, end: int) -> int | None:
+    """Index of the ``[`` opening the class that closes at ``end-1``,
+    or None if the trailing ``]`` does not belong to a complete class.
+
+    Scans forward from the last unmatched ``[`` candidates instead
+    of guessing backward: the class (if any) ending at the final
+    ``]`` must start at a ``[`` whose forward scan lands exactly
+    there. (#943)
+    """
+    for i in range(len(glob)):
+        if glob[i] == "[" and _class_end(glob, i) == end:
+            return i
+    # The class ending at `end-1` starts at the FIRST `[` whose scan
+    # reaches it; earlier identical starts were consumed by it.
+    return None
+
+
+def _common_prefix(strings: list[str]) -> str:
+    if not strings:
+        return ""
+    prefix = strings[0]
+    for s in strings[1:]:
+        while prefix and not s.startswith(prefix):
+            prefix = prefix[:-1]
+        if not prefix:
+            break
+    return prefix
+
+
+def _common_suffix(strings: list[str]) -> str:
+    if not strings:
+        return ""
+    suffix = strings[0]
+    for s in strings[1:]:
+        while suffix and not s.endswith(suffix):
+            suffix = suffix[1:]
+        if not suffix:
+            break
+    return suffix
+
+
 def rules_for_files(rules: list[Rule], files: list[dict]) -> list[Rule]:
-    """Rules applicable to at least one changed file (pathless rules always)."""
-    paths = [
-        f.get("filename") or f.get("path")
-        for f in files
-        if isinstance(f.get("filename") or f.get("path"), str)
-    ]
-    return [r for r in rules if not r.paths or any(r.applies_to(p) for p in paths)]
+    """Rules applicable to at least one changed file (pathless rules always).
+
+    Inverted vs. the original rules-outer scan (#943): distinct
+    paths are normcased once, a rule is settled the moment any file
+    matches it (shared any-file early exit), and `pending` shrinks
+    as rules settle — so with every rule matched early the loop
+    exits instead of scanning all files per rule. The no-match case
+    still costs rules×files cheap pre-filter rejects (Rule's
+    literal prefix/suffix) rather than regex runs on a
+    100-glob alternation. Selection and order are unchanged:
+    output follows the input rule order.
+    """
+    from .gate import file_path_key  # local: rules stays importable standalone
+
+    paths = [p for p in (file_path_key(f) for f in files) if p is not None]
+    normcased = list(dict.fromkeys(os.path.normcase(p) for p in paths))
+    # Partition scoped rules by a character every match must have:
+    # the required prefix's first char, else the required suffix's
+    # last char, else unbucketed (some glob can match anywhere).
+    # A file then only tests its two buckets plus the unbucketed
+    # rules, instead of every scoped rule (#943).
+    by_first: dict[str, list[Rule]] = {}
+    by_last: dict[str, list[Rule]] = {}
+    unbucketed: list[Rule] = []
+    for rule in rules:
+        if not rule.paths:
+            continue
+        if rule._required_prefix:
+            by_first.setdefault(rule._required_prefix[0], []).append(rule)
+        elif rule._required_suffix:
+            by_last.setdefault(rule._required_suffix[-1], []).append(rule)
+        else:
+            unbucketed.append(rule)
+    pending: set[int] = {id(r) for r in unbucketed}
+    for bucket in (*by_first.values(), *by_last.values()):
+        pending.update(id(r) for r in bucket)
+    matched: set[int] = set()
+    for normcased_path in normcased:
+        if not pending:
+            break
+        candidates = list(unbucketed)
+        if normcased_path:
+            candidates += by_first.get(normcased_path[0], ())
+            candidates += by_last.get(normcased_path[-1], ())
+        for rule in candidates:
+            if id(rule) not in pending:
+                continue
+            if rule._matches_normcased(normcased_path):
+                matched.add(id(rule))
+                pending.discard(id(rule))
+    return [r for r in rules if not r.paths or id(r) in matched]
 
 
 def fetch_repo_config(github, repo: str, ref: str | None, installation_id: int):

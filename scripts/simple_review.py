@@ -44,7 +44,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 — same clean-error pattern as _load_pr
         print(f"Error loading settings: {exc}", file=sys.stderr)
         return 1
-    comments = review_pr(pr, settings)
+    try:
+        comments = review_pr(pr, settings)
+    except Exception as exc:  # noqa: BLE001 — same clean-error pattern as _load_pr (#1046)
+        print(f"Error reviewing PR: {exc}", file=sys.stderr)
+        return 1
     print(_serialize_comments(comments))
     return 0
 

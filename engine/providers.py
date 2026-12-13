@@ -1026,7 +1026,11 @@ def _serialized_prompt_bound(messages: list[dict], route_label: str) -> int:
             ensure_ascii=True,
             allow_nan=False,
         ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
+        # RecursionError (#1044): deeply nested messages make json.dumps
+        # recurse past the limit; that is a RuntimeError, not caught by
+        # (TypeError, ValueError), and escaped as a raw crash from every
+        # pricing caller instead of the UnpriceableRoute refusal.
         raise UnpriceableRoute(f"{route_label} messages are not safely serializable") from exc
     return len(encoded) + 128 * len(messages) + 4096
 
