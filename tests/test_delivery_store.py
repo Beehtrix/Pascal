@@ -1188,6 +1188,48 @@ def _legacy_pre_pass_mode_db(path, *, stale_scratch=False, orphan=False):
     return path
 
 
+def test_pascal_commands_column_order_not_contract(tmp_path):
+    """Regression #972: ALTER-appended vs fresh order both serve queries."""
+    # Fresh path (source_kind before created_at in _SCHEMA).
+    fresh = DeliveryStore(tmp_path / "fresh.sqlite3")
+    fresh.record_command(
+        repo="owner/repo", number=17, installation_id=3, command="review",
+        actor="alice", source_comment_id=99, source_kind="issue_comment",
+    )
+    assert fresh.pending_commands()
+    # Migrated path: exact pre-kind shape from the #346 migration test
+    # (ALTER appends source_kind after claim_token). Explicit-column
+    # queries must work identically; source_kind backfills.
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pascal_commands ("
+            "command_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+            "number INTEGER NOT NULL, installation_id INTEGER NOT NULL, "
+            "command TEXT NOT NULL, argument TEXT, actor TEXT, "
+            "source_comment_id INTEGER, created_at REAL NOT NULL, "
+            "processed_at REAL)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX idx_pascal_commands_source "
+            "ON pascal_commands(repo, source_comment_id) "
+            "WHERE source_comment_id IS NOT NULL"
+        )
+        conn.execute(
+            "INSERT INTO pascal_commands VALUES "
+            "('legacy-1', 'owner/repo', 17, 3, 'review', NULL, 'alice', 555, 1.0, NULL)"
+        )
+        conn.commit()
+    legacy = DeliveryStore(path)
+    legacy.record_command(
+        repo="owner/repo", number=17, installation_id=3, command="explain",
+        argument="2", actor="bob", source_comment_id=7,
+        source_kind="issue_comment",
+    )
+    kinds = [p_["source_kind"] for p_ in legacy.pending_commands(limit=5)]
+    assert kinds == ["issue_comment", "issue_comment"]
+
+
 def test_pre_pass_mode_migration_drops_stale_scratch_table(tmp_path):
     """Regression #702: a leftover review_jobs_new from an interrupted
     legacy rebuild must not wedge DeliveryStore init forever."""
