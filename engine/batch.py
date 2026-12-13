@@ -147,6 +147,20 @@ def _read_claim(key: str) -> dict | None:
         return None
 
 
+def _fsync_dir(directory: Path) -> None:
+    """Best-effort directory fsync so a create/rename is durable (#1002)."""
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def _create_claim(key: str) -> bool:
     """Atomically claim the key for a submission. False if already claimed.
 
@@ -161,6 +175,9 @@ def _create_claim(key: str) -> bool:
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(
             {"custom_id": key, "batch_id": None, "created_at": time.time()}))
+        f.flush()
+        os.fsync(f.fileno())
+    _fsync_dir(LEDGER_DIR)
     return True
 
 
@@ -168,9 +185,13 @@ def _record(key: str, batch_id: str) -> None:
     """Record the batch id on OUR claim (atomic replace; the claimant is
     the only writer, and only between create and submit)."""
     tmp = _claim_path(key).with_suffix(".tmp")
-    tmp.write_text(json.dumps(
-        {"custom_id": key, "batch_id": batch_id, "created_at": time.time()}))
+    with tmp.open("w") as f:
+        f.write(json.dumps(
+            {"custom_id": key, "batch_id": batch_id, "created_at": time.time()}))
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, _claim_path(key))
+    _fsync_dir(LEDGER_DIR)
 
 
 def _clear(key: str) -> None:
