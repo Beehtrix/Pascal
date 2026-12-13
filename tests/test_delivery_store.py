@@ -1506,3 +1506,33 @@ def test_finish_rejects_non_terminal_state(tmp_path):
     # and the job is not reclaimable afterwards.
     assert store.finish(queued.job_id, claim.lease_token, now=120, state="blocked") is True
     assert store.claim_next(worker_id="worker-b", now=200, lease_seconds=10) is None
+
+
+def test_reserve_attempt_refused_under_closed_benchmark_experiment(tmp_path):
+    """#910: reserve_attempt re-checks the bound benchmark experiment
+    at reserve time — closing the experiment after binding refuses
+    new reservations (the bind-time check is a separate site)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.register_spend_cap("cap-1", "1.00")
+    store.register_benchmark_experiment(
+        "exp-1", "a" * 64, spend_cap_id="cap-1")
+    assert store.set_review_budget(
+        job.job_id, "0.50", benchmark_experiment_id="exp-1") is True
+
+    # Control: reserving under the open experiment works; settle it so
+    # the next reserve reaches the experiment check.
+    assert store.reserve_attempt(job.job_id, "before-close", "0.10") is True
+    assert store.settle_attempt(
+        job.job_id, "before-close", "0.05", details={"model": "m"}) is True
+
+    conn = store._connect()
+    try:
+        conn.execute(
+            "UPDATE benchmark_spend_experiments SET status = 'closed' "
+            "WHERE experiment_id = 'exp-1'")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(BudgetExceeded, match="benchmark experiment is closed"):
+        store.reserve_attempt(job.job_id, "after-close", "0.10")
