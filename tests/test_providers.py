@@ -1368,3 +1368,17 @@ def test_local_route_cost_bounds_cover_docker_hostnames():
         bounds = providers.direct_cost_bounds("local", base_url, "model-a", messages)
         assert bounds.maximum_charge(1024) == 0
         assert bounds.price_policy_id == "local-free-local-model"
+
+
+def test_serialized_prompt_bound_refuses_deeply_nested_messages():
+    """Regression #1044: deeply nested messages raise UnpriceableRoute,
+    never leak RecursionError out of any pricing caller."""
+    deep = 1
+    for _ in range(5000):
+        deep = [deep]
+    messages = [{"role": "user", "content": deep}]
+    with pytest.raises(providers.UnpriceableRoute, match="not safely serializable"):
+        providers._serialized_prompt_bound(messages, "OpenRouter")
+    with pytest.raises(providers.UnpriceableRoute, match="not safely serializable"):
+        providers.direct_cost_bounds(
+            "openai", "https://api.openai.com/v1", "gpt-6-luna", messages)
