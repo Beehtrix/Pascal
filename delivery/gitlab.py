@@ -42,7 +42,6 @@ from .webhook import MAX_BODY_BYTES
 
 logger = logging.getLogger(__name__)
 
-GITLAB_API_VERSION_PATH = "/api/v4"
 _MAX_PAGES = 30
 _SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _PROJECT_PART_RE = re.compile(r"[A-Za-z0-9_.-]+")
