@@ -104,6 +104,9 @@ def _normalize_detail_keys(details: dict) -> dict:
         key if isinstance(key, str) else str(key): value
         for key, value in details.items()
     }
+# SQLite INTEGER is signed 64-bit; larger ints raise OverflowError
+# at bind time instead of the documented ValueError (#855).
+_SQLITE_INT64_MAX = 2**63 - 1
 
 
 _SCHEMA = """
@@ -712,14 +715,18 @@ class DeliveryStore:
             or any(not _REPO_PART_RE.fullmatch(p) for p in parts)
         ):
             raise ValueError("repo must be an owner/name pair")
-        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, int)
+            or not 0 < number <= _SQLITE_INT64_MAX
+        ):
             raise ValueError("PR number must be a positive integer")
         if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
             raise ValueError("head_sha must be a 40- or 64-character hex SHA")
         if (
             isinstance(installation_id, bool)
             or not isinstance(installation_id, int)
-            or installation_id <= 0
+            or not 0 < installation_id <= _SQLITE_INT64_MAX
         ):
             raise ValueError("installation_id must be a positive integer")
         if (
@@ -2020,13 +2027,15 @@ class DeliveryStore:
         ):
             raise ValueError("repo must be an owner/name pair")
         if number is not None and (
-            isinstance(number, bool) or not isinstance(number, int) or number <= 0
+            isinstance(number, bool)
+            or not isinstance(number, int)
+            or not 0 < number <= _SQLITE_INT64_MAX
         ):
             raise ValueError("PR number must be a positive integer")
         if installation_id is not None and (
             isinstance(installation_id, bool)
             or not isinstance(installation_id, int)
-            or installation_id <= 0
+            or not 0 < installation_id <= _SQLITE_INT64_MAX
         ):
             raise ValueError("installation_id must be a positive integer")
 
@@ -2056,7 +2065,7 @@ class DeliveryStore:
         if source_comment_id is not None and (
             isinstance(source_comment_id, bool)
             or not isinstance(source_comment_id, int)
-            or source_comment_id <= 0
+            or not 0 < source_comment_id <= _SQLITE_INT64_MAX
         ):
             raise ValueError("source comment id must be a positive integer")
         if source_kind is not None and source_kind not in {
@@ -2405,6 +2414,11 @@ class DeliveryStore:
             or not _is_finite(since)
         ):
             raise ValueError("since must be a finite epoch timestamp")
+        # #855: bind as float so int >= 2^63 (finite-checked above)
+        # cannot overflow the int64 bind; huge ints that overflow
+        # float() are already rejected by _is_finite (OverflowError
+        # -> False), so this conversion cannot raise here.
+        since_value = float(since) if since is not None else None
         severity_re = re.compile(r"^\*\*\[(blocker|major|minor|nit)/")
         with closing(self._connect()) as conn:
             job_rows = conn.execute(
@@ -2412,14 +2426,14 @@ class DeliveryStore:
                 "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
                 "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
                 "ORDER BY j.created_at",
-                (since, since, _now),
+                (since_value, since_value, _now),
             ).fetchall()
             cost_rows = conn.execute(
                 "SELECT j.repo, j.created_at, a.actual_usd "
                 "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
                 "WHERE a.state = 'settled' AND a.actual_usd IS NOT NULL "
                 "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
-                (since, since, _now),
+                (since_value, since_value, _now),
             ).fetchall()
         repos: dict[str, dict] = {}
         daily: dict[str, dict] = {}
