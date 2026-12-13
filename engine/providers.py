@@ -595,9 +595,21 @@ def check_rate(rate: float | None, max_rate: float | None) -> None:
 
     ``None`` on either side means "no price known" or "no cap set" —
     an unmeasurable price never blocks a call (see failure policy).
+
+    A non-finite side refuses (#861): NaN compares false against
+    everything, so a NaN rate would ride the RPC past the cap and
+    a NaN cap would silently disable the gate. Non-finite data
+    never wins a comparison — it is refused here, at the choke
+    point, rather than filtered at compare time.
     """
     if rate is None or max_rate is None:
         return
+    if not math.isfinite(rate):
+        raise OverBudgetError(
+            f"cheapest blended rate {rate!r} is not finite — refusing")
+    if not math.isfinite(max_rate):
+        raise OverBudgetError(
+            f"MAX_BLENDED_RATE cap {max_rate!r} is not finite — refusing")
     if rate > max_rate:
         raise OverBudgetError(
             f"cheapest blended rate ${rate * 1e6:.2f}/Mtok exceeds "

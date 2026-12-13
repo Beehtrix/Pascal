@@ -3698,6 +3698,105 @@ def test_cached_response_fails_closed_on_non_dict_reserved_details():
         assert excinfo.value.recoverable is False
 
 
+def test_budgeted_openai_recovery_refuses_journal_with_foreign_model(
+    tmp_path, monkeypatch
+):
+    """Regression #859: the direct-OpenAI recovery branch checked
+    ~10 identity fields but never identity["model"], so a
+    journalled model="gpt-other-evil" (or no model key) with
+    attestation_valid=True settled and returned content as a
+    verified answer. Recovery now re-derives the served model
+    exactly like the live path (actual_model == requested):
+    mismatch/absent invalidates the attestation — the spend
+    still settles (never stranded) but content is refused.
+    (Mutation-verified: dropping the fold re-fails this test
+    with content returned.)"""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="openai-delivery-model-tamper",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=9,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        reasoning="medium",
+        routes=(route,),
+    )
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            return types.SimpleNamespace(
+                id="chatcmpl-openai-859",
+                model="gpt-6-luna",
+                choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))],
+                usage=types.SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    real_settle = store.settle_attempt
+
+    def fail_settle(*args, **kwargs):
+        raise OSError("simulated interruption after response journal")
+
+    monkeypatch.setattr(store, "settle_attempt", fail_settle)
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+    monkeypatch.setattr(store, "settle_attempt", real_settle)
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "reserved"
+    assert attempt["details"]["model"] == "gpt-6-luna"  # honest journal
+
+    # Tamper: a corrupt/foreign journal claims another model served
+    # the billed response, still attestation_valid=True.
+    conn = sqlite3.connect(str(tmp_path / "delivery.sqlite3"))
+    try:
+        tampered = dict(attempt["details"], model="gpt-other-evil")
+        conn.execute(
+            "UPDATE spend_attempts SET details_json = ? WHERE attempt_id = ?",
+            (json.dumps(tampered), attempt["attempt_id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+    # The spend is still accounted (settled), content refused.
+    assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
+
+
 def test_journalled_inline_facts_strip_served_models_entries():
     """Regression #863 (rebuild leg): _journalled_inline_spend_facts
     stripped selected_model but kept raw served_models entries,
