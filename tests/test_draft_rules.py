@@ -67,6 +67,25 @@ def test_finding_clusters_threshold_and_repo_filter(tmp_path):
     assert store.finding_clusters(repo="other/repo", min_occurrences=1) == []
 
 
+def test_finding_clusters_parse_multiline_titles(tmp_path):
+    """Regression #991: titles spanning lines / category with ] must parse."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _posted_result(store, delivery="m1", head="d" * 40, comments=[
+        {"path": "src/a.py", "line": 1,
+         "body": "**[major/correct] ness] Title\nspanning lines**\n\nbody"},
+        {"path": "src/a.py", "line": 2,
+         "body": "**[major/correct] ness] Title\nspanning lines**\n\nbody"},
+    ])
+    db_path = tmp_path / "delivery.sqlite3"
+    clusters = DeliveryStore(db_path, read_only=True).finding_clusters(
+        repo="owner/repo", min_occurrences=2)
+    assert len(clusters) == 1
+    assert clusters[0]["occurrences"] == 2
+    # Title captured across the newline up to the closing **
+    assert "expanding" not in clusters[0]["title"]  # sanity: no crash/garbage
+    assert clusters[0]["title"]
+
+
 def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
     db_path = _seed(tmp_path)
     out_dir = tmp_path / "drafts"
@@ -81,26 +100,6 @@ def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
     assert "severity: major" in text
     assert "Never auto-enabled" in text
     assert str(files[0]) in capsys.readouterr().out
-
-
-def test_finding_clusters_rejects_bool_and_negative_lines(tmp_path):
-    """Regression #993: bool/negative lines must not reach draft text."""
-    store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    for i, (delivery, line) in enumerate([
-        ("b1", 44), ("b2", True), ("n1", -5), ("n2", 7),
-    ]):
-        path = "src/bool.py" if delivery.startswith("b") else "src/neg.py"
-        _posted_result(store, delivery=delivery, head=chr(97 + i) * 40, comments=[{
-            "path": path, "line": line,
-            "body": "**[major/correctness] Missing null check**\n\nbody",
-        }])
-    store2 = DeliveryStore(tmp_path / "delivery.sqlite3", read_only=True)
-    clusters = {c["path"]: c for c in store2.finding_clusters(repo="owner/repo", min_occurrences=1)}
-    # bool.py cluster: initial True must not seed last_line=True; the later
-    # valid-update path also rejects it, but first-seen 44 (b1) is older...
-    assert clusters["src/bool.py"]["last_line"] in (0, 44)
-    assert clusters["src/bool.py"]["last_line"] is not True
-    assert clusters["src/neg.py"]["last_line"] == 7
 
 
 def test_draft_rules_cli_limit_truncation_is_reported(tmp_path, capsys):

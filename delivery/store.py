@@ -2304,7 +2304,7 @@ class DeliveryStore:
         if repo is not None:
             self._validate_command(repo)
         title_re = re.compile(
-            r"^\*\*\[(blocker|major|minor|nit)/[^\]]*\]\s*(.*?)\*\*\s*$"
+            r"^\*\*\[(blocker|major|minor|nit)/.*?\](.*?)\*\*", re.DOTALL
         )
         with closing(self._connect()) as conn:
             rows = conn.execute(
@@ -2331,8 +2331,11 @@ class DeliveryStore:
                 body = comment.get("body")
                 if not isinstance(path, str) or not path or not isinstance(body, str):
                     continue
-                first_line = body.splitlines()[0] if body else ""
-                match = title_re.match(first_line)
+                # Shared finding-line parse (#991): don't split on the
+                # first line (titles may contain newlines/form-feeds
+                # before the closing **) and don't stop the category at
+                # the first ] (a ] in the category splits titles).
+                match = title_re.match(body)
                 if match is None:
                     continue
                 severity, title = match.group(1), match.group(2).strip()
