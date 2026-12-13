@@ -777,6 +777,24 @@ def test_verify_bool_index_is_malformed(monkeypatch, caplog):
     assert pr.get("verify_failed") is True
 
 
+def test_verify_out_of_range_index_malformed(monkeypatch, caplog):
+    """#933: an out-of-range verdict index (99 / -1) is malformed —
+    the pass flags verify_failed, and the sibling valid verdict
+    for a real finding still applies."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+        {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+        {"index": 99, "verdict": "refuted", "evidence": "ghost"},
+        {"index": -1, "verdict": "refuted", "evidence": "ghost"},
+    ])
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
+
+
 def test_parse_findings_v7_discards_nonverbatim_evidence_quote():
     """#925: a v7 finding whose evidence_quote is absent from the
     supplied source is discarded by the parser (verbatim guard)."""
