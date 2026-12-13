@@ -414,10 +414,25 @@ def _apply_verification(
             malformed += 1
             continue
         idx = item.get("index")
-        if isinstance(idx, str) and idx.strip().removeprefix("-").isdecimal():
-            # removeprefix/isdecimal (not lstrip/isdigit): "--1"
-            # and non-decimal digits like "²" must not reach int().
-            idx = int(idx.strip())
+        # Integral floats (and their string forms) coerce like
+        # to_comment does for line (#998): a structured-output
+        # model emitting 0.0 / "0.0" must not lose its refutation.
+        # Non-integral floats stay malformed. NaN/inf: is_integer()
+        # is False for NaN and raises OverflowError for inf in
+        # int conversion, so check isfinite first via math.
+        if isinstance(idx, float) and math.isfinite(idx) and idx.is_integer():
+            idx = int(idx)
+        elif isinstance(idx, str):
+            stripped = idx.strip()
+            if stripped.removeprefix("-").isdecimal():
+                idx = int(stripped)
+            else:
+                try:
+                    as_float = float(stripped)
+                except ValueError:
+                    as_float = None
+                if as_float is not None and math.isfinite(as_float) and as_float.is_integer():
+                    idx = int(as_float)
         if isinstance(idx, bool) or not isinstance(idx, int):
             malformed += 1
             continue
