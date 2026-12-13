@@ -1264,6 +1264,23 @@ def test_openai_cost_bounds_apply_the_high_context_price_tier():
         + Decimal("0.75") / Decimal("1000000") * 1024
     )
 
+def test_openai_cost_bounds_refuse_prompt_bound_beyond_luna_context():
+    """#899: a serialized prompt bound over 1,050,000 exceeds the direct
+    GPT-6 Luna context — openai_cost_bounds refuses it as UnpriceableRoute
+    instead of pricing prompts beyond the model's context. A small prompt
+    still prices with its conservative bound."""
+    over_context = [{"role": "user", "content": "x" * 1_100_000}]
+    with pytest.raises(
+            providers.UnpriceableRoute,
+            match="conservative prompt bound exceeds GPT-6 Luna context"):
+        providers.openai_cost_bounds(
+            "https://api.openai.com/v1", "gpt-6-luna", over_context)
+    # Control: a small prompt prices at its serialized bound.
+    bounds = providers.openai_cost_bounds(
+        "https://api.openai.com/v1", "gpt-6-luna",
+        [{"role": "user", "content": "hello"}])
+    assert bounds.max_prompt_tokens == 4259
+
 
 def test_openai_usage_cost_upper_bound_uses_actual_context_tier():
     messages = [{"role": "user", "content": "x" * 273_000}]
