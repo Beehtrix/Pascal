@@ -71,7 +71,10 @@ def _loads_spend_details(raw) -> dict:
     with well-formed JSON."""
     try:
         parsed = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
+        # RecursionError (#1245): json.loads on deeply-nested JSON
+        # raises it (a RuntimeError, not a ValueError) — same tolerant
+        # {} here so one pathological row cannot wedge spend reads.
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
