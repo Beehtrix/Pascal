@@ -468,6 +468,27 @@ def fetch_endpoints(base_url: str, model: str, api_key: str) -> list[dict]:
         return []
 
 
+def _discount_factor(pricing: dict) -> float | None:
+    """(1 - discount) multiplier for a live endpoint, #1005.
+
+    Absent discount = 1.0. A present discount must be finite and in
+    [0, 1) — a negative discount (markup) or >=1 would under-reserve,
+    so those pricing dicts are unusable (None). Booleans rejected.
+    """
+    if "discount" not in pricing or pricing.get("discount") is None:
+        return 1.0
+    raw = pricing["discount"]
+    if isinstance(raw, bool):
+        return None
+    try:
+        d = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(d) or d < 0 or d >= 1:
+        return None
+    return 1.0 - d
+
+
 def blended_rate(pricing: dict) -> float | None:
     """Equal-weight prompt/completion blend per token, or None if unusable.
 
@@ -482,7 +503,10 @@ def blended_rate(pricing: dict) -> float | None:
         return None
     if not (math.isfinite(p) and math.isfinite(c)):
         return None
-    blend = _PROMPT_WEIGHT * p + _COMPLETION_WEIGHT * c
+    factor = _discount_factor(pricing)
+    if factor is None:
+        return None
+    blend = _PROMPT_WEIGHT * p * factor + _COMPLETION_WEIGHT * c * factor
     return blend if math.isfinite(blend) else None
 
 
@@ -895,6 +919,21 @@ def provider_cost_bounds(
             or completion < 0
         ):
             raise UnpriceableRoute("eligible provider endpoint has invalid pricing")
+        # Apply live pricing.discount (#1005); out-of-range refuses
+        # rather than under-reserving on a markup.
+        _disc = pricing.get("discount")
+        if _disc is not None:
+            if isinstance(_disc, bool):
+                raise UnpriceableRoute("eligible provider endpoint has invalid pricing")
+            try:
+                _dv = Decimal(str(_disc))
+            except (InvalidOperation, ValueError, TypeError) as exc:
+                raise UnpriceableRoute(
+                    "eligible provider endpoint has invalid pricing") from exc
+            if not _dv.is_finite() or _dv < 0 or _dv >= 1:
+                raise UnpriceableRoute("eligible provider endpoint has invalid pricing")
+            prompt = prompt * (Decimal(1) - _dv)
+            completion = completion * (Decimal(1) - _dv)
         capacity = _usable_capacity(endpoint)
         if capacity is None:
             raise UnpriceableRoute(

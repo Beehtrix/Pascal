@@ -110,3 +110,20 @@ def test_write_prune_never_evicts_just_written_entry(tmp_path, monkeypatch):
 
     assert (tmp_path / "newkey.json").exists()
     assert cache.read("newkey") == "hello"
+
+
+def test_write_fsyncs_parent_directory_after_replace(tmp_path, monkeypatch):
+    """Regression #1003: the rename must be durable — parent dir fsynced."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    seen: list[object] = []
+    real_fsync = os.fsync
+
+    def spy(fd):
+        seen.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    cache.write("abc123", "hello")
+    # File fsync + directory fsync = at least 2 calls.
+    assert len(seen) >= 2
+    assert cache.read("abc123") == "hello"

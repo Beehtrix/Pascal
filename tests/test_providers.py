@@ -44,6 +44,35 @@ def clear_catalog_cache():
 
 # ── blended rate ──────────────────────────────────────────────────────
 
+
+def test_blended_rate_applies_pricing_discount():
+    """Regression #1005: Crusoe-shaped pricing with discount 0.2."""
+    pricing = {"prompt": "0.00000012", "completion": "0.0000004", "discount": 0.2}
+    assert providers.blended_rate(pricing) == pytest.approx(0.000000208)
+    # No discount keeps the undiscounted blend.
+    assert providers.blended_rate(
+        {"prompt": "0.00000012", "completion": "0.0000004"}) == pytest.approx(0.00000026)
+    # Markup / out-of-range / bool discounts are unusable, never under-reserve.
+    for bad in (-0.1, 1.0, True, "x"):
+        assert providers.blended_rate(
+            {"prompt": "0.00000012", "completion": "0.0000004", "discount": bad}) is None
+
+
+def test_cost_bounds_apply_pricing_discount(monkeypatch):
+    """Regression #1005: bounded rates are discounted; markup refuses."""
+    ep = _ep("Crusoe", "0.00000012", "0.0000004", context_length=4000,
+             max_prompt_tokens=3000, supported_parameters=["max_completion_tokens"])
+    ep["pricing"]["discount"] = 0.2
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [ep])
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Crusoe", "k")
+    assert bounds.prompt_rate == Decimal("0.000000096")
+    assert bounds.completion_rate == Decimal("0.00000032")
+    ep["pricing"]["discount"] = -0.1
+    with pytest.raises(providers.UnpriceableRoute):
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1", "m/x", "Crusoe", "k")
+
 def test_blended_rate_equal_weights():
     assert providers.blended_rate({"prompt": "0.0000002", "completion": "0.0000004"}) == 0.0000003
 
