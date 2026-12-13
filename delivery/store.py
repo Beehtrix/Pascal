@@ -150,7 +150,13 @@ def _normalize_detail_keys(details: dict) -> dict:
             return tuple(walk(item) for item in value)
         return value
 
-    return walk(details)
+    try:
+        return walk(details)
+    except RecursionError as exc:
+        # Deep nesting blew the walk's stack before _dumps_json
+        # could map it; surface the documented ValueError instead
+        # of leaking the raw RecursionError (#856 review).
+        raise ValueError("value is not JSON serializable") from exc
 # SQLite INTEGER is signed 64-bit; larger ints raise OverflowError
 # at bind time instead of the documented ValueError (#855).
 _SQLITE_INT64_MAX = 2**63 - 1

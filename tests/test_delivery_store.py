@@ -2125,6 +2125,35 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
             )
         row = illegal_store.spend_attempts(illegal_job.job_id)[0]
         assert row["state"] == "reserved"
+    # Deep nesting (#856 review): the normalize walk's own stack
+    # must fail as the documented ValueError, not a raw
+    # RecursionError, and leave the reservation intact. A
+    # temporarily tight recursion limit makes the depth-60
+    # fixture overflow the walk deterministically on any host
+    # stack (calibrated: limit 60 overflows; 80 does not).
+    import sys as _sys
+
+    deep: dict = {}
+    cursor = deep
+    for _ in range(60):
+        nxt: dict = {}
+        cursor["n"] = nxt
+        cursor = nxt
+    cursor[7] = "x"
+    deep_store = DeliveryStore(tmp_path / "deep.sqlite3")
+    deep_job = _enqueue(deep_store)
+    deep_store.set_review_budget(deep_job.job_id, "0.50")
+    assert deep_store.reserve_attempt(deep_job.job_id, "attempt-856-deep", "0.10") is True
+    old_limit = _sys.getrecursionlimit()
+    _sys.setrecursionlimit(60)
+    try:
+        with pytest.raises(ValueError):
+            deep_store.settle_attempt(
+                deep_job.job_id, "attempt-856-deep", "0.01", details=deep
+            )
+    finally:
+        _sys.setrecursionlimit(old_limit)
+    assert deep_store.spend_attempts(deep_job.job_id)[0]["state"] == "reserved"
 
 
 def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
