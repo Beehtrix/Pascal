@@ -761,9 +761,15 @@ def _run_fix_loop(args) -> int:
             return 1
         pr = build_pr_from_diff(diff, title=args.title, body=check_context)
         if not any(f["patch"] for f in pr["files"]):
-            # Keep the last review's findings: an empty final diff must
-            # not clobber them into a false-clean exit 0 (#80). On the
-            # first round comments is already [].
+            # Empty diff: keep the last review's findings (#80) — an
+            # empty final model round must not clobber them into a
+            # false-clean exit 0. BUT when at least one fix was
+            # applied (applied_total > 0), the retained findings are
+            # stale by construction: the fixes landed and there is
+            # nothing left to review (#997; e.g. a suggestion that
+            # reverts the tree to HEAD).
+            if applied_total > 0:
+                comments = []
             break
         try:
             if settings is None:

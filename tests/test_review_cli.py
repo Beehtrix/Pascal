@@ -806,7 +806,13 @@ def test_main_fix_rejects_staged_and_out_of_range_iterations(monkeypatch, tmp_pa
 
 
 def test_main_fix_final_empty_diff_keeps_prior_findings(monkeypatch, tmp_path, capsys):
-    """Regression #80: final empty diff must not discard prior findings."""
+    """Regression #80: findings must not be discarded when no fix
+    was applied. (#997 supersedes the applied-then-empty case: when
+    a suggestion WAS applied and the diff goes empty the tree
+    matches HEAD and retained findings are stale by construction —
+    see test_main_fix_applied_then_empty_diff_clears_stale_findings.)
+    Here the blocker carries no suggestion, nothing is applied, and
+    the prior findings still surface with --fail-on exit 1."""
     diffs = iter([SAMPLE_DIFF, ""])
     monkeypatch.chdir(tmp_path)
     (tmp_path / "src").mkdir(exist_ok=True)
@@ -814,13 +820,13 @@ def test_main_fix_final_empty_diff_keeps_prior_findings(monkeypatch, tmp_path, c
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: next(diffs))
     monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
     blocker = _comment(path="src/a.py", line=1, severity="blocker",
-                       title="still broken", suggestion="new")
+                       title="still broken")
     monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [blocker])
 
     assert cli.main(["--fix", "--fail-on", "major"]) == 1
     out = capsys.readouterr().out
     assert "still broken" in out
-    assert (tmp_path / "src" / "a.py").read_text() == "new\nkeep\n"
+    assert (tmp_path / "src" / "a.py").read_text() == "old\nkeep\n"
 
 
 def test_main_real_git_subprocess_default_runner(tmp_path):
@@ -977,3 +983,24 @@ def test_apply_suggestions_never_writes_through_hardlink():
         assert os.stat(target).st_ino != os.stat(outside).st_ino
         assert os.stat(target).st_mode & 0o777 == 0o640
         assert applied == [{"path": "hard.py", "line": 1, "title": "pwn"}]
+
+
+def test_main_fix_applied_then_empty_diff_clears_stale_findings(monkeypatch, tmp_path, capsys):
+    """Regression #997: when an applied fix reverts the tree to HEAD
+    (empty diff), retained findings are stale — they must not print
+    or drive --fail-on exit 1. The #80 retain-behavior (no fix
+    applied) is covered by test_main_fix_final_empty_diff_keeps_prior_findings."""
+    diffs = iter([SAMPLE_DIFF, ""])
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: next(diffs))
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
+    blocker = _comment(path="src/a.py", line=1, severity="blocker",
+                       title="Stale blocker", suggestion="new")
+    monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [blocker])
+
+    assert cli.main(["--fix", "--fail-on", "blocker"]) == 0
+    out = capsys.readouterr().out
+    assert "Stale blocker" not in out
+    assert (tmp_path / "src" / "a.py").read_text() == "new\nkeep\n"
