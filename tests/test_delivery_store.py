@@ -1451,3 +1451,40 @@ def test_corrupt_spend_details_do_not_wedge_spend_lifecycle(tmp_path, poison):
     ).fetchone()[0]
     conn.close()
     assert isinstance(_json.loads(raw), dict)
+
+
+def test_recent_jobs_comments_limit_caps_list_but_keeps_true_count(tmp_path):
+    """Regression #945: recent_jobs(comments_limit=N) caps the
+    returned list at parse time while comments_count stays the true
+    total; the default (None) still returns the full list."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
+        number=17, head_sha="a" * 40, installation_id=3, prompt_version="v15",
+    )
+    comments = [
+        {"path": "src/a.py", "line": i, "body": f"finding {i}"}
+        for i in range(15)
+    ]
+    store.save_review_result(job.job_id, "marker-1", {"comments": comments}, state="dry_run")
+
+    capped = store.recent_jobs(limit=1, comments_limit=10)
+    assert len(capped[0]["comments"]) == 10
+    assert capped[0]["comments"][0]["body"] == "finding 0"
+    assert capped[0]["comments_count"] == 15
+
+    full = store.recent_jobs(limit=1)
+    assert len(full[0]["comments"]) == 15
+    assert full[0]["comments_count"] == 15
+
+    zero = store.recent_jobs(limit=1, comments_limit=0)
+    assert zero[0]["comments"] == []
+    assert zero[0]["comments_count"] == 15
+
+    for bad in (-1, True, "10", 1.5):
+        try:
+            store.recent_jobs(limit=1, comments_limit=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"comments_limit={bad!r} accepted")

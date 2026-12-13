@@ -2541,10 +2541,25 @@ class DeliveryStore:
             ).fetchall()
         return {state: count for state, count in rows}
 
-    def recent_jobs(self, *, limit: int = 20) -> list[dict]:
-        """Newest jobs with their stored review comments, for history (#76)."""
+    def recent_jobs(
+        self, *, limit: int = 20, comments_limit: int | None = None
+    ) -> list[dict]:
+        """Newest jobs with their stored review comments, for history (#76).
+
+        comments_limit caps the returned comments list at parse time
+        (#945): the count is taken from the full parsed list first, so
+        comments_count stays the true total while only the capped
+        prefix is returned — the dashboard previously paid to build
+        every comment just to truncate to 10 in the handler.
+        """
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
+        if comments_limit is not None and (
+            isinstance(comments_limit, bool)
+            or not isinstance(comments_limit, int)
+            or comments_limit < 0
+        ):
+            raise ValueError("comments_limit must be a non-negative integer or None")
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT j.job_id, j.repo, j.number, j.head_sha, j.state, "
@@ -2558,6 +2573,7 @@ class DeliveryStore:
         jobs = []
         for row in rows:
             comments: list[dict] = []
+            comments_count = 0
             if row[10]:
                 try:
                     result = json.loads(row[10])
@@ -2565,13 +2581,19 @@ class DeliveryStore:
                     result = {}
                 raw = result.get("comments") if isinstance(result, dict) else None
                 if isinstance(raw, list):
-                    comments = [c for c in raw if isinstance(c, dict)]
+                    parsed = [c for c in raw if isinstance(c, dict)]
+                    total = len(parsed)
+                    comments = (
+                        parsed if comments_limit is None else parsed[:comments_limit]
+                    )
+                    comments_count = total
             jobs.append({
                 "job_id": row[0], "repo": row[1], "number": row[2],
                 "head_sha": row[3], "state": row[4],
                 "prompt_version": row[5], "pass_mode": row[6],
                 "attempt_count": row[7], "created_at": row[8],
-                "updated_at": row[9], "comments_count": len(comments),
+                "updated_at": row[9],
+                "comments_count": comments_count if row[10] else 0,
                 "comments": comments, "result_state": row[11],
             })
         return jobs
