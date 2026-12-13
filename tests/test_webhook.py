@@ -223,3 +223,19 @@ def test_comment_command_ignores_malformed_user_shapes(tmp_path):
         {"status": "command_queued"},
     )
     assert len(store.pending_commands()) == 1
+
+
+def test_non_bytes_body_is_invalid_body_400(tmp_path):
+    """Regression #952: the `isinstance(body, bytes)` guard is
+    load-bearing — deleting it escapes TypeError (str body into
+    hmac) instead of a clean 400 invalid_body. Non-bytes bodies must
+    return (400, invalid_body) before any parsing."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers = {
+        "X-GitHub-Event": "pull_request",
+        "X-GitHub-Delivery": "d",
+        "X-Hub-Signature-256": "sha256=" + "0" * 64,
+    }
+    for bad_body in ("not bytes", None, 123, {"a": 1}):
+        assert handle_webhook(headers, bad_body, SECRET, store) == (
+            400, {"status": "invalid_body"})
