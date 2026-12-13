@@ -68,9 +68,28 @@ class ExecutionResult:
         return "\n".join(parts)
 
 
+_DEFAULT_PATH = "/usr/bin:/bin"
+
+
+def _safe_path(raw: str | None) -> str:
+    """PATH for the check child: absolute segments only (#879).
+
+    A verbatim worker PATH with an empty or `.`/relative segment
+    makes execvp search the ephemeral workspace — populated with
+    PR-fetched files — so a bare-name check command (`make`,
+    `pytest`) can be shadowed by a PR-planted executable of the
+    same name in the workspace root, fabricating verification
+    evidence. Drop empty/relative segments; when nothing survives
+    (or PATH is unset), pin the sane absolute default."""
+    segments = [
+        seg for seg in (raw or "").split(os.pathsep) if seg.startswith("/")
+    ]
+    return os.pathsep.join(segments) if segments else _DEFAULT_PATH
+
+
 def _scrubbed_env(workspace: Path) -> dict[str, str]:
     return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": _safe_path(os.environ.get("PATH")),
         "HOME": str(workspace),
         "LANG": "C.UTF-8",
     }
