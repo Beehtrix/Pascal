@@ -142,6 +142,16 @@ def test_run_check_stdin_is_devnull(tmp_path):
     assert result.timed_out is False
 
 
+def test_evidence_text_spawn_failure_says_could_not_run(tmp_path):
+    """Regression #974: spawn failure must say "could not run", not exit None."""
+    result = run_check(["/definitely/not/a/real/binary-xyz"], workspace=tmp_path)
+    assert result.error
+    ev = result.evidence_text()
+    assert "could not run" in ev
+    assert result.error in ev
+    assert "exit None" not in ev
+
+
 def test_run_check_spawn_failure_is_result_not_raise(tmp_path):
     result = run_check(["/definitely/not/a/real/binary-xyz"], workspace=tmp_path)
     assert result.returncode is None

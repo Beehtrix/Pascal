@@ -45,6 +45,13 @@ logger = logging.getLogger(__name__)
 # extends a claim beyond max(4 * lease_seconds, this) total (#67 review).
 _MAX_TOTAL_LEASE_S = 3600.0
 _DEFAULT_LEASE_S = 1800.0
+# #977: sane magnitude ceilings for the spend/token guardrails.
+# 1e308-ish budget: far above any plausible per-review cap, far below
+# Decimal overflow magnitudes like 1e999 that silently never bind.
+_MAX_SANE_BUDGET_USD = Decimal("1e308")
+# 2**31 completion tokens: above every provider-advertised limit,
+# below absurd 10^20 values that poison reserve math.
+_MAX_SANE_COMPLETION_TOKENS = 2**31
 # Repo-context fetch caps (best-effort; the prompt truncates context lines
 # anyway, these bound the GitHub API work and prompt payload size).
 _CONTEXT_MAX_FILES = 20
@@ -367,6 +374,7 @@ class DeliveryWorker:
             isinstance(max_completion_tokens, bool)
             or not isinstance(max_completion_tokens, int)
             or max_completion_tokens <= 0
+            or max_completion_tokens > _MAX_SANE_COMPLETION_TOKENS
         ):
             raise ValueError("max_completion_tokens must be a positive integer")
         if not isinstance(dry_run, bool):
@@ -405,7 +413,9 @@ class DeliveryWorker:
             budget = Decimal(str(budget_usd))
         except (InvalidOperation, TypeError, ValueError) as exc:
             raise ValueError("budget_usd must be a finite positive amount") from exc
-        if not budget.is_finite() or budget <= 0:
+        if not budget.is_finite() or budget <= 0 or budget >= _MAX_SANE_BUDGET_USD:
+            # #977: Decimal accepts 1e999 as finite — bound magnitude
+            # so the per-review spend cap cannot be silently absurd.
             raise ValueError("budget_usd must be a finite positive amount")
         return budget
 
@@ -515,7 +525,6 @@ class DeliveryWorker:
             self._record_heartbeat(worker_id, time.time())
             if time.monotonic() < next_renewal:
                 continue
-            next_renewal = time.monotonic() + interval
             if time.monotonic() >= deadline:
                 logger.warning(
                     "lease renewal giving up for job %s after max lease age; "
@@ -529,6 +538,10 @@ class DeliveryWorker:
                     lease_seconds=self.lease_seconds,
                 )
             except Exception as exc:  # noqa: BLE001 — retry next tick
+                # Retry on the next heartbeat slice, not a full
+                # interval later (#979): two transient failures must
+                # not guarantee lease loss at default settings.
+                next_renewal = time.monotonic() + slice_s
                 consecutive_failures += 1
                 if consecutive_failures >= 3:
                     # Persistent (not transient) failure: the lease will
@@ -545,6 +558,7 @@ class DeliveryWorker:
                     )
                 continue
             consecutive_failures = 0
+            next_renewal = time.monotonic() + interval
             if not renewed:
                 logger.warning("lease renewal lost for job %s", claim.job_id)
                 return
@@ -1868,6 +1882,8 @@ def main() -> int:
         # not a boot traceback.
         budget_usd = DeliveryWorker._validate_budget(budget)
         max_tokens = int(max_tokens)
+        if max_tokens <= 0 or max_tokens > _MAX_SANE_COMPLETION_TOKENS:
+            raise ValueError("max_completion_tokens must be a positive integer")
         settings = Settings.from_env()
     except (ValueError, TypeError) as exc:
         raise SystemExit(str(exc)) from exc

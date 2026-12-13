@@ -324,6 +324,23 @@ def test_corrupt_cache_entry_is_treated_as_a_miss(tmp_path, monkeypatch):
     assert cache.read(KEY) is None
 
 
+@pytest.mark.parametrize("bad_data", [[], "x", 42, None, True])
+def test_status_of_non_dict_data_returns_none(bad_data):
+    """Regression #975: non-dict data wrapper must not crash the poller."""
+    assert batch._status_of(200, {"data": bad_data}) is None
+    assert batch._batch_of({"data": bad_data}) == {"data": bad_data}  # falls back to outer body
+
+
+def test_call_polls_through_non_dict_data_wrapper(tmp_path, monkeypatch):
+    """Regression #975: a 200 with {"data": []} polls, never AttributeError."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [_submitted("b-975"), (200, {"data": []}),
+                                  _completed(KEY)])
+    out = batch.call(OR, "k", "m/x:batch", KEY, {"messages": []}, wait_s=30)
+    assert out == "batch-answer"
+    assert len(fake.calls) == 3
+
+
 def test_existing_claim_is_adopted_never_resubmitted(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _claim_file(tmp_path, KEY, "b-9")
@@ -331,6 +348,22 @@ def test_existing_claim_is_adopted_never_resubmitted(tmp_path, monkeypatch):
     out = batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert out == "adopted"
     assert all(c[0] == "GET" for c in fake.calls)   # zero POSTs — adopted
+
+
+def test_cross_pin_claim_is_not_adopted(tmp_path, monkeypatch):
+    """Regression #983: second caller pinned elsewhere must not adopt."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [_open("completed")])
+    # Claim owned by Anthropic pin; caller pinned to OpenAI.
+    owner = batch._owner_identity(OR, ["Anthropic"])
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{KEY}.json").write_text(json.dumps(
+        {"custom_id": KEY, "batch_id": "b-9", "created_at": 0, "owner": owner}))
+    with pytest.raises(batch.BatchError, match="cross-pin|belongs to"):
+        batch.call(base_url=OR, api_key="k", model="m/x:batch", custom_id=KEY,
+                   request_body={"messages": []}, provider_only=["OpenAI"], wait_s=1)
+    assert fake.calls == []  # never polled/submitted under wrong pin
 
 
 def test_unresolved_claim_never_resubmits(tmp_path, monkeypatch):
@@ -532,7 +565,7 @@ def test_record_failure_after_submit_preserves_batch_id(tmp_path, monkeypatch, c
     monkeypatch.chdir(tmp_path)
     _install(monkeypatch, [_submitted("batch_123")])
 
-    def boom(key, batch_id):
+    def boom(key, batch_id, owner=""):
         raise OSError("disk full")
 
     monkeypatch.setattr(batch, "_record", boom)
