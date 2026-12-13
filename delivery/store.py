@@ -177,7 +177,16 @@ def _normalize_detail_keys(details: dict) -> dict:
             # replay carrying a tuple value then compares equal to
             # the stored row instead of raising
             # SpendSettlementConflict (#856 review).
-            return [walk(item) for item in value]
+            # Memoised like dict/list (#1249): a shared tuple (DAG)
+            # must expand once, not 2**depth, and a list->tuple->list
+            # cycle must survive to _dumps_json as a cycle.
+            seen_tuple = memo.get(id(value))
+            if seen_tuple is not None:
+                return seen_tuple
+            out_tuple: list = []
+            memo[id(value)] = out_tuple
+            out_tuple.extend(walk(item) for item in value)
+            return out_tuple
         return value
 
     try:
