@@ -4,6 +4,8 @@ import json
 import sys
 import urllib.error
 
+import pytest
+
 from delivery.gitlab import GitLabClient, handle_gitlab_webhook
 from delivery.store import DeliveryStore
 
