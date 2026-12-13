@@ -3218,3 +3218,18 @@ def test_attestation_invalid_with_outstanding_reservation(tmp_path):
     assert store.spend_state(job.job_id)["reserved_usd"] == "0.001"
     assert store.spend_state(job.job_id)["blocked"] is False
     assert worker._attestation(claim)["valid"] is False
+
+
+def test_valid_spend_attempt_rejects_invalid_attestation():
+    """#922: the attestation_valid conjunct refuses attempts whose own
+    details say attestation is invalid (or missing / truthy-non-True),
+    even when every other field is valid."""
+    from delivery.worker import _valid_spend_attempt
+
+    assert _valid_spend_attempt(_valid_attempt_details()) is True
+    assert _valid_spend_attempt(
+        _valid_attempt_details(attestation_valid=False)) is False
+    assert _valid_spend_attempt(
+        _valid_attempt_details(attestation_valid=1)) is False
+    assert _valid_spend_attempt(
+        _valid_attempt_details(attestation_valid=None)) is False
