@@ -745,6 +745,54 @@ def test_list_review_comments_normalizes_nonstring_bodies(tmp_path):
     ]
     assert all(isinstance(c["body"], str) for c in out)
 
+def test_installation_token_refuses_missing_token_in_response(tmp_path, monkeypatch):
+    """Regression #955: the mint-response token guard is load-bearing —
+    deleting it cached None as a valid token (returns (None,
+    (None, expiry))). A token-less/expiry-less mint response must
+    raise ValueError and cache nothing."""
+    path, _ = _key_file(tmp_path)
+    clock = {"now": 1_800_000_000}
+    monkeypatch.setattr(github.time, "time", lambda: clock["now"])
+    future_expiry = datetime.fromtimestamp(clock["now"] + 3600, timezone.utc).isoformat()
+
+    bodies = [
+        {"expires_at": future_expiry},                                  # token missing
+        {"token": "", "expires_at": future_expiry},                    # token empty
+        {"token": 123, "expires_at": future_expiry},                   # token non-str
+        {"token": "installation-token"},                               # expiry missing
+        {"token": "installation-token", "expires_at": 123},            # expiry non-str
+    ]
+    for body in bodies:
+        app = GitHubApp(app_id="12345", private_key_path=path)
+        app._opener = type("FakeOpener", (), {
+            "open": lambda self, request, timeout, _body=body: _Response(_body),
+        })()
+        with pytest.raises(ValueError, match="token"):
+            app.installation_token(3)
+        assert 3 not in app._tokens  # nothing cached
+
+
+
+def test_create_status_rejects_missing_or_empty_context(tmp_path, monkeypatch):
+    """Regression #959: create_status requires a non-empty string
+    context — deleting the guard posted {"context": "", ...} to the
+    statuses API. Empty/non-string contexts must raise ValueError
+    pre-flight and post nothing."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(payload)
+        return {"id": 1}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    for bad_context in ("", None, 123):
+        with pytest.raises(ValueError, match="context is required"):
+            app.create_status(
+                "o/r", "a" * 40, 3, "success", "d", context=bad_context)
+    assert calls == []  # nothing was posted
+
 
 def test_create_review_rejects_events_outside_comment_approve(tmp_path, monkeypatch):
     """Regression #958: create_review only posts COMMENT/APPROVE —

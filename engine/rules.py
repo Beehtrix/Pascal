@@ -426,11 +426,9 @@ def rules_for_files(rules: list[Rule], files: list[dict]) -> list[Rule]:
     100-glob alternation. Selection and order are unchanged:
     output follows the input rule order.
     """
-    paths = [
-        f.get("filename") or f.get("path")
-        for f in files
-        if isinstance(f.get("filename") or f.get("path"), str)
-    ]
+    from .gate import file_path_key  # local: rules stays importable standalone
+
+    paths = [p for p in (file_path_key(f) for f in files) if p is not None]
     normcased = list(dict.fromkeys(os.path.normcase(p) for p in paths))
     # Partition scoped rules by a character every match must have:
     # the required prefix's first char, else the required suffix's
