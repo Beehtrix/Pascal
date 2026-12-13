@@ -289,3 +289,41 @@ def test_expert_agreement_passes_unattributed_comments_through():
 
     plain = _c(line=10, title="plain")
     assert filter_expert_agreement([plain], min_experts=2) == [plain]
+
+
+def test_non_string_filename_does_not_shadow_valid_path():
+    """Regression #1040 (gate twin of #867): a truthy non-string
+    `filename` must not shadow a valid string `path` — the old
+    `file.get("filename") or file.get("path")` selected the int,
+    failed the isinstance guard, and rejected every comment on the
+    file as file_not_changed."""
+    comment = _c(path="a.py", line=1, title="survives")
+    patch = "@@ -0,0 +1 @@\n+x\n"
+
+    kept, rejected = filter_added_line_comments(
+        [comment], [{"filename": 123, "path": "a.py", "patch": patch}])
+    assert kept == [comment]
+    assert rejected == []
+
+    # String filename still wins; empty filename still falls through.
+    kept, _ = filter_added_line_comments(
+        [comment], [{"filename": "a.py", "patch": patch}])
+    assert kept == [comment]
+    kept, _ = filter_added_line_comments(
+        [comment], [{"filename": "", "path": "a.py", "patch": patch}])
+    assert kept == [comment]
+    # No usable string path at all -> still rejected, not a crash.
+    kept, rejected = filter_added_line_comments(
+        [comment], [{"filename": 123, "path": 456, "patch": patch}])
+    assert kept == []
+    assert rejected and rejected[0]["reason"] == "file_not_changed"
+
+
+def test_rules_for_files_non_string_filename_falls_back_to_path():
+    """Twin site (#867): rules_for_files uses the same guard, so a
+    path-scoped rule still applies when `filename` is a non-string."""
+    from engine.rules import Rule, rules_for_files
+
+    rule = Rule(source="r.md", text="be careful", paths=("a.py",))
+    files = [{"filename": 123, "path": "a.py"}]
+    assert rules_for_files([rule], files) == [rule]

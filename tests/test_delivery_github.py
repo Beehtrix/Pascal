@@ -767,6 +767,27 @@ def test_get_file_contents_rejects_non_base64_encoding_with_valid_b64(tmp_path, 
     assert app.get_file_contents("owner/repo", "src/a.py", "a" * 40, 3) is None
 
 
+def test_create_status_rejects_missing_or_empty_context(tmp_path, monkeypatch):
+    """Regression #959: create_status requires a non-empty string
+    context — deleting the guard posted {"context": "", ...} to the
+    statuses API. Empty/non-string contexts must raise ValueError
+    pre-flight and post nothing."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(payload)
+        return {"id": 1}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    for bad_context in ("", None, 123):
+        with pytest.raises(ValueError, match="context is required"):
+            app.create_status(
+                "o/r", "a" * 40, 3, "success", "d", context=bad_context)
+    assert calls == []  # nothing was posted
+
+
 def test_create_review_rejects_events_outside_comment_approve(tmp_path, monkeypatch):
     """Regression #958: create_review only posts COMMENT/APPROVE —
     deleting the allowlist posted REQUEST_CHANGES and returned its
