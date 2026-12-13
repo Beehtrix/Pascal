@@ -39,7 +39,7 @@ def _env_positive_int(name: str, default: int) -> int:
 def cache_dir() -> Path:
     # expanduser (#583): REVIEW_CACHE_DIR=~/... must not create a
     # literal ./~/ cache in the cwd.
-    return Path(os.environ.get("REVIEW_CACHE_DIR") or "data/cache").expanduser()
+    return Path((os.environ.get("REVIEW_CACHE_DIR") or "").strip() or "data/cache").expanduser()
 
 
 def max_cache_files() -> int:
@@ -83,15 +83,17 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
 
 
 def cache_key(model: str, prompt_version: str, reasoning: str | None,
-              messages: list[dict], route: str = "") -> str:
+              messages: list[dict], route: str = "", pin: str = "") -> str:
     # ``route`` (#982) distinguishes routes that would send different
-    # request kwargs for the same model+messages (base_url/provider and
-    # the resulting temperature/reasoning encoding). Empty route hashes
-    # exactly as legacy callers did, preserving existing entries.
+    # request kwargs; ``pin`` (#981) is the resolved provider slug.
+    # Both empty hashes exactly as legacy callers did, preserving
+    # existing entries for default callers/tests.
     payload = json.dumps(messages, sort_keys=True)
     seed = f"{model}::{prompt_version}::{reasoning}::{payload}"
     if route:
         seed = f"{seed}::{route}"
+    if pin:
+        seed = f"{seed}::pin={pin}"
     return hashlib.sha1(seed.encode()).hexdigest()
 
 
