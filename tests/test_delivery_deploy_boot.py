@@ -50,10 +50,13 @@ def test_create_server_padded_secret_matches_stripped_hmac(tmp_path):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        body = _json.dumps({"action": "opened", "pull_request": {
-            "number": 1, "title": "x", "html_url": "https://example.invalid/1",
-            "head": {"sha": "abc"}, "base": {"ref": "main"},
-            "user": {"login": "octocat"}}}).encode()
+        body = _json.dumps({
+            "action": "opened",
+            "installation": {"id": 3},
+            "repository": {"full_name": "owner/repo"},
+            "pull_request": {"number": 17, "draft": False,
+                             "head": {"sha": "a" * 40}},
+        }).encode()
         sig = "sha256=" + _hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
         conn = _hc.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
         conn.request("POST", "/github/webhook", body=body, headers={
