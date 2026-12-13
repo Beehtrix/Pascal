@@ -223,3 +223,21 @@ def test_comment_command_ignores_malformed_user_shapes(tmp_path):
         {"status": "command_queued"},
     )
     assert len(store.pending_commands()) == 1
+
+
+def test_pull_request_store_error_returns_503_queue_unavailable(tmp_path, monkeypatch):
+    """Regression #953: the `except sqlite3.Error -> 503 queue_unavailable`
+    branch on the PR path is load-bearing — deleting it lets the store
+    error escape the handler (GitHub then sees a dropped connection
+    instead of a retryable 503)."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    def boom(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "enqueue_review", boom)
+    headers, raw = _request(_payload())
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        503, {"status": "queue_unavailable"})
