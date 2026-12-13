@@ -15,15 +15,18 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root runtime user: server+worker parse untrusted webhook payloads
-# and PR diffs, so they must not run as root (#58).
+# and PR diffs, so they must not run as root (#58). The code tree stays
+# root-owned (above); data/ is the runtime user's only writable tree.
 RUN groupadd --system pascal \
     && useradd --system --gid pascal --uid 10001 --home-dir /app pascal
 
 # Copy only the runtime tree (never COPY . . — untracked local artifacts
-# must not ship in the image); owned by the runtime user.
-COPY --chown=pascal:pascal engine/ engine/
-COPY --chown=pascal:pascal delivery/ delivery/
-COPY --chown=pascal:pascal scripts/ scripts/
+# must not ship in the image); root-owned, read-only for the runtime
+# user (#988) so verify-exec'd PR code cannot overwrite the entrypoint
+# or engine and persist across restart. Only data/ is pascal-owned.
+COPY engine/ engine/
+COPY delivery/ delivery/
+COPY scripts/ scripts/
 
 # data dir for the SQLite ledger (REVIEW_DELIVERY_DB) and response cache
 RUN mkdir -p data && chown pascal:pascal data

@@ -105,6 +105,22 @@ def test_review_metrics_since_excludes_future_jobs(tmp_path):
     assert metrics["total_jobs"] == 2
 
 
+def test_csv_rows_neutralize_formula_injection():
+    """Regression #989: leading =,+,-,@ must be prefixed with '."""
+    metrics = {"repos": [{"repo": "=2+2", "jobs": 1, "completed": 0,
+                          "posted_reviews": 0, "findings_total": 0,
+                          "findings_by_severity": {"blocker": 0, "major": 0, "minor": 0, "nit": 0, "unknown": 0},
+                          "cost_usd": "0"},
+                         {"repo": " =evil", "jobs": 1, "completed": 0,
+                          "posted_reviews": 0, "findings_total": 0,
+                          "findings_by_severity": {"blocker": 0, "major": 0, "minor": 0, "nit": 0, "unknown": 0},
+                          "cost_usd": "0"}]}
+    rows = report_mod._csv_rows(metrics)
+    assert rows[0]["repo"].startswith("'")
+    assert rows[1]["repo"].startswith("'")
+
+
+
 def test_review_metrics_since_filter(tmp_path):
     db_path = _seed(tmp_path)
     store = DeliveryStore(db_path, read_only=True)
