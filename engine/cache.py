@@ -114,6 +114,19 @@ def write(key: str, content: str) -> None:
             temp_file.flush()
             os.fsync(temp_file.fileno())
         os.replace(temp_path, cache_file)
+        # fsync parent dir so the rename itself is durable (#1003),
+        # mirroring delivery/server.py (#754); best-effort after commit.
+        try:
+            dir_fd = os.open(directory, os.O_RDONLY)
+        except OSError:
+            pass
+        else:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(dir_fd)
         try:
             _prune_cache_dir(directory, max_cache_files(), max_cache_age_s(), keep=cache_file)
         except Exception:  # noqa: BLE001 — pruning must never break a write
