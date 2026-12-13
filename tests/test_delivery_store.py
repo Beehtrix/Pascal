@@ -2071,6 +2071,61 @@ def test_settle_attempt_nested_int_key_details_normalize_recursively(tmp_path):
         case.settle_attempt(
             job2.job_id, "attempt-856c", "0.10", details={"v": circular}
         )
+    # Key restriction (#856 review): only JSON's own key forms
+    # (str/int/float/bool/None) coerce to their stored forms;
+    # illegal key types (tuple/Decimal/frozenset) take the
+    # documented ValueError and leave the reservation intact,
+    # instead of stringifying to garbage like "(1, 2)".
+    restricted = DeliveryStore(tmp_path / "restricted.sqlite3")
+    job3 = _enqueue(restricted)
+    restricted.set_review_budget(job3.job_id, "99.00")
+    legal = [
+        ({"m": {None: "x"}}, {"m": {"null": "x"}}),
+        ({"m": {True: "x", False: "y"}}, {"m": {"false": "y", "true": "x"}}),
+        ({"m": {1.5: "x", "b": 2}}, {"m": {"1.5": "x", "b": 2}}),
+    ]
+    for index, (details, stored_details) in enumerate(legal):
+        attempt = f"attempt-856-legal-{index}"
+        # Settle each legal shape so no reserved row blocks the next
+        # reserve; the replay-False leg runs inside settle_attempt's
+        # own row. (Leaving one reserved would wedge later reserves
+        # with UnresolvedSpendAttempt, per reserve_attempt's guard.)
+        assert restricted.reserve_attempt(job3.job_id, attempt, "0.40") is True
+        assert restricted.settle_attempt(
+            job3.job_id, attempt, "0.01", details=details
+        ) is True
+        assert restricted.settle_attempt(
+            job3.job_id, attempt, "0.01", details=details
+        ) is False
+        rows = [
+            a
+            for a in restricted.spend_attempts(job3.job_id)
+            if a["attempt_id"] == attempt
+        ][0]
+        assert rows["details"] == stored_details
+    illegal = [
+        {"m": {(1, 2): "x"}},
+        {"m": {Decimal("1.5"): "x"}},
+        {"m": {frozenset({1}): "x"}},
+        {"a": [{"b": {(9,): "z"}}]},
+        {(1, 2): "x"},
+    ]
+    for index, details in enumerate(illegal):
+        attempt = f"attempt-856-illegal-{index}"
+        # Fresh store per illegal shape: the failed settle leaves
+        # the row reserved, which would block later reserves on
+        # the same job (UnresolvedSpendAttempt guard).
+        illegal_store = DeliveryStore(tmp_path / f"illegal{index}.sqlite3")
+        illegal_job = _enqueue(illegal_store)
+        illegal_store.set_review_budget(illegal_job.job_id, "0.50")
+        assert illegal_store.reserve_attempt(illegal_job.job_id, attempt, "0.10") is True
+        with pytest.raises(ValueError):
+            illegal_store.settle_attempt(
+                illegal_job.job_id, attempt, "0.01", details=details
+            )
+        row = illegal_store.spend_attempts(illegal_job.job_id)[0]
+        assert row["state"] == "reserved"
+
 
 def test_unhashable_enum_params_and_decimal_lease_take_value_error(tmp_path):
     """#853: `x not in {...}` hashes x, so unhashable enum values raised

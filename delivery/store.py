@@ -108,6 +108,26 @@ def _normalize_detail_keys(details: dict) -> dict:
     instead of recursing forever."""
     memo: dict[int, object] = {}
 
+    def json_key(key):
+        # Restrict coercion to the key forms JSON itself accepts
+        # (str/int/float/bool/None, #856 review): int -> "7",
+        # float -> "1.5", bool -> "true"/"false", None -> "null",
+        # matching what _dumps_json would store. Any other key
+        # type is left untouched so _dumps_json rejects it as the
+        # documented ValueError instead of silently stringifying
+        # garbage shapes like (1, 2) -> "(1, 2)" or Decimal -> "1.5".
+        if isinstance(key, str):
+            return key
+        if isinstance(key, bool):
+            return "true" if key else "false"
+        if key is None:
+            return "null"
+        if isinstance(key, int):
+            return str(key)
+        if isinstance(key, float):
+            return json.dumps(key)
+        return key
+
     def walk(value):
         if isinstance(value, dict):
             seen = memo.get(id(value))
@@ -116,7 +136,7 @@ def _normalize_detail_keys(details: dict) -> dict:
             out: dict = {}
             memo[id(value)] = out
             for key, item in value.items():
-                out[key if isinstance(key, str) else str(key)] = walk(item)
+                out[json_key(key)] = walk(item)
             return out
         if isinstance(value, list):
             seen_list = memo.get(id(value))
