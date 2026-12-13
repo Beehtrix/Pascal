@@ -44,6 +44,40 @@ _KEYWORD_RE = re.compile(
 # not swept into the previous keyword's list as a continuation.
 _NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORECASE)
 
+# Markdown code constructs (#1039): a keyword+#N inside a code span,
+# fenced block, or blank-line-preceded indented block is documentation,
+# not a closing reference GitHub would honor. Stripped before the
+# keyword scan (same treatment #276 gave the @pascal command parser), so
+# documentation text can neither trigger phantom issue fetches nor crowd
+# real references out of the MAX_LINKED_ISSUES cap. Order matters:
+# fenced blocks first (a fence inside a span cannot desynchronize the
+# span pass), then indented blocks, then inline spans.
+_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+_INDENTED_BLOCK_RE = re.compile(r"\n\n(?:[ \t]+[^\n]*\n?)+")
+_INLINE_SPAN_RE = re.compile(r"`[^`\n]*`")
+
+
+def _strip_code_constructs(text: str) -> str:
+    """Blank out Markdown code spans/blocks before keyword matching.
+
+    Fenced blocks (```...```) first, then blank-line-preceded indented
+    blocks (4+ spaces/tab after a blank line), then inline `spans`. Each
+    construct is replaced by a single space so neighbouring prose can
+    never fuse into a new keyword. Unterminated/pathological input
+    degrades to scanning the (partially) stripped text — never raises.
+    """
+    try:
+        text = _FENCED_BLOCK_RE.sub(" ", text)
+        # An unterminated fence runs to end-of-text in Markdown: blank
+        # the tail so a stray opening ``` cannot leak code-scoped refs.
+        if "```" in text:
+            text = text.split("```", 1)[0]
+        text = _INDENTED_BLOCK_RE.sub(" ", text)
+        text = _INLINE_SPAN_RE.sub(" ", text)
+    except Exception:  # noqa: BLE001 — best-effort sanitize, scan raw on failure
+        return text
+    return text
+
 
 def parse_linked_issue_numbers(text: str) -> list[int]:
     """Issue numbers referenced by Closes/Fixes/Refs-style keywords.
@@ -55,6 +89,7 @@ def parse_linked_issue_numbers(text: str) -> list[int]:
     """
     if not isinstance(text, str) or not text:
         return []
+    text = _strip_code_constructs(text)
     numbers: list[int] = []
     seen: set[int] = set()
     for keyword in _KEYWORD_RE.finditer(text):

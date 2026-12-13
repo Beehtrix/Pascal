@@ -171,6 +171,8 @@ def test_fetch_linked_issues_validates_and_dedupes_numbers():
     out = fetch_linked_issues(Gh(), "o/r", [True, 1.0, 2, 2, 0, -3, "3", 3], 1)
     assert [e["number"] for e in out] == [2, 3]
     assert sorted(calls) == [2, 3]
+
+
 def test_parse_linked_issue_numbers_huge_ref_never_raises():
     """Regression #1238: a >4300-digit reference raised ValueError
     from int() (Python's int-string limit), escaping the worker's
@@ -181,3 +183,28 @@ def test_parse_linked_issue_numbers_huge_ref_never_raises():
     assert parse_linked_issue_numbers("Closes #" + "9" * 5000) == []
     assert parse_linked_issue_numbers("Closes #12") == [12]
     assert parse_linked_issue_numbers("Closes #12, fixes #" + "9" * 5000) == [12]
+def test_parse_linked_issue_numbers_ignores_code_spans_fences_and_indented_blocks():
+    """Regression #1039: `Closes #N` documented inside a code span, a
+    fenced block, or a blank-line-preceded indented block is not a real
+    closing reference — it must not trigger phantom fetches or crowd
+    real references out of the cap."""
+    # Issue repros.
+    assert parse_linked_issue_numbers("Use e.g. `Closes #123` in your PR body") == []
+    assert parse_linked_issue_numbers("```text\nCloses #42\n```") == []
+    assert parse_linked_issue_numbers(
+        "Commit message template:\n\n    Closes #ISSUE_NUMBER\n\nand `Fixes #7` inline."
+    ) == []
+    # Probe matrix.
+    assert parse_linked_issue_numbers(
+        "Example commit message:\n\n    Fixes #42 and closes #43\n") == []
+    assert parse_linked_issue_numbers(
+        "Badges section README excerpt:\n```\nCloses #99\n```") == []
+    # Regression contract: plain prose (and a prose ref beside a code
+    # span) still parses, exactly once for a shared number.
+    assert parse_linked_issue_numbers("Closes #5") == [5]
+    assert parse_linked_issue_numbers("fixes #1, resolves #2") == [1, 2]
+    assert parse_linked_issue_numbers("Closes #5 and `Fixes #7` inline") == [5]
+    assert parse_linked_issue_numbers("Closes #5 [`Fixes #5`]") == [5]
+    # Pathological input degrades gracefully, never raises.
+    assert parse_linked_issue_numbers("Closes #3 and ```\nFixes #9") == [3]
+    assert parse_linked_issue_numbers("Closes #3 ` stray Fixes #9") == [3, 9]
