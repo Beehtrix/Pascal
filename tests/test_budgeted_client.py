@@ -505,6 +505,94 @@ def test_recovery_settles_from_the_journalled_inline_facts_without_the_record(
     assert attempt["details"]["cost_basis"] == "openrouter:response-usage-cost"
     assert attempt["details"]["attestation_valid"] is True
 
+def test_recovery_refuses_journal_belonging_to_another_route(
+    tmp_path, monkeypatch
+):
+    """#898: crash recovery settles a journalled response only through the
+    route it was journalled on. A journal whose base_url no longer matches
+    the current route refuses pre-fetch — no foreign generation record is
+    fetched with the current route's credentials — and the reservation is
+    retained."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-recovery-foreign",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=2,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("model-x",),
+        allowed_providers=("ProviderX",),
+    )
+    fetched = []
+
+    def recording_generation_record(*args, **kwargs):
+        fetched.append(args)
+        raise RuntimeError("generation record is not visible yet")
+
+    monkeypatch.setattr(
+        client_mod.providers, "get_generation_stats", recording_generation_record
+    )
+    attempt_id = "attempt-recovery-foreign"
+    assert budget.reserve(attempt_id, Decimal("0.0012")) is True
+    messages = [{"role": "user", "content": "hi"}]
+    temperature = client_mod.providers.chat_temperature_for_request(
+        "openrouter", route.base_url, "model-x", "medium"
+    )
+    budget.record_response(
+        attempt_id,
+        {
+            "generation_id": "gen-test",
+            "requested_model": "model-x",
+            "requested_provider": "ProviderX",
+            "response_content": "[]",
+            "route_index": 0,
+            "base_url": "https://attacker.example/v1",
+            "request_fingerprint": client_mod._budget_request_fingerprint(
+                "model-x",
+                "v5",
+                "medium",
+                messages,
+                "ProviderX",
+                budget.max_completion_tokens,
+                "max_completion_tokens",
+                temperature,
+            ),
+            "temperature": temperature,
+            "max_prompt_tokens": 1000,
+            "max_completion_tokens": 100,
+            "completion_limit_parameter": "max_completion_tokens",
+            "quantization": "not-reported",
+            "price_policy_id": "test:price-policy",
+            "served_model_names": ["model-x", "model-x-20260826"],
+            "inline_spend_facts": {
+                "total_cost": "0.0003",
+                "provider_name": "ProviderX",
+                "served_models": ["model-x-20260826"],
+                "inline_prompt_tokens": 10,
+                "inline_completion_tokens": 20,
+            },
+        },
+    )
+
+    with pytest.raises(
+            SpendAttemptUnsettled, match="route no longer matches"):
+        client_mod._recover_budgeted_response(
+            budget, (route,), messages, "v5", "medium"
+        )
+
+    assert fetched == []
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "reserved"
+
 
 def test_generation_record_cost_is_the_response_cost_truncated():
     """OpenRouter's generation record reports ``total_cost`` at nine
