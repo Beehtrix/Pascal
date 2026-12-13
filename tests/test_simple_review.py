@@ -30,6 +30,23 @@ def test_main_settings_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     assert "REVIEW_TIMEOUT_S must be a number" in err
 
 
+def test_main_review_failure_is_clean_error(tmp_path, monkeypatch, capsys):
+    """Regression #1046: engine/transport failures from review_pr exit 1
+    with a clean stderr line, never a raw traceback (mirrors #93)."""
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+
+    def boom(pr, settings):
+        raise ConnectionError("endpoint refused")
+
+    monkeypatch.setattr(simple_review, "review_pr", boom)
+    assert simple_review.main([str(pr_file)]) == 1
+    err = capsys.readouterr().err
+    assert "Error reviewing PR" in err
+    assert "endpoint refused" in err
+    assert "Traceback" not in err
+
+
 def test_main_none_falls_back_to_sys_argv(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["prog"])
     assert simple_review.main(None) == 2
