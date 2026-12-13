@@ -995,7 +995,9 @@ def test_main_fix_applied_then_empty_diff_clears_stale_findings(monkeypatch, tmp
     (tmp_path / "src").mkdir(exist_ok=True)
     (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
     monkeypatch.setattr(cli, "fetch_diff", lambda **kw: next(diffs))
-    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
+    def _from_env(cls, **kw):
+        return object()
+    monkeypatch.setattr(Settings, "from_env", classmethod(_from_env))
     blocker = _comment(path="src/a.py", line=1, severity="blocker",
                        title="Stale blocker", suggestion="new")
     monkeypatch.setattr(cli, "review_pr", lambda pr, settings: [blocker])
