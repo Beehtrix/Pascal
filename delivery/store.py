@@ -322,6 +322,12 @@ class DeliveryStore:
                     row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")
                 }
                 if "source_kind" not in command_columns:
+                    # Column-order note (#972): ALTER appends source_kind
+                    # at the end, while fresh _SCHEMA places it before
+                    # created_at. Order is NOT part of the schema contract
+                    # — every query uses explicit column lists — so the
+                    # two paths intentionally never converge. Do not add
+                    # positional (SELECT *) reads against this table.
                     conn.execute(
                         "ALTER TABLE pascal_commands ADD COLUMN source_kind TEXT"
                     )
