@@ -806,3 +806,21 @@ def test_security_md_lists_sdk_chat_completions_post():
     security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
     assert "chat.completions.create" in security
     assert "configured route endpoint" in " ".join(security.split())
+
+
+def test_ci_smoke_healthz_curls_bypass_proxy():
+    """Regression #882: both CI docker-smoke probes curled
+    http://127.0.0.1:8765/healthz without --noproxy; on a proxied
+    (e.g. self-hosted) runner http_proxy reroutes the loopback probe
+    and the job goes red against a healthy container. Every curl to
+    the loopback healthz in the CI workflow must carry
+    --noproxy "127.0.0.1", mirroring delivery/entrypoint.sh and the
+    Dockerfile HEALTHCHECK (#701/#531 twins)."""
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    curls = [
+        line.strip() for line in ci.splitlines()
+        if "curl" in line and "127.0.0.1" in line and "healthz" in line
+    ]
+    assert curls, "expected at least one CI smoke healthz curl"
+    for line in curls:
+        assert '--noproxy "127.0.0.1"' in line, line
