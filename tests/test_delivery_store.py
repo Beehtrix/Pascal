@@ -1542,6 +1542,35 @@ def test_begin_review_post_rejects_wrong_marker(tmp_path):
     assert store.get_review_result(job.job_id)["state"] == "posting"
 
 
+def test_mark_review_posted_refuses_blocked_and_dry_run(tmp_path):
+    """#917: mark_review_posted's state allowlist refuses states
+    other than ready/posting — a blocked or dry_run result can
+    never be marked posted (fabricating a live review id)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    # blocked: ready -> blocked, then mark-posted refuses.
+    blocked_job = _enqueue(store, delivery_id="blocked-1", number=21)
+    store.save_review_result(blocked_job.job_id, "marker-b", {"comments": []})
+    assert store.block_review_result(blocked_job.job_id, "marker-b", "why") is True
+    with pytest.raises(SpendSettlementConflict, match="cannot be marked posted"):
+        store.mark_review_posted(blocked_job.job_id, "marker-b", 42)
+    assert store.get_review_result(blocked_job.job_id)["state"] == "blocked"
+
+    # dry_run: saved directly in dry_run state, mark-posted refuses.
+    dry_job = _enqueue(store, delivery_id="dry-2", number=22)
+    store.save_review_result(dry_job.job_id, "marker-d", {"comments": []},
+                             state="dry_run")
+    with pytest.raises(SpendSettlementConflict, match="cannot be marked posted"):
+        store.mark_review_posted(dry_job.job_id, "marker-d", 42)
+    assert store.get_review_result(dry_job.job_id)["state"] == "dry_run"
+
+    # Control: ready marks posted.
+    ready_job = _enqueue(store, delivery_id="ready-2", number=23)
+    store.save_review_result(ready_job.job_id, "marker-r", {"comments": []})
+    assert store.mark_review_posted(ready_job.job_id, "marker-r", 42) is True
+    assert store.get_review_result(ready_job.job_id)["state"] == "posted"
+
+
 def test_reserve_attempt_refused_under_closed_spend_cap(tmp_path):
     """#911: reserve_attempt re-checks the bound shared cap at
     reserve time — closing the cap after binding refuses new
