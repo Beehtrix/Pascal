@@ -68,6 +68,20 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     A running worker/server picks the change up on restart (settings are
     resolved at process start) — callers surface that honestly.
     """
+    # #889: the model is interpolated verbatim into REVIEW_MODEL=<model>.
+    # A model carrying a line terminator/control char, whitespace, or a
+    # quote would split into extra physical .env lines on reload — and
+    # the first-wins loader means an injected line placed before the
+    # real key (e.g. REVIEW_API_KEY) hijacks it on restart. Refuse such
+    # values at the writer, before touching the file.
+    if (
+        not isinstance(model, str)
+        or not model
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model)
+        or '"' in model
+        or "'" in model
+    ):
+        raise ValueError("model must be a single token without whitespace or quotes")
     path = Path(env_path)
     raw_pieces = (
         path.read_bytes().decode("utf-8").splitlines(keepends=True)
