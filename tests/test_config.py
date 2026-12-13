@@ -833,3 +833,56 @@ def test_readme_prerequisites_list_all_required_permissions():
         "**Webhooks: Active**",
     ):
         assert permission in prereq, permission
+
+
+def test_from_env_strips_whitespace_only_and_padded_review_base_url(
+    tmp_path, monkeypatch
+):
+    """Regression #878: REVIEW_BASE_URL whitespace-only became a
+    literal "   " explicit route and a padded one kept its trailing
+    space, because from_env read it with `or None` only. Both now
+    strip at the read site: whitespace-only -> no explicit route
+    (default chain), padded -> trimmed URL, and the padded keyed
+    route still matches the explicit base URL."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+
+    monkeypatch.setenv("REVIEW_BASE_URL", "   ")
+    s = Settings.from_env()
+    assert s.routes[0].provider == "openrouter"
+    assert s.base_url == "https://openrouter.ai/api/v1"
+
+    monkeypatch.setenv("REVIEW_BASE_URL", " https://openrouter.ai/api/v1 ")
+    s = Settings.from_env()
+    assert s.base_url == "https://openrouter.ai/api/v1"
+    assert len(s.routes) == 1
+    assert s.routes[0].provider == "explicit"
+    assert s.routes[0].base_url == "https://openrouter.ai/api/v1"
+
+
+def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):
+    """Regression #878: a padded cloud REVIEW_MODEL pin was refused
+    by exact-match lookup (`model in _models_of(s)` on the
+    unstripped value) while the hatch path stripped and accepted
+    the same padded model. Both read sites now strip, so a padded
+    valid pin promotes its route exactly like the clean pin, and a
+    whitespace-only REVIEW_MODEL falls back to the default chain
+    instead of a literal " " route."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+
+    clean = Settings.from_env(model="z-ai/glm-5.3-flash")
+    monkeypatch.setenv("REVIEW_MODEL", "  z-ai/glm-5.3-flash  ")
+    padded = Settings.from_env()
+    assert [(r.provider, r.model) for r in padded.routes] == [
+        (r.provider, r.model) for r in clean.routes
+    ]
+    assert padded.model == "z-ai/glm-5.3-flash"
+
+    monkeypatch.setenv("REVIEW_MODEL", "  ")
+    s = Settings.from_env()
+    assert s.routes[0].provider == "openrouter"
+    assert s.model == "meta/muse-ember-1.1:free"
