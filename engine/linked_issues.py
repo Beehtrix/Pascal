@@ -66,6 +66,12 @@ def parse_linked_issue_numbers(text: str) -> list[int]:
             # cannot be mistaken for either #12 or #123.
             if not digits.isascii():
                 continue
+            # Cap the run before int() (#1238): GitHub issue numbers
+            # are far smaller than 10 digits, and a >4300-digit run
+            # raises ValueError from Python's int-string limit,
+            # escaping the worker's best-effort context entirely.
+            if len(digits) > 10:
+                continue
             number = int(digits)
             if number > 0 and number not in seen:
                 seen.add(number)
