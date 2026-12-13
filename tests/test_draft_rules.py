@@ -81,9 +81,8 @@ def test_finding_clusters_parse_multiline_titles(tmp_path):
         repo="owner/repo", min_occurrences=2)
     assert len(clusters) == 1
     assert clusters[0]["occurrences"] == 2
-    # Title captured across the newline up to the closing **
-    assert "expanding" not in clusters[0]["title"]  # sanity: no crash/garbage
-    assert clusters[0]["title"]
+    # Greedy category: ] inside category must not pollute title (#991 review)
+    assert clusters[0]["title"] == "Title\nspanning lines"
 
 
 def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):

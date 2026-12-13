@@ -2304,7 +2304,7 @@ class DeliveryStore:
         if repo is not None:
             self._validate_command(repo)
         title_re = re.compile(
-            r"^\*\*\[(blocker|major|minor|nit)/.*?\](.*?)\*\*", re.DOTALL
+            r"^\*\*\[(blocker|major|minor|nit)/.*\](.*?)\*\*", re.DOTALL
         )
         with closing(self._connect()) as conn:
             rows = conn.execute(
