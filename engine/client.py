@@ -740,15 +740,25 @@ def _budget_request_fingerprint(
     temperature: int | None,
     pass_mode: str = "single",
 ) -> str:
-    request = {
-        "cache_key": cache.cache_key(model, prompt_version, reasoning, messages),
-        "provider": provider,
-        "max_completion_tokens": max_completion_tokens,
-        "limit_parameter": limit_parameter,
-        "temperature": temperature,
-        "pass_mode": pass_mode,
-    }
-    encoded = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+    try:
+        request = {
+            "cache_key": cache.cache_key(model, prompt_version, reasoning, messages),
+            "provider": provider,
+            "max_completion_tokens": max_completion_tokens,
+            "limit_parameter": limit_parameter,
+            "temperature": temperature,
+            "pass_mode": pass_mode,
+        }
+    except cache.UnkeyableMessages as exc:
+        raise providers.UnpriceableRoute(
+            f"request is not fingerprintable: {exc}") from exc
+    try:
+        encoded = json.dumps(request, sort_keys=True, separators=(",", ":")).encode()
+    except (TypeError, ValueError, RecursionError) as exc:
+        # Fail closed (#1243): the fingerprint is the write-ahead
+        # identity — never fabricate one for unserializable input.
+        raise providers.UnpriceableRoute(
+            f"request is not fingerprintable: {exc}") from exc
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -1534,12 +1544,18 @@ def chat(
                             route, member, settings, messages, None)
                     except Exception:  # noqa: BLE001 — catalog: unpinned
                         member_pin = ""
-                hit = cache.read(cache.cache_key(
-                    member, prompt_version, settings.reasoning,
-                    messages,
-                    route=_route_cache_identity(
-                        route, member, settings.reasoning),
-                    pin=member_pin))
+                try:
+                    hit = cache.read(cache.cache_key(
+                        member, prompt_version, settings.reasoning,
+                        messages,
+                        route=_route_cache_identity(
+                            route, member, settings.reasoning),
+                        pin=member_pin))
+                except cache.UnkeyableMessages:
+                    # Hostile messages (#1243): unkeyable input is a
+                    # cache miss, never a chat()-killing crash — the
+                    # send path's own guards refuse the route instead.
+                    hit = None
                 if hit is not None:
                     return hit
         try:
@@ -1585,10 +1601,13 @@ def chat(
         if budget is None:
             write_pin = sweep_pin or _pin_slug(route, model, settings,
                                                messages, slug)
-        cache.write(cache.cache_key(model, prompt_version,
-                                    settings.reasoning, messages,
-                                    route=_route_cache_identity(
-                                        route, model, settings.reasoning),
-                                    pin=write_pin), content)
+        try:
+            cache.write(cache.cache_key(model, prompt_version,
+                                        settings.reasoning, messages,
+                                        route=_route_cache_identity(
+                                            route, model, settings.reasoning),
+                                        pin=write_pin), content)
+        except cache.UnkeyableMessages:
+            pass  # unkeyable messages simply never cache (#1243)
         return content
     raise last_err if last_err else RuntimeError("no routes configured")
