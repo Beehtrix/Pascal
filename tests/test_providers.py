@@ -901,6 +901,45 @@ def test_cost_bound_requires_an_advertised_output_limit_parameter(monkeypatch):
         )
 
 
+def test_cost_bound_refuses_endpoint_without_supported_parameter_list(monkeypatch):
+    """#902: an eligible endpoint whose supported_parameters is missing or
+    not a list of strings has no sound completion-limit list —
+    provider_cost_bounds refuses it as UnpriceableRoute instead of
+    crashing on set(supported) and escaping the route fallback loop."""
+    def endpoint_with(supported):
+        endpoint = _ep(
+            "Pinned", "0.000001", "0.000002", context_length=4000,
+            supported_parameters=supported)
+        if supported is _MISSING:
+            del endpoint["supported_parameters"]
+        return endpoint
+
+    class _Missing:
+        pass
+
+    _MISSING = _Missing()
+    for supported in (_MISSING, None, "max_completion_tokens",
+                      ("max_completion_tokens",), [5],
+                      ["max_completion_tokens", None]):
+        monkeypatch.setattr(
+            providers, "fetch_endpoints",
+            lambda *a, e=endpoint_with(supported): [e])
+        with pytest.raises(
+                providers.UnpriceableRoute,
+                match="no supported-parameter list"):
+            providers._catalog_cache.clear()
+            providers.provider_cost_bounds(
+                "https://openrouter.ai/api/v1", "m/x", "Pinned", "k")
+    # Control: a proper list prices and names its limit parameter.
+    monkeypatch.setattr(
+        providers, "fetch_endpoints",
+        lambda *a: [endpoint_with(["max_completion_tokens"])])
+    providers._catalog_cache.clear()
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k")
+    assert bounds.completion_limit_parameter == "max_completion_tokens"
+
+
 def test_cost_bound_uses_a_supported_token_limit_alias(monkeypatch):
     endpoint = _ep(
         "Pinned",
