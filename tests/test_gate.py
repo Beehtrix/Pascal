@@ -327,3 +327,16 @@ def test_rules_for_files_non_string_filename_falls_back_to_path():
     rule = Rule(source="r.md", text="be careful", paths=("a.py",))
     files = [{"filename": 123, "path": "a.py"}]
     assert rules_for_files([rule], files) == [rule]
+
+
+def test_apply_gate_rejects_non_int_max_comments():
+    """#936: a non-int max_comments is a ValueError, not a raw TypeError
+    from slicing later in the cap."""
+    import pytest
+
+    for bad in ("3", 2.5):
+        with pytest.raises(ValueError, match="positive integer or None"):
+            apply_gate([], min_confidence=0.5, allow_nits=False, max_comments=bad)
+    # Valid controls still work.
+    assert apply_gate([], min_confidence=0.5, allow_nits=False, max_comments=1) == []
+    assert apply_gate([], min_confidence=0.5, allow_nits=False) == []
