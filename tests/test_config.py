@@ -68,6 +68,24 @@ def test_load_dotenv_skips_empty_key_lines(tmp_path, monkeypatch):
     assert "" not in os.environ
 
 
+def test_load_dotenv_only_strips_matched_quote_pair(tmp_path, monkeypatch):
+    """Regression #984: partially-quoted values must not lose inner quotes."""
+    monkeypatch.chdir(tmp_path)
+    for var in ("PROBE_A", "PROBE_B", "PROBE_C", "PROBE_D"):
+        monkeypatch.delenv(var, raising=False)
+    (tmp_path / ".env").write_text(
+        'PROBE_A="pytest -k \'slow\'"\n'
+        "PROBE_B=pytest -k \"slow\"\n"
+        'PROBE_C=""x""\n'
+        "PROBE_D='pytest -k slow'\n"
+    )
+    load_dotenv()
+    assert os.environ["PROBE_A"] == "pytest -k 'slow'"
+    assert os.environ["PROBE_B"] == 'pytest -k "slow"'
+    assert os.environ["PROBE_C"] == '"x"'
+    assert os.environ["PROBE_D"] == "pytest -k slow"
+
+
 def test_load_dotenv_directory_path_is_noop(tmp_path, monkeypatch):
     """Regression #451: a directory passed by mistake no-ops like a
     missing file instead of raising IsADirectoryError on read."""
