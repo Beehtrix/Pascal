@@ -1506,3 +1506,29 @@ def test_finish_rejects_non_terminal_state(tmp_path):
     # and the job is not reclaimable afterwards.
     assert store.finish(queued.job_id, claim.lease_token, now=120, state="blocked") is True
     assert store.claim_next(worker_id="worker-b", now=200, lease_seconds=10) is None
+
+
+def test_release_attempt_refuses_settled_attempt(tmp_path):
+    """#909: release_attempt only works on an unresolved reservation —
+    releasing a settled attempt refuses instead of erasing its
+    charge to not_sent/$0 (a billed charge wiped by a late proof)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-1", "0.20") is True
+    store.record_attempt_response(
+        job.job_id, "attempt-1",
+        {"generation_id": "g1", "response_content": "[]"})
+    assert store.settle_attempt(
+        job.job_id, "attempt-1", "0.20", details={"model": "m"}) is True
+    assert store.spend_state(job.job_id)["charged_usd"] == "0.20"
+
+    with pytest.raises(SpendSettlementConflict,
+                       match="only an unresolved reservation"):
+        store.release_attempt(job.job_id, "attempt-1", proof="never sent")
+    assert store.spend_state(job.job_id)["charged_usd"] == "0.20"
+    assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
+
+    # Control: releasing a still-reserved attempt works.
+    assert store.reserve_attempt(job.job_id, "attempt-2", "0.10") is True
+    assert store.release_attempt(job.job_id, "attempt-2", proof="never sent") is True
