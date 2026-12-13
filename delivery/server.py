@@ -144,9 +144,10 @@ def _dashboard_status(store: DeliveryStore, settings) -> dict:
                 "models": list(route.models),
                 "allowed_providers": list(route.allowed_providers),
             })
-    recent = []
-    for job in store.recent_jobs(limit=10):
-        recent.append({k: v for k, v in job.items() if k != "comments"})
+    # "recent" stays as an empty list for payload-shape compatibility
+    # (#1043): the dashboard renders History solely from /api/history,
+    # and computing recent_jobs(limit=10) here ran the full scan+parse
+    # a second time per page load for data no client read.
     return {
         "jobs": store.job_state_counts(),
         **store.worker_liveness(),
@@ -155,7 +156,7 @@ def _dashboard_status(store: DeliveryStore, settings) -> dict:
         "prompt_version": settings.prompt_version if settings else None,
         "min_confidence": settings.min_confidence if settings else None,
         "allow_nits": settings.allow_nits if settings else None,
-        "recent": recent,
+        "recent": [],
     }
 
 
