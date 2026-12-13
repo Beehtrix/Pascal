@@ -763,3 +763,40 @@ def test_gitlab_webhook_non_dict_body_is_invalid_payload_not_ignored(tmp_path):
     assert handle_gitlab_webhook(headers, body, "secret", store) == (
         202, {"status": "ignored"},
     )
+
+
+def test_create_status_rejects_unhashable_state_with_value_error():
+    """Regression #871: `state not in state_map` hashed the key,
+    so a list/dict state raised TypeError: unhashable instead of
+    the function's own ValueError; the GitHub twin uses tuple
+    membership and raises ValueError for every shape. Every
+    malformed state (unhashable, wrong type, wrong case) now
+    raises the one ValueError, and nothing is posted.
+    (Mutation-verified: restoring dict membership re-raises
+    TypeError on the unhashable cases.)"""
+    import pytest
+
+    seen = []
+
+    def record(request):
+        seen.append(json.loads(request.data))
+        return {}
+
+    client = _client([("/statuses/", record)])
+    bad_states = (
+        ["success"], {"s": 1}, 123, None, True, "SUCCESS", b"success", "",
+        1.5,
+    )
+    for bad in bad_states:
+        with pytest.raises(
+            ValueError, match="status state must be pending, success, error, or failure"
+        ):
+            client.create_status("g/p", "a" * 40, 1, bad, "d")
+    assert seen == []  # nothing was posted
+    # Controls: every valid state still posts with the mapped value.
+    for state, mapped in (
+        ("pending", "pending"), ("success", "success"),
+        ("failure", "failed"), ("error", "failed"),
+    ):
+        client.create_status("g/p", "a" * 40, 1, state, "d")
+        assert seen[-1]["state"] == mapped

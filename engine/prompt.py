@@ -440,7 +440,10 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
     numbers with string title/body survive, capped per issue, even
     though the fetcher already caps them. [] when absent.
     """
-    if not linked_issues:
+    # Container guard (#868): a truthy non-iterable (123, True)
+    # must degrade to [] like absent input, never raise TypeError
+    # out of the prompt builders.
+    if not isinstance(linked_issues, (list, tuple)):
         return []
     payload = []
     for issue in linked_issues:
@@ -480,7 +483,10 @@ def _memory_payload(memory: list | None) -> list[dict]:
     string path/title (capped), and non-negative int counts survive.
     These entries calibrate the model; the precision gate is unchanged.
     """
-    if not memory:
+    # Container guard (#868): a truthy non-iterable (123, True)
+    # must degrade to [] like absent input, never raise TypeError
+    # out of the prompt builders.
+    if not isinstance(memory, (list, tuple)):
         return []
     payload = []
     for entry in memory:
@@ -541,7 +547,10 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
     upstream. Contracts are fetched at the base SHA by the worker —
     never from the PR head and never from the network.
     """
-    if not contracts:
+    # Container guard (#868): a truthy non-iterable (123, True)
+    # must degrade to [] like absent input, never raise TypeError
+    # out of the prompt builders.
+    if not isinstance(contracts, (list, tuple)):
         return []
     payload = []
     remaining = MAX_CONTRACTS_TOTAL_CHARS

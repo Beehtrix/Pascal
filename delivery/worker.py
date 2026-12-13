@@ -159,6 +159,19 @@ def _valid_spend_attempt(attempt: dict) -> bool:
     )
 
 
+def _finite_or_none(value):
+    """JSON-encodable copy of a copied spend-detail field (#873).
+
+    Non-finite floats (inf/nan from a legacy details_json row that
+    json.loads still accepts) sanitize to None so the attestation
+    dict handed to save_review_result(allow_nan=False) can never
+    crash the encoder; every other value passes through verbatim,
+    keeping valid attestations byte-identical."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _retry_after_seconds(error: HTTPError, now: float) -> float:
     headers = error.headers
     retry_after = headers.get("Retry-After") if headers is not None else None
@@ -1621,14 +1634,18 @@ class DeliveryWorker:
         details = raw_details if isinstance(raw_details, dict) else {}
         return {
             "valid": valid,
-            "model": details.get("model"),
-            "provider": details.get("provider"),
-            "quantization": details.get("quantization") or "unknown",
-            "prompt_tokens": details.get("prompt_tokens"),
-            "completion_tokens": details.get("completion_tokens"),
-            "max_prompt_tokens": details.get("max_prompt_tokens"),
-            "max_completion_tokens": details.get("max_completion_tokens"),
-            "completion_limit_parameter": details.get("completion_limit_parameter"),
+            "model": _finite_or_none(details.get("model")),
+            "provider": _finite_or_none(details.get("provider")),
+            "quantization": _finite_or_none(details.get("quantization")) or "unknown",
+            "prompt_tokens": _finite_or_none(details.get("prompt_tokens")),
+            "completion_tokens": _finite_or_none(details.get("completion_tokens")),
+            "max_prompt_tokens": _finite_or_none(details.get("max_prompt_tokens")),
+            "max_completion_tokens": _finite_or_none(
+                details.get("max_completion_tokens")
+            ),
+            "completion_limit_parameter": _finite_or_none(
+                details.get("completion_limit_parameter")
+            ),
             "cost_usd": spend["charged_usd"],
             "budget_usd": spend["limit_usd"],
             "attempts": [
@@ -1636,16 +1653,18 @@ class DeliveryWorker:
                     "attempt_id": item["attempt_id"],
                     "reserved_usd": item["reserved_usd"],
                     "actual_usd": item["actual_usd"],
-                    "generation_id": d.get("generation_id"),
-                    "model": d.get("model"),
-                    "provider": d.get("provider"),
-                    "quantization": d.get("quantization") or "unknown",
-                    "prompt_tokens": d.get("prompt_tokens"),
-                    "completion_tokens": d.get("completion_tokens"),
-                    "max_prompt_tokens": d.get("max_prompt_tokens"),
-                    "max_completion_tokens": d.get("max_completion_tokens"),
-                    "completion_limit_parameter": d.get(
-                        "completion_limit_parameter"
+                    "generation_id": _finite_or_none(d.get("generation_id")),
+                    "model": _finite_or_none(d.get("model")),
+                    "provider": _finite_or_none(d.get("provider")),
+                    "quantization": _finite_or_none(d.get("quantization")) or "unknown",
+                    "prompt_tokens": _finite_or_none(d.get("prompt_tokens")),
+                    "completion_tokens": _finite_or_none(d.get("completion_tokens")),
+                    "max_prompt_tokens": _finite_or_none(d.get("max_prompt_tokens")),
+                    "max_completion_tokens": _finite_or_none(
+                        d.get("max_completion_tokens")
+                    ),
+                    "completion_limit_parameter": _finite_or_none(
+                        d.get("completion_limit_parameter")
                     ),
                 }
                 for item in settled
