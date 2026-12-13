@@ -88,6 +88,25 @@ def test_review_metrics_aggregates(tmp_path):
     assert [d["jobs"] for d in metrics["daily"]] == [1, 2]
 
 
+def test_review_metrics_since_excludes_future_jobs(tmp_path):
+    """Regression #990: --since-days window must end at now."""
+    db_path = _seed(tmp_path)
+    store = DeliveryStore(db_path, read_only=True)
+    future = store  # seed a future-dated posted job via API
+    w = DeliveryStore(db_path)
+    job = w.enqueue_review(
+        delivery_id="future-1", payload_sha256="f" * 64, repo="owner/repo",
+        number=99, head_sha="f" * 40, installation_id=3, prompt_version="v15",
+        received_at=time.time() + 365 * DAY,
+    )
+    w.save_review_result(job.job_id, "mf", {"comments": [
+        {"path": "a.py", "line": 1, "body": "**[minor/style] Future**"}]}, state="ready")
+    w.mark_review_posted(job.job_id, "mf", 42)
+    metrics = DeliveryStore(db_path, read_only=True).review_metrics(since=time.time() - 10 * DAY)
+    # 2 seeded recent jobs only; future job excluded.
+    assert metrics["total_jobs"] == 2
+
+
 def test_review_metrics_since_filter(tmp_path):
     db_path = _seed(tmp_path)
     store = DeliveryStore(db_path, read_only=True)
