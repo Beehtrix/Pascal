@@ -74,8 +74,18 @@ _server_exited() {
 # same bounded grace+KILL escalation (#1000).
 case "${TERM_GRACE_S:-10}" in
     ''|*[!0-9]*) TERM_GRACE_S=10 ;;
+    ?????*) TERM_GRACE_S=10 ;;
     *) TERM_GRACE_S="${TERM_GRACE_S:-10}" ;;
 esac
+# Magnitude bound (#851): all-digit values passed the case above at any
+# size — moderate-huge made _reap's [ -lt ] loop effectively unbounded
+# (teardown hang: the exact #588 harm); overflow-huge made test error
+# rc=2, exiting the loop immediately and zeroing the grace. A grace
+# over 3600s is never legitimate here, so clamp anything above it to
+# the default rather than trusting the typo.
+if [ "$TERM_GRACE_S" -gt 3600 ]; then
+    TERM_GRACE_S=10
+fi
 _reap() {
     # _reap PID — TERM, bounded grace (zombie counts as exited), KILL, reap.
     kill "$1" 2>/dev/null || true
