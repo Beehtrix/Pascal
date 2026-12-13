@@ -265,6 +265,23 @@ _FETCH_TIMEOUT_S = 30.0
 MAX_FETCH_BYTES = 4 * 1024 * 1024
 
 
+def _validate_deadline(value, name: str) -> float:
+    """Fail fast on a timeout that cannot bound anything (#862).
+
+    NaN voids every ``>=``/``>`` comparison downstream (the
+    deadline never fires — reads/polls run unbounded past the
+    promised hard bound), inf does the same, and a negative
+    value is a nonsense deadline. Non-numeric values (str,
+    bool, None where a number is required) raise TypeError
+    instead of a raw comparison error mid-loop."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number of seconds")
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(f"{name} must be finite and non-negative")
+    return result
+
+
 def read_bounded(response, *, cap: int = MAX_FETCH_BYTES,
                  timeout_s: float | None = None) -> bytes:
     """Read at most `cap`+1 bytes; raise ValueError on overflow (#146).
@@ -282,6 +299,8 @@ def read_bounded(response, *, cap: int = MAX_FETCH_BYTES,
     worker review — indefinitely. Past the deadline raises
     TimeoutError so each caller's existing degrade path fires.
     """
+    if timeout_s is not None:
+        timeout_s = _validate_deadline(timeout_s, "timeout_s")
     deadline = None if timeout_s is None else time.monotonic() + timeout_s
     chunks: list[bytes] = []
     total = 0
@@ -1269,6 +1288,7 @@ def get_generation_stats(
         r"gen-[0-9A-Za-z-]+", generation_id
     ):
         raise ValueError("invalid OpenRouter generation id")
+    wait_s = _validate_deadline(wait_s, "wait_s")
     query = urlencode({"id": generation_id})
     waited = 0.0
     last_404: urllib.error.HTTPError | None = None

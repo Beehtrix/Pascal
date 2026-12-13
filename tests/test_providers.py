@@ -1746,6 +1746,70 @@ def test_provider_cost_bounds_rejects_string_allowed_providers():
             )
 
 
+def test_get_generation_stats_rejects_bad_wait_s_before_polling(monkeypatch):
+    """Regression #862: wait_s=NaN made the poll bound never
+    fire (unbounded polling); wait_s="10" raised a raw
+    TypeError mid-loop after the first open. Both now fail fast
+    at entry — ValueError for non-finite/negative, TypeError
+    for non-numeric — before any HTTP open. wait_s=0 still
+    reads exactly once (control).
+    (Mutation-verified: dropping the validation re-opens the
+    unbounded poll / mid-loop TypeError.)"""
+    import math
+
+    opens = []
+
+    class FakeOpener:
+        def open(self, request, timeout=None):
+            opens.append(request)
+            raise urllib.error.HTTPError(
+                request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: FakeOpener())
+    for bad in (math.nan, math.inf, -1.0):
+        with pytest.raises(ValueError):
+            providers.get_generation_stats(
+                "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=bad)
+    for bad in ("10", True, None):
+        with pytest.raises(TypeError):
+            providers.get_generation_stats(
+                "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=bad)
+    assert opens == []  # validation precedes any I/O
+    # Control: wait_s=0 reads exactly once, then surfaces the 404.
+    with pytest.raises(urllib.error.HTTPError):
+        providers.get_generation_stats(
+            "https://openrouter.ai/api/v1", "k", "gen-abc", wait_s=0)
+    assert len(opens) == 1
+
+
+def test_read_bounded_rejects_non_finite_or_negative_timeout():
+    """Regression #862: timeout_s=NaN made the deadline
+    comparison never fire (reads past the promised hard bound);
+    inf voids it the same way; a negative timeout is a nonsense
+    deadline. All raise ValueError at entry, before any read,
+    and a string/bool timeout raises TypeError. Valid timeouts
+    still read (control). (Mutation-verified: dropping the
+    validation re-reads past a NaN deadline.)"""
+    import math
+
+    for bad in (math.nan, math.inf, -math.inf, -1.0):
+        resp = _FakeResp(b"x" * 10)
+        with pytest.raises(ValueError):
+            providers.read_bounded(resp, timeout_s=bad)
+        assert resp._offset == 0  # nothing read
+    for bad in ("10", True, object()):
+        with pytest.raises(TypeError):
+            providers.read_bounded(_FakeResp(b"x"), timeout_s=bad)
+    # Controls: finite timeout and None still read to completion.
+    assert providers.read_bounded(_FakeResp(b"abc"), timeout_s=5.0) == b"abc"
+    assert providers.read_bounded(_FakeResp(b"abc"), timeout_s=None) == b"abc"
+    # timeout_s=0 means the deadline is already expired: any
+    # bytes read past it raise TimeoutError (existing semantics).
+    with pytest.raises(TimeoutError):
+        providers.read_bounded(_FakeResp(b"abc"), timeout_s=0)
+
+
 def test_canonical_model_slug_returns_stripped_slug(monkeypatch):
     """Regression #863: canonical_model_slug returned a
     whitespace-padded canonical slug verbatim, so a clean
