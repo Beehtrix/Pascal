@@ -233,9 +233,13 @@ def test_comment_event_ignores_missing_or_nondict_comment(tmp_path):
     store = DeliveryStore(tmp_path / "q.db")
     base = _comment_payload()
     variants = []
-    no_comment = dict(base); del no_comment["comment"]; variants.append(no_comment)
+    no_comment = dict(base)
+    del no_comment["comment"]
+    variants.append(no_comment)
     for bad in (None, "text", 123, ["x"]):
-        v = dict(base); v["comment"] = bad; variants.append(v)
+        v = dict(base)
+        v["comment"] = bad
+        variants.append(v)
     for payload in variants:
         headers, raw = _request(payload, event="issue_comment")
         assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
