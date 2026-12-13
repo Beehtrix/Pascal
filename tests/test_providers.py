@@ -1504,3 +1504,24 @@ def test_maximum_charge_rejects_non_positive_tokens():
             bounds.maximum_charge(bad)
     # Control: a positive int prices.
     assert bounds.maximum_charge(500) == Decimal("2.000000")
+
+
+def test_upper_charge_rejects_out_of_bounds_usage():
+    """#905: upper_charge's bounds guard refuses usage outside the
+    priced route (over max_prompt_tokens, negative, bool, or non-int
+    tokens) instead of pricing it."""
+    from engine.providers import ProviderCostBounds
+
+    bounds = ProviderCostBounds(
+        Decimal("0.001"), Decimal("0.002"), 1000,
+        price_policy_id="test:p", quantization="not-reported")
+    for prompt_tokens, completion_tokens in (
+        (2000, 10), (1001, 0), (-1, 0), (0, -1),
+        (True, 0), (0, True), (2.5, 0), (0, 2.5),
+        ("100", 0), (0, "100"), (None, 0), (0, None),
+    ):
+        with pytest.raises(ValueError, match="outside the priced route bounds"):
+            bounds.upper_charge(prompt_tokens, completion_tokens)
+    # Controls: in-bounds usage prices at the route rates.
+    assert bounds.upper_charge(1000, 10) == Decimal("1.020000")
+    assert bounds.upper_charge(0, 0) == Decimal("0.000000")
