@@ -148,10 +148,9 @@ else
     _reap "$SERVER_PID"
     echo "delivery worker exited mid-run (exit $CHILD_RC); exiting" >&2
 fi
-# A SIGTERM/SIGINT shutdown (our trap) is a clean stop; map only those
-# signal exits (143/130) back to 0 so orchestrators see a graceful
-# container exit — crash signals keep their code.
-if [ "$CHILD_RC" -eq 130 ] || [ "$CHILD_RC" -eq 143 ]; then
-    exit 0
-fi
+# No 143/130->0 mapping here (#999): genuine entrypoint shutdowns
+# never reach this branch (the _shutdown trap exits 0 directly), so a
+# 143/130 here can only be a signal delivered to the child alone —
+# the same event the pre-health branch calls a failure. Masking it
+# as a graceful exit 0 would stop restart=on-failure supervisors.
 exit "$CHILD_RC"

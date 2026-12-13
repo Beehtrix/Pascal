@@ -521,3 +521,51 @@ def test_entrypoint_health_timeout_reaps_term_ignoring_server(tmp_path):
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait(timeout=5)
+
+
+def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
+    """Regression #999: a child SIGTERMed mid-run (143) is a failure,
+    not a graceful exit 0 — genuine entrypoint shutdowns go through
+    the _shutdown trap (exit 0) and never reach the post-health
+    mapping, so masking 143/130 as 0 hid independent child deaths
+    from restart=on-failure supervisors."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        "  delivery.server) sleep 2; kill -TERM $$ ;;\n"
+        "  delivery.worker) trap '' TERM; while :; do sleep 1; done ;;\n"
+        "esac\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+    env["TERM_GRACE_S"] = "1"
+
+    proc = subprocess.Popen(
+        ["sh", str(ENTRYPOINT)],
+        cwd=REPO_ROOT, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        try:
+            rc = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("entrypoint hung after mid-run SIGTERM") from None
+        assert rc == 143, f"expected 143, got {rc}"
+        err = proc.stderr.read()
+        assert "webhook server exited mid-run (exit 143)" in err
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
