@@ -3111,6 +3111,7 @@ def test_legacy_journal_fallback_no_duplicate_when_canonical_carries_suffix(monk
     ) == ("m/x-20260826",)
 
 
+
 @pytest.mark.parametrize(
     "missing",
     [
@@ -3220,5 +3221,120 @@ def test_budgeted_openai_recovers_missing_usage_max_basis_journal(
     settled = store.spend_attempts(job.job_id)[0]
     assert settled["state"] == "settled"
     assert Decimal(settled["actual_usd"]) == journalled_maximum
+    assert settled["details"]["attestation_valid"] is False
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+def test_budgeted_openai_recovers_truncated_journal_at_usage_charge_and_refuses(
+    tmp_path, monkeypatch
+):
+    """Regression #1033: a direct-OpenAI journal written length-
+    truncated (crash between journalling and settlement) must recover
+    by settling at its usage charge and REFUSING the partial content —
+    mirroring the OpenRouter branch — instead of returning it as a
+    review. The journal-stage validity fix is asserted too."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="openai-recovery-truncated",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=8,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        reasoning="medium",
+        routes=(route,),
+    )
+    sends = []
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            sends.append(kwargs)
+            return types.SimpleNamespace(
+                id="chatcmpl-openai-trunc",
+                model="gpt-6-luna",
+                choices=[
+                    types.SimpleNamespace(
+                        message=types.SimpleNamespace(content="partial"),
+                        finish_reason="length",
+                    )
+                ],
+                usage=types.SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    real_settle = store.settle_attempt
+
+    def fail_first_settle(*args, **kwargs):
+        raise OSError("simulated interruption after response journal")
+
+    monkeypatch.setattr(store, "settle_attempt", fail_first_settle)
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "reserved"
+    assert attempt["details"]["truncated"] is True
+    # Journal-stage fix: validity already excludes the truncated answer.
+    assert attempt["details"]["attestation_valid"] is False
+
+    # Simulate a pre-fix journal (validity folded only at settle time).
+    import json as _json
+
+    conn = store._connect()
+    try:
+        current = conn.execute(
+            "SELECT details_json FROM spend_attempts WHERE attempt_id=?",
+            (attempt["attempt_id"],),
+        ).fetchone()[0]
+        legacy = _json.loads(current)
+        legacy["attestation_valid"] = True
+        conn.execute(
+            "UPDATE spend_attempts SET details_json=? WHERE attempt_id=?",
+            (_json.dumps(legacy, sort_keys=True), attempt["attempt_id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(store, "settle_attempt", real_settle)
+    with pytest.raises(SpendAttemptUnsettled, match="attestation"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+    assert len(sends) == 1  # recovery never resends
+    settled = store.spend_attempts(job.job_id)[0]
+    assert settled["state"] == "settled"
+    # Settlement still charges the journalled usage; the review is refused.
+    assert Decimal(settled["actual_usd"]) == Decimal(
+        attempt["details"]["actual_cost_usd"]
+    )
     assert settled["details"]["attestation_valid"] is False
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
