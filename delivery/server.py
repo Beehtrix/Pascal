@@ -456,14 +456,19 @@ def create_server(
         def parse_request(self) -> bool:
             # The header block is read inside super().parse_request(),
             # so the watchdog must stay armed until it RETURNS — only
-            # then are the headers complete (#869). Cancel after the
-            # parse; the per-recv socket timeout still guards the
-            # body read from here on.
-            result = super().parse_request()
-            watchdog = getattr(self, "_header_watchdog", None)
-            if watchdog is not None:
-                watchdog.cancel()
-            return result
+            # then are the headers complete (#869). Cancel in a
+            # finally so a raising parse (timeout/reset) cannot leave
+            # the Timer thread alive past the deadline, firing
+            # shutdown on an already-closed connection and, repeated
+            # over aborted connections, accumulating timer threads
+            # beyond the handler slots (#869 review). The per-recv
+            # socket timeout still guards the body read from here on.
+            try:
+                return super().parse_request()
+            finally:
+                watchdog = getattr(self, "_header_watchdog", None)
+                if watchdog is not None:
+                    watchdog.cancel()
 
         def _send(self, status: int, value: dict) -> None:
             raw = json.dumps(value, separators=(",", ":")).encode("utf-8")

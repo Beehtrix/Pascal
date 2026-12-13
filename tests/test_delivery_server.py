@@ -733,15 +733,29 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
     try:
         # Slow drip inside an unfinished header: 1 byte every 0.4s.
         # Without the total deadline the per-recv timeout never
-        # fires and the slot is held indefinitely.
+        # fires and the slot is held indefinitely. The drip runs on
+        # its own schedule independent of recv (#869 review): the
+        # server sends nothing before headers complete, so a
+        # recv-driven drip would never actually send past the
+        # initial bytes and would only exercise an idle close that
+        # a shortened per-recv timeout would also pass.
         with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
             sock.sendall(b"POST /github/webhook HTTP/1.1\r\nHost: 127.0.0")
             sock.settimeout(1)
             start = time.monotonic()
             closed = False
             drip = b".1\r\nX-GitHub-Event: pull\r\n"
-            idx = 0
+            sent = 0
+            next_drip = start + 0.4
             while time.monotonic() - start < 8:
+                if sent < len(drip) and time.monotonic() >= next_drip:
+                    try:
+                        sock.sendall(drip[sent:sent + 1])
+                    except (ConnectionResetError, BrokenPipeError):
+                        closed = True
+                        break
+                    sent += 1
+                    next_drip = time.monotonic() + 0.4
                 try:
                     chunk = sock.recv(4096)
                 except socket.timeout:
@@ -752,16 +766,14 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
                 if chunk == b"":
                     closed = True
                     break
-                if idx < len(drip):
-                    try:
-                        sock.sendall(drip[idx:idx + 1])
-                    except (ConnectionResetError, BrokenPipeError):
-                        closed = True
-                        break
-                    idx += 1
-                    time.sleep(0.4)
+                # The server sends nothing before headers complete;
+                # any unexpected bytes are not part of this scenario.
+                closed = False
             elapsed = time.monotonic() - start
         assert closed, "slow-drip connection was never closed by the server"
+        # The drip really was in flight (server never saw a complete
+        # header block), so only the total deadline could close it.
+        assert sent >= 1, sent
         # Closed at ~the deadline (1s), far inside the 8s drip window.
         assert elapsed < 6, elapsed
         assert store.claim_next(worker_id="w") is None  # nothing enqueued
