@@ -318,6 +318,27 @@ def test_parse_repo_config_caps_labels_at_limit():
     assert config.always_review_labels[-1] == "label-99"
 
 
+def test_parse_repo_config_duplicates_do_not_evict_trailing_entries():
+    """#1007: _clean_str_list truncated to the cap without deduping,
+    so 100 copies of one entry silently evicted distinct valid
+    trailing entries (a `skip-review` label / `secret.py` skip path
+    never took effect). Duplicates are dropped, preserving first
+    occurrence, before the cap — mirroring `_clean_linked_repos`."""
+    dups = ", ".join(['"dup"'] * 100)
+    config = parse_repo_config(
+        f"skip_labels = [{dups}, \"skip-review\"]\n"
+        f"skip_paths = [{', '.join(['\"x/**\"'] * 100)}, \"secret.py\"]\n"
+        f"always_review_labels = [{dups}, \"must-review\"]\n"
+    )
+    assert config.skip_labels == ("dup", "skip-review")
+    assert config.skip_paths == ("x/**", "secret.py")
+    assert config.always_review_labels == ("dup", "must-review")
+    # Whitespace variants of the same entry dedupe too (stripped first),
+    # and distinct-entry truncation is unchanged (#749).
+    config = parse_repo_config('skip_labels = [" a ", "a", "b", " a "]\n')
+    assert config.skip_labels == ("a", "b")
+
+
 def test_parse_rule_file_caps_frontmatter_paths_at_limit():
     """#749: rule frontmatter paths are capped at _MAX_PATH_GLOBS too."""
     entries = ", ".join(f'"g{i}/**"' for i in range(150))
