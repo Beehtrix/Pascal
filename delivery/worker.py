@@ -253,6 +253,23 @@ def _finding_identity(comment: dict) -> tuple[str, str, str]:
     return key, path[:500], title[:300]
 
 
+def _feedback_comment_key(comment: dict) -> tuple[str, int, str | None] | None:
+    """Identity key for matching a review comment to a stored finding, or None.
+
+    The reaction poll keys comments by ``(path, line, body)``; a provider
+    record whose fields are not the scalar shapes Pascal posts (a list path,
+    a bool line, a dict body) can never match a stored finding, and building
+    the key for it raises ``TypeError: unhashable type`` outside the poll's
+    best-effort guard, failing the whole job (#846). Such records are skipped.
+    """
+    path, line, body = comment.get("path"), comment.get("line"), comment.get("body")
+    if not isinstance(path, str) or isinstance(line, bool) or not isinstance(line, int):
+        return None
+    if body is not None and not isinstance(body, str):
+        return None
+    return (path, line, body)
+
+
 def find_addressed(
     prior_comments: list[dict], new_comments: list[dict], head_sha: str, *, limit: int = 20
 ) -> list[dict]:
@@ -872,19 +889,22 @@ class DeliveryWorker:
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
             logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, claim.number)
             return
-        wanted = {
-            (c.get("path"), c.get("line"), c.get("body")): c
-            for c in stored
-            if isinstance(c, dict)
-        }
+        wanted = {}
+        for comment in stored:
+            if not isinstance(comment, dict):
+                continue
+            key = _feedback_comment_key(comment)
+            if key is not None:
+                wanted[key] = comment
         for remote_comment in remote:
             if not isinstance(remote_comment, dict):
                 continue
-            key = (
-                remote_comment.get("path"),
-                remote_comment.get("line"),
-                remote_comment.get("body"),
-            )
+            key = _feedback_comment_key(remote_comment)
+            if key is None:
+                logger.debug(
+                    "reaction feedback skipped a comment with non-scalar fields"
+                )
+                continue
             comment_id = remote_comment.get("id")
             reactions = remote_comment.get("reactions")
             stored_comment = wanted.get(key)
