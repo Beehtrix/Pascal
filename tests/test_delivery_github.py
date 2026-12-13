@@ -721,3 +721,24 @@ def test_list_review_comments_normalizes_nonstring_bodies(tmp_path):
         {"id": 10, "body": ""},
     ]
     assert all(isinstance(c["body"], str) for c in out)
+
+
+def test_create_status_rejects_missing_or_empty_context(tmp_path, monkeypatch):
+    """Regression #959: create_status requires a non-empty string
+    context — deleting the guard posted {"context": "", ...} to the
+    statuses API. Empty/non-string contexts must raise ValueError
+    pre-flight and post nothing."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(payload)
+        return {"id": 1}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    for bad_context in ("", None, 123):
+        with pytest.raises(ValueError, match="context is required"):
+            app.create_status(
+                "o/r", "a" * 40, 3, "success", "d", context=bad_context)
+    assert calls == []  # nothing was posted
