@@ -30,6 +30,15 @@ def _serve(store):
     return server, thread
 
 
+def test_create_server_rejects_whitespace_only_secret(tmp_path):
+    """Regression #985: whitespace-only secret is a guessable HMAC key."""
+    import pytest
+    from delivery.server import create_server as _cs
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError):
+        _cs(store=store, secret="   ", port=0)
+
+
 def test_dockerfile_runs_nonroot_with_deps_split():
     """Regression #58: selective COPY, non-root USER, no pytest in image."""
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()

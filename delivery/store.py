@@ -2192,9 +2192,10 @@ class DeliveryStore:
         never delivered, so counting them would mix unlike populations
         (#142). Severity is parsed from stored comment bodies
         (`**[severity/category] Title**`); anything unparseable counts
-        as "unknown". `since` (epoch seconds) bounds jobs by
-        created_at; cost follows the job's day/repo.
+        as "unknown".         `since` bounds jobs to [since, now]: without the upper bound a
+        future-dated row would count in every trailing window (#990).
         """
+        _now = time.time()
         if since is not None and (
             isinstance(since, bool)
             or not isinstance(since, (int, float))
@@ -2206,16 +2207,16 @@ class DeliveryStore:
             job_rows = conn.execute(
                 "SELECT j.repo, j.state, j.created_at, r.state, r.result_json "
                 "FROM review_jobs j LEFT JOIN review_results r ON r.job_id = j.job_id "
-                "WHERE (? IS NULL OR j.created_at >= ?) "
+                "WHERE (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?)) "
                 "ORDER BY j.created_at",
-                (since, since),
+                (since, since, _now),
             ).fetchall()
             cost_rows = conn.execute(
                 "SELECT j.repo, j.created_at, a.actual_usd "
                 "FROM spend_attempts a JOIN review_jobs j ON j.job_id = a.job_id "
                 "WHERE a.state = 'settled' AND a.actual_usd IS NOT NULL "
-                "AND (? IS NULL OR j.created_at >= ?)",
-                (since, since),
+                "AND (? IS NULL OR (j.created_at >= ? AND j.created_at <= ?))",
+                (since, since, _now),
             ).fetchall()
         repos: dict[str, dict] = {}
         daily: dict[str, dict] = {}

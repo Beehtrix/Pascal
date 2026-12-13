@@ -51,7 +51,7 @@ def handle_webhook(
     fields before the constant-time HMAC check would cross the webhook trust
     boundary.
     """
-    if not isinstance(secret, str) or not secret:
+    if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
     if not isinstance(body, bytes):
         return _response(400, "invalid_body")
