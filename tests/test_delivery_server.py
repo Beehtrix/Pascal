@@ -723,6 +723,7 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
     pre-dispatch deadline now closes such a connection even
     while bytes are still arriving; a fast complete request
     still works (controls)."""
+    import select
     import time
 
     import delivery.server as server_mod
@@ -741,34 +742,45 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
         # a shortened per-recv timeout would also pass.
         with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
             sock.sendall(b"POST /github/webhook HTTP/1.1\r\nHost: 127.0.0")
-            sock.settimeout(1)
+            sock.settimeout(0.1)
             start = time.monotonic()
             closed = False
             drip = b".1\r\nX-GitHub-Event: pull\r\n"
             sent = 0
             next_drip = start + 0.4
             while time.monotonic() - start < 8:
-                if sent < len(drip) and time.monotonic() >= next_drip:
+                now = time.monotonic()
+                if sent < len(drip) and now >= next_drip:
                     try:
                         sock.sendall(drip[sent:sent + 1])
                     except (ConnectionResetError, BrokenPipeError):
                         closed = True
                         break
                     sent += 1
-                    next_drip = time.monotonic() + 0.4
+                    next_drip = now + 0.4
+                    continue
+                # Poll for close without a blocking recv: a blocking
+                # recv(1s timeout) would starve the drip schedule
+                # above (the server closes at ~1s, before the recv
+                # returns, so no byte is ever sent on slow runners).
+                timeout = 0.05
+                if sent < len(drip):
+                    timeout = max(0.0, min(timeout, next_drip - now))
+                readable, _, _ = select.select([sock], [], [], timeout)
+                if not readable:
+                    continue
                 try:
                     chunk = sock.recv(4096)
-                except socket.timeout:
-                    continue
                 except (ConnectionResetError, BrokenPipeError):
                     closed = True
                     break
+                except socket.timeout:
+                    continue
                 if chunk == b"":
                     closed = True
                     break
                 # The server sends nothing before headers complete;
                 # any unexpected bytes are not part of this scenario.
-                closed = False
             elapsed = time.monotonic() - start
         assert closed, "slow-drip connection was never closed by the server"
         # The drip really was in flight (server never saw a complete
