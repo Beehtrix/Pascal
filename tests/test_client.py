@@ -192,10 +192,9 @@ def test_route_failure_falls_through_to_next_route(tmp_path, monkeypatch):
     assert out == "[]"
     assert calls["n"] == 7                       # 6 failures + 1 success
     # cached under the live model, not the dead one
-    import hashlib
-    import json
-    live_key = hashlib.sha1(
-        ("live-model::v1::None::" + json.dumps(msgs, sort_keys=True)).encode()).hexdigest()
+    live_key = cache.cache_key(
+        "live-model", "v1", None, msgs,
+        route=client_mod._route_cache_identity(routes[1], "live-model", None))
     assert (tmp_path / "data" / "cache" / f"{live_key}.json").exists()
 
 
@@ -438,8 +437,10 @@ def test_group_selects_cheapest_pins_provider_and_caches_under_it(
     assert seen["model"] == "pricey-model"
     assert seen["extra_body"]["provider"] == {"only": ["Cheap"],
                                               "allow_fallbacks": False}
+    _route = _group_route(["cheap-model", "pricey-model"])
     key = cache.cache_key("pricey-model", "v1", None,
-                          [{"role": "user", "content": "hi"}])
+                          [{"role": "user", "content": "hi"}],
+                          route=client_mod._route_cache_identity(_route, "pricey-model", None))
     assert (tmp_path / "data" / "cache" / f"{key}.json").exists()
 
 
@@ -546,7 +547,11 @@ def test_single_model_openrouter_over_cap_raises(tmp_path, monkeypatch):
 
 
 def _seed_cache(tmp_path, model, prompt_version, reasoning, messages, content):
-    key = cache.cache_key(model, prompt_version, reasoning, messages)
+    # Seed under the route identity chat() sweeps with (#982): the
+    # default OpenRouter group route used by the seeding tests.
+    route = _group_route([model])
+    key = cache.cache_key(model, prompt_version, reasoning, messages,
+                          route=client_mod._route_cache_identity(route, model, reasoning))
     d = tmp_path / "data" / "cache"
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{key}.json").write_text(json.dumps({"content": content}))
@@ -648,7 +653,10 @@ def test_batch_winner_goes_through_the_batch_api(tmp_path, monkeypatch):
     assert calls["model"] == "m/x:batch"
     assert calls["provider_only"] == ["Anthropic"]        # pin from ranking
     assert calls["wait_s"] == 1800.0                      # default budget
-    assert calls["custom_id"] == cache.cache_key("m/x:batch", "v1", None, msgs)
+    assert calls["custom_id"] == cache.cache_key(
+        "m/x:batch", "v1", None, msgs,
+        route=client_mod._route_cache_identity(
+            _group_route(["m/x", "m/x:batch"]), "m/x:batch", None))
     assert cache.read(calls["custom_id"]) == "batch-answer"  # filed + cached
 
 

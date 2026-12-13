@@ -398,8 +398,9 @@ def create_server(
     platform: str = "github",
 ) -> ThreadingHTTPServer:
     """Create an HTTP listener; loopback-only by default, TLS belongs upstream."""
-    if not secret or not secret.strip():
+    if not isinstance(secret, str) or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
+    secret = secret.strip()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "ReviewAgentDelivery/1"
@@ -628,8 +629,8 @@ def create_server(
 def main() -> int:
     configure_logging()
     load_dotenv()
-    secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
-    if not secret or not secret.strip():
+    secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
+    if not secret:
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")
     host = os.environ.get("GITHUB_WEBHOOK_HOST", "127.0.0.1")
     try:
