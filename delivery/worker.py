@@ -39,7 +39,7 @@ from .gitlab import GitLabClient
 from .platform import DeliveryClient
 from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
-from .store import BudgetExceeded, DeadLetter, DeliveryStore, JobClaim
+from .store import _SHA_RE, BudgetExceeded, DeadLetter, DeliveryStore, JobClaim
 
 logger = logging.getLogger(__name__)
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
@@ -764,13 +764,22 @@ class DeliveryWorker:
             command["repo"], command["number"], command["installation_id"]
         )
         head = pull.get("head") if isinstance(pull, dict) else None
+        # Mirror _current_pr's guards plus the store's SHA shape
+        # (#874): a bool/float number (True == 1) or an
+        # empty/non-hex head SHA used to pass here and then raise
+        # at enqueue_review, releasing the command into a
+        # permanent poison retry. Invalid heads drop the command
+        # as "no longer reviewable", like the closed/draft case.
         if (
             not isinstance(pull, dict)
+            or isinstance(pull.get("number"), bool)
+            or not isinstance(pull.get("number"), int)
             or pull.get("number") != command["number"]
             or pull.get("state") != "open"
             or pull.get("draft") is not False
             or not isinstance(head, dict)
             or not isinstance(head.get("sha"), str)
+            or not _SHA_RE.fullmatch(head["sha"])
         ):
             logger.info("review command %s: PR no longer open at a reviewable head", command["command_id"])
             return
