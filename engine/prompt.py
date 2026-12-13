@@ -6,8 +6,6 @@ from __future__ import annotations
 import json
 
 PROMPT_VERSION = "v16"  # v16: v15 envelope + structured intent/proof fields (#659); v15 remains dispatchable
-PROMPT_VERSION_V7 = "v7"
-PROMPT_VERSION_V8 = "v8"
 
 SYSTEM = """You are a senior code reviewer preparing a PR for merge. You review one
 pull request's diff and report the issues a senior engineer would insist
@@ -451,10 +449,22 @@ def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
         number = issue.get("number")
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             continue
+        title = issue.get("title")
+        body = issue.get("body")
+        # (#1045) Non-string title/body are dropped, never str()-coerced:
+        # coercion launders malformed values into prompt text that no
+        # issue ever contained (['a','b'] -> "['a', 'b']"). Missing/None
+        # normalizes to "" (fetcher output shape); any other non-str drops.
+        if title is None:
+            title = ""
+        if body is None:
+            body = ""
+        if not isinstance(title, str) or not isinstance(body, str):
+            continue
         entry = {
             "number": number,
-            "title": str(issue.get("title") or "")[:200],
-            "body": str(issue.get("body") or "")[:4000],
+            "title": title[:200],
+            "body": body[:4000],
         }
         state = issue.get("state")
         if isinstance(state, str) and state:
@@ -485,9 +495,20 @@ def _memory_payload(memory: list | None) -> list[dict]:
             or isinstance(negative, bool) or not isinstance(negative, int) or negative < 0
         ):
             continue
+        # (#1045) Same boundary rule as linked issues: non-string
+        # path/finding_title drop the entry instead of str()-coercing
+        # reprs into the prompt. Missing/None normalizes to "".
+        path = entry.get("path")
+        finding_title = entry.get("finding_title")
+        if path is None:
+            path = ""
+        if finding_title is None:
+            finding_title = ""
+        if not isinstance(path, str) or not isinstance(finding_title, str):
+            continue
         payload.append({
-            "path": str(entry.get("path") or "")[:500],
-            "finding_title": str(entry.get("finding_title") or "")[:300],
+            "path": path[:500],
+            "finding_title": finding_title[:300],
             "signal": signal,
             "positive": positive,
             "negative": negative,
@@ -903,7 +924,6 @@ Output ONLY a JSON array — no prose, no markdown fences:
 #
 # v14 is an A/B treatment vs v11 (baseline), not a default. Both key the
 # cache by PROMPT_VERSION so a v11 run and a v14 run never collide.
-PROMPT_VERSION_V14 = "v14"
 
 SYSTEM_V14 = """You are a senior code reviewer doing a MAXIMUM-BREADTH review of a pull request diff.
 

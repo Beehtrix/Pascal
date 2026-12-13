@@ -1308,6 +1308,24 @@ class DeliveryWorker:
             logger.debug("linked issue fetch skipped for %s#%s", claim.repo, claim.number)
             return []
 
+    @staticmethod
+    def _usable_file_path(file) -> str | None:
+        """Usable path for a repo-context candidate (#1078).
+
+        Same idiom as `engine.gate.file_path_key` (#1040): only a
+        non-empty string `filename` may shadow `path`; anything else
+        defers to a string `path`. Duplicated locally because the gate
+        helper lands in its own PR (#1080) — converging on one import
+        is a follow-up once that merges.
+        """
+        if not isinstance(file, dict):
+            return None
+        filename = file.get("filename")
+        if isinstance(filename, str) and filename:
+            return filename
+        path = file.get("path")
+        return path if isinstance(path, str) and path else None
+
     def _add_repo_context(self, claim: JobClaim, files: list[dict]) -> None:
         """Fetch surrounding file text at the queued head SHA for the prompt.
 
@@ -1318,25 +1336,40 @@ class DeliveryWorker:
         is still applied in largest-patch order afterwards, so results
         are identical to the old serial loop on the fast path.
         """
-        candidates = [
-            f for f in sorted(
-                (f for f in files if f.get("patch")),
-                key=lambda f: len(f.get("patch") or ""),
-                reverse=True,
-            )[:_CONTEXT_MAX_FILES]
-            if isinstance(f.get("filename"), str) and f.get("filename")
-        ]
+        # Filter BEFORE the cap slice (#1078): the [:_CONTEXT_MAX_FILES]
+        # slice used to run on the sorted iterable while the filename
+        # check was the comprehension's own `if`, so unusable rows
+        # consumed cap slots the filter then threw away — 20 filename-
+        # less rows starved every valid file of context. The filename
+        # must also be usable by the same file_path_key idiom (#1040):
+        # only a non-empty string filename may shadow path. Sorting
+        # still sees string patches only (len() of a non-string patch
+        # would raise inside the key) — that part is unchanged.
+        def _usable(f) -> bool:
+            return (
+                isinstance(f, dict)
+                and isinstance(f.get("patch"), str)
+                and bool(f.get("patch"))
+                and self._usable_file_path(f) is not None
+            )
+
+        candidates = sorted(
+            (f for f in files if _usable(f)),
+            key=lambda f: len(f["patch"]),
+            reverse=True,
+        )[:_CONTEXT_MAX_FILES]
         if not candidates:
             return
 
         def fetch(f: dict) -> str | None:
+            name = self._usable_file_path(f)
             try:
                 text = self.github.get_file_contents(
-                    claim.repo, f["filename"], claim.head_sha,
+                    claim.repo, name, claim.head_sha,
                     claim.installation_id,
                 )
             except Exception:  # noqa: BLE001 — context is best-effort
-                logger.debug("repo context skipped for %s", f["filename"])
+                logger.debug("repo context skipped for %s", name)
                 return None
             return text if isinstance(text, str) and text else None
 

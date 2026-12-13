@@ -60,6 +60,22 @@ def _is_finite(value) -> bool:
     except OverflowError:
         return False
 
+def _loads_spend_details(raw) -> dict:
+    """Tolerant parse of persisted spend_attempts.details_json (#1042).
+
+    A corrupt or non-dict row (external corruption, legacy/hand-edited
+    row, future writer bug) must not wedge the spend lifecycle with a
+    raw JSONDecodeError/AttributeError/TypeError: it reads as "no
+    identity recorded" ({}), which every consumer already handles
+    fail-closed, and the next settle/record write self-heals the row
+    with well-formed JSON."""
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_jobs (
     job_id          TEXT PRIMARY KEY,
@@ -463,7 +479,19 @@ class DeliveryStore:
                     for row in conn.execute("PRAGMA index_list(review_jobs)")
                 )
                 needs_converge = _has_uq_dup and _has_table_unique
-                if needs_pass_mode or needs_rebuild or needs_converge:
+                # #970: a pass_mode-present table with NO 5-col
+                # uniqueness at all satisfied none of the gates above,
+                # so init was a silent no-op and the DB-level dedup
+                # guarantee the fresh schema promises was never
+                # restored. Detect it structurally (verbatim-DDL
+                # regexes miss too much, cf. #971) and restore via the
+                # else-branch unique index below. A missing pass_mode
+                # column is handled by the ALTER path, not here.
+                _has_five_col_unique = _has_table_unique or _has_uq_dup
+                needs_unique_restore = (
+                    "pass_mode" in job_columns and not _has_five_col_unique
+                )
+                if needs_pass_mode or needs_rebuild or needs_converge or needs_unique_restore:
                     # Snapshot FK violations before migrating (#702):
                     # the post-rebuild check below must only fail on
                     # orphans the rebuild itself introduces, not on
@@ -490,9 +518,22 @@ class DeliveryStore:
                                 "AND sql IS NOT NULL"
                             )
                         ]
+                        # Intersect with the new table's columns (#973):
+                        # an extra old column (e.g. a future ALTER landed
+                        # before this rebuild block) must be dropped
+                        # explicitly instead of wedging every init with
+                        # "table review_jobs_new has no column named ...".
+                        new_columns = [
+                            "job_id", "repo", "number", "head_sha",
+                            "installation_id", "prompt_version", "pass_mode",
+                            "state", "created_at", "updated_at",
+                            "attempt_count", "lease_owner", "lease_token",
+                            "lease_until",
+                        ]
                         columns = [
                             row[1]
                             for row in conn.execute("PRAGMA table_info(review_jobs)")
+                            if row[1] in new_columns
                         ]
                         column_list = ", ".join(columns)
                         # A leftover review_jobs_new means an interrupted
@@ -1275,7 +1316,7 @@ class DeliveryStore:
             ).fetchall()
             if request_fingerprint is not None:
                 for state, _, _, details_json in rows:
-                    details = json.loads(details_json)
+                    details = _loads_spend_details(details_json)
                     if details.get("request_fingerprint") != request_fingerprint:
                         continue
                     if state == "settled":
@@ -1389,7 +1430,7 @@ class DeliveryStore:
             ).fetchone()
             if row is None:
                 raise KeyError("unknown spend attempt")
-            prior_details = json.loads(row[3])
+            prior_details = _loads_spend_details(row[3])
             details_json = json.dumps(
                 prior_details | details,
                 sort_keys=True,
@@ -1453,7 +1494,7 @@ class DeliveryStore:
                 raise SpendSettlementConflict(
                     "response identity must precede settlement"
                 )
-            prior_details = json.loads(row[1])
+            prior_details = _loads_spend_details(row[1])
             combined_details = prior_details | details
             if "generation_id" in prior_details:
                 if prior_details == combined_details:
@@ -1512,7 +1553,7 @@ class DeliveryStore:
                 "reserved_usd": row[1],
                 "actual_usd": row[2],
                 "state": row[3],
-                "details": json.loads(row[4]),
+                "details": _loads_spend_details(row[4]),
             }
             for row in rows
         ]
