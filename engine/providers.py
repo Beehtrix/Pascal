@@ -234,7 +234,9 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
         data = payload.get("data") if isinstance(payload, dict) else None
         canonical = data.get("canonical_slug") if isinstance(data, dict) else None
         if isinstance(canonical, str) and canonical.strip():
-            slug = canonical
+            # Strip so a padded slug still matches clean
+            # generation-record model names (#863).
+            slug = canonical.strip()
     except Exception as e:  # noqa: BLE001 — resolution is best-effort
         logger.warning("canonical slug lookup failed for %s (%s)", model, e)
     if slug is not None:
@@ -1235,8 +1237,11 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
             available = endpoints.get("available")
             if isinstance(available, list):
                 entries = [entry for entry in available if isinstance(entry, dict)]
+                # Normalize at extraction (#863): strip each name so
+                # live, journalled, and rebuilt facts are
+                # byte-identical (the journal rebuild strips too).
                 models = [
-                    entry["model"]
+                    entry["model"].strip()
                     for entry in entries
                     if isinstance(entry.get("model"), str) and entry["model"].strip()
                 ]
@@ -1247,7 +1252,7 @@ def openrouter_inline_spend_facts(response: object, base_url: str) -> dict:
                 # upstream that was merely available.
                 selected = next(
                     (
-                        entry["model"]
+                        entry["model"].strip()
                         for entry in entries
                         if entry.get("selected") is True
                         and isinstance(entry.get("model"), str)
