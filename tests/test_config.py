@@ -202,6 +202,12 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
         Settings(**base, verify_exec_cmd="   ")
     with pytest.raises(ValueError, match="verify_exec_cmd"):
         Settings(**base, verify_exec_cmd="x" * 501)
+    # Regression #940: the isinstance conjunct is load-bearing —
+    # deleting it escapes AttributeError ('int' has no 'strip')
+    # instead of ValueError on a non-string verify_exec_cmd.
+    for bad_cmd in (123, b"make test", ["make", "test"]):
+        with pytest.raises(ValueError, match="verify_exec_cmd"):
+            Settings(**base, verify_exec_cmd=bad_cmd)
 
     # The env boundary goes through the same validation.
     monkeypatch.setenv("REVIEW_PASS_MODE", "bogus-mode")
