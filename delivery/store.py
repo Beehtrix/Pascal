@@ -945,6 +945,9 @@ class DeliveryStore:
             raise ValueError(
                 "renewal time and lease must be finite; lease must be positive"
             )
+        # #854: unbindable identity types take the unknown-id surface.
+        if not isinstance(job_id, str) or not isinstance(lease_token, str):
+            return False
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "UPDATE review_jobs SET updated_at = ?, lease_until = ? "
@@ -969,6 +972,8 @@ class DeliveryStore:
         current = time.time() if now is None else _to_float(now)
         if not _is_finite(current):
             raise ValueError("finish time must be finite")
+        if not isinstance(job_id, str) or not isinstance(lease_token, str):
+            return False
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "UPDATE review_jobs SET state = ?, updated_at = ?, lease_owner = NULL, "
@@ -1132,6 +1137,8 @@ class DeliveryStore:
     ) -> bool:
         """Set an immutable review ceiling and optionally bind it to a shared cap."""
         limit = _money(limit_usd)
+        if not isinstance(job_id, str):
+            raise KeyError(f"unknown review job {job_id}")
         if spend_cap_id is not None and (
             not isinstance(spend_cap_id, str)
             or not spend_cap_id.strip()
@@ -1251,6 +1258,8 @@ class DeliveryStore:
         if request_fingerprint is not None:
             _validate_request_fingerprint(request_fingerprint)
         amount = _money(amount_usd, allow_zero=True)
+        if not isinstance(job_id, str):
+            raise ValueError("review budget must be configured before model work")
         now = time.time()
         conn = self._connect()
         try:
@@ -1423,6 +1432,8 @@ class DeliveryStore:
         actual = _money(actual_usd, allow_zero=True)
         if not isinstance(details, dict):
             raise ValueError("settlement details must be a JSON object")
+        if not isinstance(job_id, str) or not isinstance(attempt_id, str):
+            raise KeyError("unknown spend attempt")
         now = time.time()
         conn = self._connect()
         overrun = False
@@ -1485,6 +1496,8 @@ class DeliveryStore:
         """Write response identity before cost lookup so a crash is recoverable."""
         if not isinstance(details, dict) or not details:
             raise ValueError("response identity must be a non-empty JSON object")
+        if not isinstance(job_id, str) or not isinstance(attempt_id, str):
+            raise KeyError("unknown spend attempt")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -1527,6 +1540,8 @@ class DeliveryStore:
 
     def spend_job_identity(self, job_id: str) -> dict:
         """Return the persisted PR and campaign identity for one spend job."""
+        if not isinstance(job_id, str):
+            raise KeyError("spend job does not exist")
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT j.repo, j.number, j.head_sha, j.prompt_version, c.cap_id "
@@ -1546,6 +1561,8 @@ class DeliveryStore:
 
     def spend_attempts(self, job_id: str) -> list[dict]:
         """Return persisted per-send evidence for recovery and attestation."""
+        if not isinstance(job_id, str):
+            return []
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT attempt_id, reserved_usd, actual_usd, state, details_json "
@@ -1591,6 +1608,8 @@ class DeliveryStore:
         """Release only after a transport-level proof the request was not sent."""
         if not isinstance(proof, str) or not proof.strip():
             raise ValueError("proof is required before releasing a spend reservation")
+        if not isinstance(job_id, str) or not isinstance(attempt_id, str):
+            raise KeyError("unknown spend attempt")
         proof_json = json.dumps({"not_sent_proof": proof}, sort_keys=True)
         now = time.time()
         conn = self._connect()
@@ -1624,6 +1643,8 @@ class DeliveryStore:
             conn.close()
 
     def spend_state(self, job_id: str) -> dict[str, str | bool]:
+        if not isinstance(job_id, str):
+            raise ValueError("review budget has not been configured")
         conn = self._connect()
         try:
             budget = conn.execute(
@@ -1659,6 +1680,8 @@ class DeliveryStore:
 
     def spend_cap_state(self, cap_id: str) -> dict[str, str | bool]:
         """Summarize charges and outstanding reservations across a shared cap."""
+        if not isinstance(cap_id, str):
+            raise KeyError(f"unknown shared spend cap {cap_id!r}")
         conn = self._connect()
         try:
             cap = conn.execute(
@@ -1713,6 +1736,8 @@ class DeliveryStore:
             raise ValueError("review result must be a JSON object")
         if state not in {"ready", "dry_run", "blocked"}:
             raise ValueError("initial result state must be ready, dry_run, or blocked")
+        if not isinstance(job_id, str):
+            raise KeyError("unknown review job")
         result_json = json.dumps(
             result, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
@@ -1756,6 +1781,8 @@ class DeliveryStore:
             conn.close()
 
     def get_review_result(self, job_id: str) -> dict:
+        if not isinstance(job_id, str):
+            raise KeyError("review result does not exist")
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT marker, result_json, state, review_id, reason "
@@ -1775,6 +1802,8 @@ class DeliveryStore:
     def begin_review_post(self, job_id: str, marker: str) -> bool:
         """Atomically claim the only POST; an uncertain claim is never resent."""
         self._ensure_writable()
+        if not isinstance(job_id, str):
+            raise KeyError("review result does not exist")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -1826,6 +1855,8 @@ class DeliveryStore:
             or not _is_finite(current + retry_after_s)
         ):
             raise ValueError("retry time must be finite and positive")
+        if not isinstance(job_id, str):
+            raise KeyError("review job or result does not exist")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -1873,6 +1904,8 @@ class DeliveryStore:
         """Permanently prevent a second POST after an unresolved outcome."""
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
             raise ValueError("blocking reason is required")
+        if not isinstance(job_id, str):
+            raise KeyError("review result does not exist")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -1909,6 +1942,8 @@ class DeliveryStore:
             or review_id <= 0
         ):
             raise ValueError("review_id must be a positive integer")
+        if not isinstance(job_id, str):
+            raise KeyError("review result does not exist")
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -2058,6 +2093,8 @@ class DeliveryStore:
         """Atomically claim one pending command for this worker attempt."""
         if not isinstance(claim_token, str) or not claim_token:
             raise ValueError("command claim token is required")
+        if not isinstance(command_id, str):
+            return False
         current = time.time() if now is None else _to_float(now)
         with closing(self._connect()) as conn:
             cursor = conn.execute(
@@ -2086,6 +2123,8 @@ class DeliveryStore:
         """
         if not isinstance(claim_token, str) or not claim_token:
             raise ValueError("command claim token is required")
+        if not isinstance(command_id, str):
+            return False
         current = time.time() if now is None else _to_float(now)
         with closing(self._connect()) as conn:
             cursor = conn.execute(
@@ -2099,6 +2138,8 @@ class DeliveryStore:
 
     def release_command(self, command_id: str, claim_token: str) -> bool:
         """Release a failed attempt's claim so the next drain retries it."""
+        if not isinstance(command_id, str) or not isinstance(claim_token, str):
+            return False
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "UPDATE pascal_commands SET claimed_at = NULL, claim_token = NULL "
@@ -2111,6 +2152,10 @@ class DeliveryStore:
     def mark_command_processed(
         self, command_id: str, *, claim_token: str | None = None, now: float | None = None
     ) -> bool:
+        if not isinstance(command_id, str) or (
+            claim_token is not None and not isinstance(claim_token, str)
+        ):
+            return False
         with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "UPDATE pascal_commands SET processed_at = ? "
