@@ -501,8 +501,17 @@ def create_server(
             if not self._authorized():
                 self._send(401, {"status": "unauthorized"})
                 return
+            # Mirror the webhook route's three-way Content-Length
+            # split (#870): missing -> 411, non-decimal -> 400,
+            # oversize -> 413 (this route's own 65536 limit).
             raw_length = self.headers.get("Content-Length")
-            if raw_length is None or not raw_length.isdecimal() or int(raw_length) > 65536:
+            if raw_length is None:
+                self._send(411, {"status": "content_length_required"})
+                return
+            if not raw_length.isdecimal():
+                self._send(400, {"status": "invalid_content_length"})
+                return
+            if len(raw_length) > 10 or int(raw_length) > 65536:
                 self._send(413, {"status": "body_too_large"})
                 return
             length = int(raw_length)
