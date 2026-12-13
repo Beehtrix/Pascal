@@ -1738,3 +1738,58 @@ def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     store.save_review_result(ready_job.job_id, "marker-r", {"comments": []})
     assert store.block_review_result(ready_job.job_id, "marker-r", "why") is True
     assert store.get_review_result(ready_job.job_id)["state"] == "blocked"
+
+
+def test_int64_overflow_params_raise_value_error(tmp_path):
+    """Regression #855 (follow-up to #266): the positive-int
+    validators checked `> 0` with no upper bound, so values
+    >= 2^63 bound raw OverflowError into sqlite instead of the
+    documented ValueError — enqueue/record_command numbers and
+    installation ids, source_comment_id, read-side PR numbers
+    (latest_review_comments / previous_review_result /
+    record_feedback number), and review_metrics(since=int).
+    Validators now bound at signed-int64 max; `since` binds
+    via float(). Int64-max values still work (controls).
+    (Mutation-verified: dropping the upper bounds re-raises
+    OverflowError.)"""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    big = 2**63
+    top = 2**63 - 1
+    # enqueue_review: number / installation_id
+    for kw in ({"number": big}, {"installation_id": big}):
+        with pytest.raises(ValueError):
+            _enqueue(store, delivery_id=f"d-{kw}", **{
+                k: v for k, v in kw.items()})
+    ok = _enqueue(store, delivery_id="d-max", number=top, head_sha="b" * 40)
+    assert ok.job_id
+    # record_command: number / installation_id / source_comment_id
+    base = {"repo": "owner/repo", "number": 17, "installation_id": 3,
+            "command": "review"}
+    for kw in (
+        {"number": big},
+        {"installation_id": big},
+        {"source_comment_id": big},
+    ):
+        with pytest.raises(ValueError):
+            store.record_command(**{**base, **kw})
+    # Read-side PR numbers.
+    with pytest.raises(ValueError):
+        store.latest_review_comments("owner/repo", big)
+    with pytest.raises(ValueError):
+        store.previous_review_result("owner/repo", big, exclude_head_sha="a" * 40)
+    with pytest.raises(ValueError):
+        store.record_feedback(
+            repo="owner/repo", number=big, comment_id=1,
+            sentiment="positive", reaction_count=1,
+        )
+    # Int64-max read-side number is accepted (returns empty).
+    assert store.latest_review_comments("owner/repo", top) == []
+    # review_metrics(since): finite ints >= 2^63 pass the finite
+    # check but overflowed the int64 bind; binding via float()
+    # accepts them (the float(2**63) control always worked).
+    # Ints too huge for float stay ValueError (#608 path).
+    assert store.review_metrics(since=big) is not None
+    assert store.review_metrics(since=10**30) is not None
+    assert store.review_metrics(since=float(big)) is not None
+    with pytest.raises(ValueError):
+        store.review_metrics(since=10**400)
