@@ -690,3 +690,20 @@ def test_list_review_comments_normalizes_nonstring_bodies():
         {"id": 9, "path": "a.py", "line": 3, "body": "", "reactions": {}},
     ]
     assert all(isinstance(c["body"], str) for c in out)
+
+
+def test_gitlab_webhook_oversized_body_rejected_before_token_and_parse(tmp_path):
+    """Regression #962: the `len(body) > MAX_BODY_BYTES -> 413` guard
+    in handle_gitlab_webhook was unpinned — deleting it parsed the
+    body and 400'd invalid_json (GitHub twin pinned in test_webhook).
+    An oversized body must 413 before token check and JSON parse,
+    even with a valid token, and enqueue nothing."""
+    from delivery.webhook import MAX_BODY_BYTES
+
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers = {"X-Gitlab-Token": "secret", "X-Gitlab-Event-UUID": "evt-big"}
+    oversized = b"x" * (MAX_BODY_BYTES + 1)
+    assert handle_gitlab_webhook(headers, oversized, "secret", store) == (
+        413, {"status": "body_too_large"},
+    )
+    assert store.claim_next(worker_id="w") is None
