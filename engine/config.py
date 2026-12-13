@@ -484,11 +484,23 @@ class Settings:
         ):
             raise ValueError("max_comments must be a positive integer or None")
         # Experts mode needs >= 2 distinct specialists for the agreement
-        # gate to ever pass an attributed finding.
+        # gate to ever pass an attributed finding. Normalize case/
+        # whitespace and validate membership here (#1013): unknown or
+        # mis-cased names stored verbatim would be intersected away
+        # case-sensitively downstream, silently substituting the
+        # default trio (different prompts, up to 3x billed passes).
+        from .prompt import EXPERT_SYSTEMS  # local: config stays importable without it
+
         deduped = tuple(dict.fromkeys(
-            c.strip() for c in self.expert_categories
+            c.strip().lower() for c in self.expert_categories
             if isinstance(c, str) and c.strip()
         )) if isinstance(self.expert_categories, (tuple, list)) else ()
+        unknown = [c for c in deduped if c not in EXPERT_SYSTEMS]
+        if unknown:
+            raise ValueError(
+                f"unknown expert_categories {unknown!r}: expected subset of "
+                f"{sorted(EXPERT_SYSTEMS)}"
+            )
         if len(deduped) < 2:
             raise ValueError("expert_categories must name at least two specialists")
         object.__setattr__(self, "expert_categories", deduped)

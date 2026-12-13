@@ -126,6 +126,37 @@ def test_expert_categories_env_parsing_and_settings_validation(tmp_path, monkeyp
     assert deduped.expert_categories == ("security", "performance")
 
 
+def test_settings_expert_categories_normalized_and_validated(tmp_path, monkeypatch):
+    """Regression #1013: direct construction must normalize case/
+    whitespace and reject unknown specialists at the constructor,
+    instead of storing them verbatim for the reviewer to silently
+    intersect away (case-sensitively) and substitute the trio."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    route = Settings.from_env().routes[0]
+    base = dict(base_url=route.base_url, api_key=route.api_key, model=route.model,
+                min_confidence=0.7, allow_nits=False, routes=(route,))
+
+    normalized = Settings(
+        **base, expert_categories=(" Correctness ", "SECURITY", "correctness")
+    )
+    assert normalized.expert_categories == ("correctness", "security")
+
+    with pytest.raises(ValueError, match="bogus1.*bogus2"):
+        Settings(**base, expert_categories=("bogus1", "bogus2"))
+    with pytest.raises(ValueError, match="bogus"):
+        Settings(**base, expert_categories=("correctness", "bogus"))
+    # All known specialists are accepted.
+    all_known = Settings(
+        **base,
+        expert_categories=(
+            "correctness", "security", "performance",
+            "style", "documentation", "maintainability",
+        ),
+    )
+    assert len(all_known.expert_categories) == 6
+
+
 def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypatch):
     """Regression #73: typos must fail fast, not silently downgrade."""
     _clear_route_env(monkeypatch)
