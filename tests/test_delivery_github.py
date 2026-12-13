@@ -721,3 +721,31 @@ def test_list_review_comments_normalizes_nonstring_bodies(tmp_path):
         {"id": 10, "body": ""},
     ]
     assert all(isinstance(c["body"], str) for c in out)
+
+
+
+def test_installation_token_refuses_missing_token_in_response(tmp_path, monkeypatch):
+    """Regression #955: the mint-response token guard is load-bearing —
+    deleting it cached None as a valid token (returns (None,
+    (None, expiry))). A token-less/expiry-less mint response must
+    raise ValueError and cache nothing."""
+    path, _ = _key_file(tmp_path)
+    clock = {"now": 1_800_000_000}
+    monkeypatch.setattr(github.time, "time", lambda: clock["now"])
+    future_expiry = datetime.fromtimestamp(clock["now"] + 3600, timezone.utc).isoformat()
+
+    bodies = [
+        {"expires_at": future_expiry},                                  # token missing
+        {"token": "", "expires_at": future_expiry},                    # token empty
+        {"token": 123, "expires_at": future_expiry},                   # token non-str
+        {"token": "installation-token"},                               # expiry missing
+        {"token": "installation-token", "expires_at": 123},            # expiry non-str
+    ]
+    for body in bodies:
+        app = GitHubApp(app_id="12345", private_key_path=path)
+        app._opener = type("FakeOpener", (), {
+            "open": lambda self, request, timeout, _body=body: _Response(_body),
+        })()
+        with pytest.raises(ValueError, match="token"):
+            app.installation_token(3)
+        assert 3 not in app._tokens  # nothing cached
