@@ -83,6 +83,26 @@ def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
     assert str(files[0]) in capsys.readouterr().out
 
 
+def test_finding_clusters_rejects_bool_and_negative_lines(tmp_path):
+    """Regression #993: bool/negative lines must not reach draft text."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i, (delivery, line) in enumerate([
+        ("b1", 44), ("b2", True), ("n1", -5), ("n2", 7),
+    ]):
+        path = "src/bool.py" if delivery.startswith("b") else "src/neg.py"
+        _posted_result(store, delivery=delivery, head=chr(97 + i) * 40, comments=[{
+            "path": path, "line": line,
+            "body": "**[major/correctness] Missing null check**\n\nbody",
+        }])
+    store2 = DeliveryStore(tmp_path / "delivery.sqlite3", read_only=True)
+    clusters = {c["path"]: c for c in store2.finding_clusters(repo="owner/repo", min_occurrences=1)}
+    # bool.py cluster: initial True must not seed last_line=True; the later
+    # valid-update path also rejects it, but first-seen 44 (b1) is older...
+    assert clusters["src/bool.py"]["last_line"] in (0, 44)
+    assert clusters["src/bool.py"]["last_line"] is not True
+    assert clusters["src/neg.py"]["last_line"] == 7
+
+
 def test_draft_rules_cli_limit_truncation_is_reported(tmp_path, capsys):
     db_path = _seed(tmp_path)
     out_dir = tmp_path / "drafts"
