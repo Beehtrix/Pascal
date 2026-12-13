@@ -29,7 +29,7 @@
 
 ### 1. Prerequisites
 - Python 3.12+
-- A GitHub App with **Pull requests: Read & Write**, **Contents: Read**, **Webhooks: Active**
+- A GitHub App with **Pull requests: Read & Write**, **Contents: Read**, **Commit statuses: Read & Write**, **Issues: Read & Write**, **Webhooks: Active**
 - A local model server (Ollama, vLLM, llama.cpp) on `http://localhost:8765/v1` **or** an API key for a remote provider
 
 ### 2. Install
@@ -374,7 +374,7 @@ pascal/
 │   ├── worker.py     # Queue consumer, dry-run review
 │   ├── github.py     # GitHub App auth, PR fetch, review post
 │   ├── store.py      # SQLite queue, leases, spend ledger
-│   └── entrypoint.sh # Docker: server (bg) + worker (fg)
+│   └── entrypoint.sh # Docker: server (bg) + worker (bg), shell-supervised
 ├── scripts/          # simple_review: one-off local review runner
 └── tests/            # Unit + integration tests
 ```

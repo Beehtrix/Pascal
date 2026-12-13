@@ -675,6 +675,23 @@ def test_readme_config_table_lists_live_delivery_vars():
     assert "github" in platform_row.split("|")[2]
 
 
+def test_readme_structure_tree_describes_entrypoint_supervision():
+    """Regression #887: the README structure tree described the Docker
+    entrypoint as "server (bg) + worker (fg)", but delivery/entrypoint.sh
+    backgrounds both children under shell supervision — a foreground
+    worker would have hidden a server death (the very failure the
+    supervision loop exists to catch)."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    tree_line = next(
+        line for line in text.splitlines() if "entrypoint.sh #" in line
+    )
+    assert "worker (fg)" not in tree_line
+    assert "server (bg)" in tree_line
+    assert "worker (bg)" in tree_line
+
+
 def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
     """Regression #809: load_dotenv() with install_dir=True reads the
     .env beside the engine package (the Pascal install), never the
@@ -794,3 +811,25 @@ def test_settings_expert_categories_drops_blank_entries(tmp_path, monkeypatch):
     # Control: a blank entry alongside two real categories is dropped.
     ok = Settings(**base, expert_categories=("correctness", " ", "security"))
     assert ok.expert_categories == ("correctness", "security")
+
+
+def test_readme_prerequisites_list_all_required_permissions():
+    """Regression #888: the Quick Start Prerequisites line omitted
+    Commit statuses and Issues, which the detailed permission list
+    below requires and the adapters call (create_status,
+    create_issue_comment) — an operator following the first summary
+    alone creates an under-permissioned app."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    prereq = next(
+        line for line in text.splitlines() if line.startswith("- A GitHub App with **")
+    )
+    for permission in (
+        "**Pull requests: Read & Write**",
+        "**Contents: Read**",
+        "**Commit statuses: Read & Write**",
+        "**Issues: Read & Write**",
+        "**Webhooks: Active**",
+    ):
+        assert permission in prereq, permission

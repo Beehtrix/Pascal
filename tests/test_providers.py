@@ -1063,6 +1063,60 @@ def test_generation_stats_reads_usd_cost_without_redirects(monkeypatch):
     assert seen[0].full_url.endswith("/generation?id=gen-abc")
 
 
+def test_generation_stats_refuses_record_for_another_generation(monkeypatch):
+    """#892: a generation record whose id does not match the requested
+    generation must be refused, not accepted as the cost cross-check
+    for this request."""
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "data": {
+                            "id": "gen-OTHER",
+                            "total_cost": 0.5,
+                            "provider_name": "OtherProvider",
+                            "model": "m/y",
+                        }
+                    }
+                ).encode()
+            )
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: FakeOpener()
+    )
+    with pytest.raises(ValueError, match="does not match the request"):
+        providers.get_generation_stats(
+            "https://openrouter.ai/api/v1", "secret-test", "gen-abc", wait_s=0
+        )
+
+    # Control: a record for the requested generation is returned with
+    # its cost parsed as Decimal.
+    class MatchingOpener:
+        def open(self, request, timeout):
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "data": {
+                            "id": "gen-abc",
+                            "total_cost": 0.0012,
+                            "provider_name": "ProviderX",
+                            "model": "m/x",
+                        }
+                    }
+                ).encode()
+            )
+
+    monkeypatch.setattr(
+        providers.urllib.request, "build_opener", lambda *_: MatchingOpener()
+    )
+    result = providers.get_generation_stats(
+        "https://openrouter.ai/api/v1", "secret-test", "gen-abc", wait_s=0
+    )
+    assert result["id"] == "gen-abc"
+    assert result["total_cost"] == Decimal("0.0012")
+
+
 def test_generation_stats_reads_once_when_the_record_is_not_yet_visible(monkeypatch):
     """The record is eventually consistent; a caller that already has the
     cost must not wait for it."""

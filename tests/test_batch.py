@@ -675,3 +675,22 @@ def test_reconcile_length_truncated_answer_not_cached_claim_kept(tmp_path, monke
     assert batch.reconcile(OR, "k") == []
     assert cache.read(KEY) is None
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
+
+
+def test_submit_202_without_batch_id_refuses_and_keeps_claim(tmp_path, monkeypatch):
+    """#895: a 202 response carrying no usable batch id must stop at
+    submit — do not poll a None id, and keep the claim so the possibly
+    billed batch is never resubmitted (never-two-submissions)."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [(202, {})])
+    with pytest.raises(batch.BatchError, match="without a usable id"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert fake.calls == [("POST", "/batches", fake.calls[0][2])]
+    claim_path = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert claim_path.exists()
+    claim = json.loads(claim_path.read_text())
+    assert claim["batch_id"] is None
+    # The unresolved claim blocks any resubmit by a later call.
+    with pytest.raises(batch.BatchError, match="refusing to resubmit"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert len([c for c in fake.calls if c[0] == "POST"]) == 1

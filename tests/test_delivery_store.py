@@ -1617,6 +1617,80 @@ def test_record_attempt_response_must_precede_settlement(tmp_path):
             {"generation_id": "g2", "response_content": "[]"})
 
 
+def test_release_attempt_refuses_settled_attempt(tmp_path):
+    """#909: release_attempt only works on an unresolved reservation —
+    releasing a settled attempt refuses instead of erasing its
+    charge to not_sent/$0 (a billed charge wiped by a late proof)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-1", "0.20") is True
+    store.record_attempt_response(
+        job.job_id, "attempt-1",
+        {"generation_id": "g1", "response_content": "[]"})
+    assert store.settle_attempt(
+        job.job_id, "attempt-1", "0.20", details={"model": "m"}) is True
+    assert store.spend_state(job.job_id)["charged_usd"] == "0.20"
+
+    with pytest.raises(SpendSettlementConflict,
+                       match="only an unresolved reservation"):
+        store.release_attempt(job.job_id, "attempt-1", proof="never sent")
+    assert store.spend_state(job.job_id)["charged_usd"] == "0.20"
+    assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
+
+    # Control: releasing a still-reserved attempt works.
+    assert store.reserve_attempt(job.job_id, "attempt-2", "0.10") is True
+    assert store.release_attempt(job.job_id, "attempt-2", proof="never sent") is True
+
+
+def test_reserve_attempt_refused_under_closed_benchmark_experiment(tmp_path):
+    """#910: reserve_attempt re-checks the bound benchmark experiment
+    at reserve time — closing the experiment after binding refuses
+    new reservations (the bind-time check is a separate site)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.register_spend_cap("cap-1", "1.00")
+    store.register_benchmark_experiment(
+        "exp-1", "a" * 64, spend_cap_id="cap-1")
+    assert store.set_review_budget(
+        job.job_id, "0.50", benchmark_experiment_id="exp-1") is True
+
+    # Control: reserving under the open experiment works; settle it so
+    # the next reserve reaches the experiment check.
+    assert store.reserve_attempt(job.job_id, "before-close", "0.10") is True
+    assert store.settle_attempt(
+        job.job_id, "before-close", "0.05", details={"model": "m"}) is True
+
+    conn = store._connect()
+    try:
+        conn.execute(
+            "UPDATE benchmark_spend_experiments SET status = 'closed' "
+            "WHERE experiment_id = 'exp-1'")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(BudgetExceeded, match="benchmark experiment is closed"):
+        store.reserve_attempt(job.job_id, "after-close", "0.10")
+
+
+def test_save_review_result_rejects_non_initial_state(tmp_path):
+    """#913: save_review_result only accepts initial states
+    (ready/dry_run/blocked) — state='posted' (or any other) cannot
+    fabricate a result as if a POST had already happened."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+
+    for bad_state in ("posted", "posting", "bogus", ""):
+        with pytest.raises(ValueError, match="initial result state"):
+            store.save_review_result(
+                job.job_id, f"m-{bad_state}", {"comments": []}, state=bad_state)
+
+    # Control: an initial state saves.
+    assert store.save_review_result(
+        job.job_id, "m-ok", {"comments": []}, state="ready") is True
+    assert store.get_review_result(job.job_id)["state"] == "ready"
+
+
 def test_block_review_result_refuses_posted_and_dry_run(tmp_path):
     """#918: block_review_result's state allowlist refuses states
     other than ready/posting — a posted result (live GitHub review)
