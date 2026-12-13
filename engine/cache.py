@@ -137,6 +137,27 @@ def cache_key(model: str, prompt_version: str, reasoning: str | None,
     # request kwargs; ``pin`` (#981) is the resolved provider slug.
     # Both empty hashes exactly as legacy callers did, preserving
     # existing entries for default callers/tests.
+    # Depth guard first (#1243 CI): iterative, cycle-safe, and
+    # bounded — a recursive walk would itself blow the stack on the
+    # hostile input it exists to refuse, and on high-recursion-limit
+    # interpreters json.dumps alone happily serializes 3000-deep
+    # structures. Legitimate chat messages nest a handful of levels.
+    stack = [(messages, 0, frozenset())]
+    while stack:
+        value, depth, seen = stack.pop()
+        if depth > 100:
+            raise UnkeyableMessages(
+                "messages are not JSON-keyable: too deeply nested")
+        if isinstance(value, dict):
+            if id(value) in seen:
+                continue
+            seen = seen | {id(value)}
+            stack.extend((v, depth + 1, seen) for v in value.values())
+        elif isinstance(value, (list, tuple)):
+            if id(value) in seen:
+                continue
+            seen = seen | {id(value)}
+            stack.extend((v, depth + 1, seen) for v in value)
     try:
         payload = json.dumps(messages, sort_keys=True)
     except (TypeError, ValueError, RecursionError) as exc:
