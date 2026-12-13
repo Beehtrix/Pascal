@@ -3585,6 +3585,39 @@ def test_budgeted_openai_route_over_bound_prompt_usage_settles_at_reservation_ma
     assert len(calls) == 1
 
 
+def test_review_budget_refuses_non_finite_or_non_positive_rpc_cap():
+    """#896: ReviewBudget refuses a non-finite or non-positive
+    max_rpc_cost_usd at construction; an infinite cap would silently
+    disable the per-RPC ceiling in reserve()."""
+    for bad in (
+        Decimal("Infinity"),
+        Decimal("NaN"),
+        Decimal("-Infinity"),
+        Decimal("0"),
+        Decimal("-1"),
+    ):
+        with pytest.raises(
+            ValueError, match="max_rpc_cost_usd must be a finite positive amount"
+        ):
+            ReviewBudget(
+                ledger=object(),
+                job_id="job-1",
+                max_completion_tokens=100,
+                max_rpc_cost_usd=bad,
+            )
+    # Controls: a finite positive cap constructs (and is normalised to
+    # Decimal); no cap constructs with max_rpc_cost_usd None.
+    capped = ReviewBudget(
+        ledger=object(),
+        job_id="job-1",
+        max_completion_tokens=100,
+        max_rpc_cost_usd=Decimal("0.5"),
+    )
+    assert capped.max_rpc_cost_usd == Decimal("0.5")
+    uncapped = ReviewBudget(ledger=object(), job_id="job-1", max_completion_tokens=100)
+    assert uncapped.max_rpc_cost_usd is None
+
+
 def test_review_budget_reserve_refuses_non_finite_or_negative_maximum_charge():
     """#897: ReviewBudget.reserve refuses a negative or non-finite
     maximum_charge instead of sending it to the ledger as a
