@@ -6,6 +6,18 @@ import pytest
 from engine.executor import ephemeral_workspace, run_check
 
 
+def test_evidence_text_never_includes_argv(tmp_path):
+    """Regression #986: credential-bearing argv must not reach the LLM
+    verify prompt via evidence_text."""
+    result = run_check(
+        [sys.executable, "-c", "print('ok')", "Bearer-SUPERSECRET-token"],
+        workspace=tmp_path,
+    )
+    assert "SUPERSECRET" not in result.evidence_text()
+    assert "argv=" not in result.evidence_text()
+    assert "exit 0" in result.evidence_text()
+
+
 def test_run_check_executes_and_captures(tmp_path):
     result = run_check(
         [sys.executable, "-c", "print(sum(range(10)))"],
