@@ -817,3 +817,71 @@ def test_legacy_chat_refuses_length_truncated_and_never_caches_it(
     assert calls["n"] == 2  # retried, then refused
     key = cache.cache_key("m", "v1", None, msgs)
     assert cache.read(key) is None  # truncated text never cached
+
+
+def test_spend_details_refuses_record_served_by_another_provider():
+    """#893: _spend_details must not attest a generation record served
+    by a provider other than the priced slug; the provider match is
+    case-insensitive."""
+    common = dict(
+        actual_cost=Decimal("0.0011"),
+        generation_id="gen-893",
+        content="[]",
+        model="model-x",
+        slug="ProviderX",
+        max_prompt_tokens=1000,
+        max_completion_tokens=100,
+        served_model_names=(),
+        quantization="not-reported",
+        price_policy_id="openrouter:live-provider-catalog",
+    )
+    wrong = client_mod._spend_details(
+        {
+            "model": "model-x",
+            "provider_name": "OtherProvider",
+            "tokens_prompt": 10,
+            "tokens_completion": 5,
+        },
+        **common,
+    )
+    assert wrong["attestation_valid"] is False
+    right = client_mod._spend_details(
+        {
+            "model": "model-x",
+            "provider_name": "providerx",
+            "tokens_prompt": 10,
+            "tokens_completion": 5,
+        },
+        **common,
+    )
+    assert right["attestation_valid"] is True
+
+
+def test_inline_spend_details_refuses_record_served_by_another_provider():
+    """#893 twin: _inline_spend_details must not attest inline facts
+    served by a provider other than the priced slug; the provider
+    match is case-insensitive."""
+    common = dict(
+        generation_id="gen-893-inline",
+        content="[]",
+        model="model-x",
+        slug="ProviderX",
+        max_prompt_tokens=1000,
+        max_completion_tokens=100,
+        served_model_names=(),
+        quantization="not-reported",
+        price_policy_id="openrouter:live-provider-catalog",
+    )
+    wrong_facts = {
+        "total_cost": Decimal("0.0011"),
+        "provider_name": "OtherProvider",
+        "served_models": ["model-x"],
+        "selected_model": "model-x",
+        "inline_prompt_tokens": 10,
+        "inline_completion_tokens": 5,
+    }
+    _, wrong = client_mod._inline_spend_details(wrong_facts, **common)
+    assert wrong["attestation_valid"] is False
+    right_facts = dict(wrong_facts, provider_name="providerx")
+    _, right = client_mod._inline_spend_details(right_facts, **common)
+    assert right["attestation_valid"] is True
