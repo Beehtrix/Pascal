@@ -110,8 +110,13 @@ class Rule:
 def _clean_str_list(value: object, cap: int) -> tuple[str, ...]:
     if not isinstance(value, list):
         return ()
-    cleaned = [v.strip() for v in value if isinstance(v, str) and v.strip()]
-    return tuple(cleaned[:cap])
+    # Strip, drop junk, then dedup (first occurrence wins) BEFORE the
+    # cap slice: duplicates must not evict distinct valid trailing
+    # entries from the bounded list (#1007, mirroring _clean_linked_repos).
+    cleaned = dict.fromkeys(
+        v.strip() for v in value if isinstance(v, str) and v.strip()
+    )
+    return tuple(list(cleaned)[:cap])
 
 
 def parse_repo_config(text: str | None) -> RepoConfig:
