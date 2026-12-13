@@ -610,3 +610,24 @@ def test_rules_payload_skips_empty_text_entries():
             return {"source": "r.md", "text": ""}
 
     assert _rules_payload([_Rule()]) == []
+
+
+def test_memory_payload_drops_negative_counts():
+    """#932: entries with negative positive/negative counts are dropped
+    at the prompt boundary, never injected into the payload."""
+    from engine.prompt import _memory_payload
+
+    good = {
+        "signal": "confirmed-useful", "path": "a.py",
+        "finding_title": "t", "positive": 1, "negative": 0,
+    }
+    out = _memory_payload([good])
+    assert out == [{
+        "path": "a.py", "finding_title": "t",
+        "signal": "confirmed-useful", "positive": 1, "negative": 0,
+    }]
+    for kw in ({"positive": -2}, {"negative": -1}):
+        bad = dict(good, **kw)
+        assert _memory_payload([bad]) == []
+    # Zero counts are valid controls.
+    assert _memory_payload([dict(good, positive=0, negative=0)])[0]["positive"] == 0
