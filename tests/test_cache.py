@@ -12,6 +12,16 @@ def _write_file(directory, name, mtime):
     return path
 
 
+def test_cache_key_route_identity_distinguishes_routes():
+    """Regression #982: different routes must not collide."""
+    msgs = [{"role": "user", "content": "hi"}]
+    legacy = cache.cache_key("m", "v1", None, msgs)
+    direct = cache.cache_key("m", "v1", None, msgs, route="openai|https://api.openai.com/v1|temp=None")
+    orr = cache.cache_key("m", "v1", None, msgs, route="openrouter|https://openrouter.ai/api/v1|temp=0")
+    assert legacy != direct != orr
+    assert cache.cache_key("m", "v1", None, msgs, route="") == legacy
+
+
 def test_cache_dir_whitespace_only_defaults(tmp_path, monkeypatch):
     """Regression #978: REVIEW_CACHE_DIR=" " must default, not create " /"."""
     monkeypatch.setenv("REVIEW_CACHE_DIR", "   ")
