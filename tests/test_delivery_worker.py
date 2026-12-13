@@ -3290,6 +3290,89 @@ def test_attestation_invalid_with_outstanding_reservation(tmp_path):
     assert worker._attestation(claim)["valid"] is False
 
 
+def test_deliver_blocks_non_dict_attestation_instead_of_crashing(tmp_path):
+    """Regression #875: `result.get("attestation", {}).get("valid")`
+    only defaults when the key is *absent*; a present-but-corrupt
+    attestation (None/list/str/int — legacy/hand-seeded rows)
+    raised AttributeError to run_once's catch-all -> retry_later
+    forever, burning attempts as transient. A non-dict attestation
+    is simply unavailable: the guarded branch blocks terminally
+    with "required spend attestation unavailable". (Mutation-
+    verified: restoring the bare .get chain fails this test.)"""
+    import copy
+
+    for corrupt in (None, [], "valid", 123):
+        store = DeliveryStore(tmp_path / f"att-{type(corrupt).__name__}.sqlite3")
+        job = _job(store)
+        result = {
+            "repo": "owner/repo", "number": 17, "head_sha": "a" * 40,
+            "prompt_version": PROMPT_VERSION, "summary": "s",
+            "comments": [
+                {"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "b"}
+            ],
+            "rejected_comments": [],
+            "attestation": copy.deepcopy(corrupt),
+            "outcome": "ready",
+        }
+        store.save_review_result(
+            job.job_id, f"marker-{job.job_id}", result, state="ready"
+        )
+        github = FakeGitHub()
+        worker = DeliveryWorker(
+            store, cast(GitHubApp, github), _settings(),
+            budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        )
+        outcome = worker.run_once(worker_id="test", now=time.time())
+        assert outcome is not None and outcome["status"] == "blocked", corrupt
+        assert outcome.get("reason") == "attestation unavailable"
+        stored = store.get_review_result(job.job_id)
+        assert stored["state"] == "blocked"
+        assert "attestation" in (stored.get("reason") or "")
+        assert github.create_count == 0
+
+
+def test_deliver_blocks_missing_head_sha_instead_of_crashing(tmp_path):
+    """Regression #875: `result["head_sha"]` sat outside the
+    preflight try, so a stored result with a missing (or non-str)
+    head_sha raised KeyError to the catch-all -> retry_later
+    forever. A head_sha that cannot equal the PR's current head
+    routes to the existing head-changed blocked branch. Missing
+    attestation (valid dict) still reaches the head check.
+    (Mutation-verified: restoring `result["head_sha"]` fails
+    this test.)"""
+    for corrupt in ("missing", None, 123, ["a" * 40]):
+        tag = corrupt if isinstance(corrupt, str) else type(corrupt).__name__
+        store = DeliveryStore(tmp_path / f"sha-{tag}.sqlite3")
+        job = _job(store)
+        result = {
+            "repo": "owner/repo", "number": 17,
+            "prompt_version": PROMPT_VERSION, "summary": "s",
+            "comments": [
+                {"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "b"}
+            ],
+            "rejected_comments": [],
+            "attestation": {"valid": True},
+            "outcome": "ready",
+        }
+        if corrupt != "missing":
+            result["head_sha"] = corrupt
+        store.save_review_result(
+            job.job_id, f"marker-{job.job_id}", result, state="ready"
+        )
+        github = FakeGitHub()
+        worker = DeliveryWorker(
+            store, cast(GitHubApp, github), _settings(),
+            budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+        )
+        outcome = worker.run_once(worker_id="test", now=time.time())
+        assert outcome is not None and outcome["status"] == "blocked", corrupt
+        assert outcome.get("reason") == "PR head changed before review submission"
+        stored = store.get_review_result(job.job_id)
+        assert stored["state"] == "blocked"
+        assert "head changed" in (stored.get("reason") or "")
+        assert github.create_count == 0
+
+
 def test_non_finite_spend_details_block_instead_of_crashing_the_save(
     tmp_path, monkeypatch
 ):
