@@ -833,3 +833,44 @@ def test_readme_prerequisites_list_all_required_permissions():
         "**Webhooks: Active**",
     ):
         assert permission in prereq, permission
+
+
+def test_docker_local_model_docs_use_review_local_base_url(tmp_path, monkeypatch):
+    """Regression #885: README + .env.example routed Docker operators
+    to the host model via REVIEW_BASE_URL (the experiment hatch in
+    engine/config.py), which never consults LOCAL_API_KEY — its key
+    resolves from REVIEW_API_KEY / keyed routes / OPENROUTER_API_KEY,
+    so the documented sequence sent a placeholder cloud key to the
+    host model — while the correct knob, REVIEW_LOCAL_BASE_URL with
+    LOCAL_API_KEY + REVIEW_MODEL=auto, was documented three lines
+    later. The Step-6 Docker block also set only LOCAL_API_KEY, i.e.
+    container-localhost, where no model listens."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = " ".join((root / "README.md").read_text().split())
+    env_example = " ".join((root / ".env.example").read_text().split())
+    # The correct Docker knob, with key + model pin alongside it.
+    assert "REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1" in readme
+    assert "-e REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1" in readme
+    assert "-e REVIEW_MODEL=auto" in readme
+    assert "with REVIEW_LOCAL_BASE_URL # (e.g. a sidecar" in env_example
+    # The hatch must not be presented as the Docker local-model path.
+    assert "REVIEW_BASE_URL=http://host.docker.internal:8080/v1" not in readme
+    assert "host/sidecar model with REVIEW_BASE_URL" not in env_example
+
+    # The documented knob actually works: LOCAL_API_KEY +
+    # REVIEW_LOCAL_BASE_URL=host.docker.internal resolves to the
+    # local route carrying the local key (not a cloud fallback key).
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCAL_API_KEY", "your-local-key")
+    monkeypatch.setenv("REVIEW_MODEL", "auto")
+    monkeypatch.setenv(
+        "REVIEW_LOCAL_BASE_URL", "http://host.docker.internal:8080/v1"
+    )
+    s = Settings.from_env()
+    assert s.routes[0].provider == "local"
+    assert s.base_url == "http://host.docker.internal:8080/v1"
+    assert s.api_key == "your-local-key"
