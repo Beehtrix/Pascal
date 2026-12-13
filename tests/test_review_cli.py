@@ -1006,3 +1006,21 @@ def test_main_fix_applied_then_empty_diff_clears_stale_findings(monkeypatch, tmp
     out = capsys.readouterr().out
     assert "Stale blocker" not in out
     assert (tmp_path / "src" / "a.py").read_text() == "new\nkeep\n"
+
+
+def test_parse_unified_diff_drops_empty_filename_files():
+    """#935: a file whose headers yield no filename is dropped, never
+    emitted as {'filename': '', ...} into the PR dict."""
+    empty_named = (
+        "diff --git a/ b/\n--- a/\n+++ b/\n@@ -1 +1 @@\n-old\n+new\n"
+    )
+    assert cli.parse_unified_diff(empty_named) == []
+    mixed = empty_named + (
+        "diff --git a/z.py b/z.py\n--- a/z.py\n+++ b/z.py\n"
+        "@@ -1 +1 @@\n-x\n+y\n"
+    )
+    files = cli.parse_unified_diff(mixed)
+    assert [f["filename"] for f in files] == ["z.py"]
+    # Control: a normal diff is kept whole.
+    names = [f["filename"] for f in cli.parse_unified_diff(SAMPLE_DIFF)]
+    assert "src/a.py" in names and all(names)
