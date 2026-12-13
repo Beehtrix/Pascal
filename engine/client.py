@@ -1324,6 +1324,16 @@ def _recover_budgeted_response(
                         )
                     actual_cost = saved_cost
                 details = identity
+                # Re-derive the served model exactly like the live
+                # path (actual_model == model, #859): the live path
+                # folds a mismatch into attestation validity (spend
+                # settles, content refused), so recovery does the
+                # same — a foreign/absent journalled model invalidates
+                # the attestation instead of stranding the spend by
+                # blocking the settle.
+                if identity.get("model") != requested_model:
+                    details = dict(details)
+                    details["attestation_valid"] = False
                 # Mirror the OpenRouter branch (#1033): a journalled
                 # length-truncated response is settled at its usage
                 # charge but its attestation is invalidated, so the
