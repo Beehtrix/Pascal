@@ -177,3 +177,19 @@ def test_ephemeral_workspace_rejects_escaping_paths():
     with pytest.raises(ValueError):
         with ephemeral_workspace({"../evil.py": "x"}):
             pass
+
+
+def test_run_check_rejects_empty_or_invalid_argv(tmp_path):
+    """#930: an empty argv (or one with empty/non-string items) returns
+    an 'empty or invalid argv' result instead of raising."""
+    result = run_check([], workspace=tmp_path)
+    assert result.returncode is None
+    assert result.error == "empty or invalid argv"
+    assert result.argv == ()
+    for argv in ([""], ["true", ""], ["true", None]):
+        result = run_check(argv, workspace=tmp_path)
+        assert result.returncode is None
+        assert result.error == "empty or invalid argv"
+    # Control: a valid command still runs.
+    ok = run_check([sys.executable, "-c", "print('ok')"], workspace=tmp_path)
+    assert ok.returncode == 0 and ok.error is None
