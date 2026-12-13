@@ -84,6 +84,8 @@ docker run -d \
   -e REVIEW_MAX_REVIEW_COST_USD=0.50 \
   -e REVIEW_MAX_COMPLETION_TOKENS=2048 \
   -e LOCAL_API_KEY=your-local-key \
+  -e REVIEW_MODEL=auto \
+  -e REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1 \
   -v /host/path/to/key.pem:/app/private-key.pem:ro \
   -v pascal-data:/app/data \
   -p 8765:8765 \
@@ -342,7 +344,7 @@ Any OpenAI-compatible server on `http://localhost:8080/v1` works:
 - **vLLM**: `vllm serve <model> --port 8080`
 - **llama.cpp**: `./server -m model.gguf --port 8080`
 
-Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In Docker, use `REVIEW_BASE_URL=http://host.docker.internal:8080/v1` to reach the host model.
+Set `LOCAL_API_KEY` in `.env` (any non-empty string) and `REVIEW_MODEL=auto`. In Docker, use `REVIEW_LOCAL_BASE_URL=http://host.docker.internal:8080/v1` (with `LOCAL_API_KEY` + `REVIEW_MODEL=auto`) to reach the host model; `REVIEW_BASE_URL` is the separate experiment hatch and never sends `LOCAL_API_KEY`.
 
 ## Development
 
