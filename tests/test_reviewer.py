@@ -596,6 +596,22 @@ def test_verify_weird_digit_string_indices_skipped(monkeypatch, caplog):
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
 
+def test_verify_unicode_decimal_digit_indices_skipped(monkeypatch, caplog):
+    """Regression #947: str.isdecimal() is Unicode-aware — an
+    Arabic-Indic "١" index coerced to 1 and silently refuted that
+    finding with verify_failed left unset. Non-ASCII decimal digits
+    must be malformed (fail open, flagged), matching #723/#648."""
+    import logging
+    verdicts = json.dumps([
+        {"index": 0, "verdict": "confirmed", "evidence": "yes"},
+        {"index": "١", "verdict": "refuted", "evidence": "bad finding"},
+    ], ensure_ascii=False)
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe", "RefutedOne"]  # malformed -> kept, flagged
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
+
 
 def _deep_json_crashes(monkeypatch):
     """Make parsing of the deep-nesting payload crash deterministically.
