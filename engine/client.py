@@ -187,6 +187,21 @@ def _resolve_target(
     return model, slug, rate
 
 
+def _route_cache_identity(route, model: str, reasoning: str | None) -> str:
+    """Cache-key route component (#982).
+
+    Two routes serving the same model+messages can send different
+    request kwargs (temperature omitted vs 0, reasoning_effort kwarg
+    vs extra_body reasoning, distinct local endpoints for "auto"), so
+    their answers must not share a legacy cache entry. Identity is
+    provider + base_url + the temperature that would be sent.
+    """
+    temperature = providers.chat_temperature_for_request(
+        route.provider, route.base_url, model, reasoning
+    )
+    return f"{route.provider}|{route.base_url}|temp={temperature}"
+
+
 def _call_route(
     route: Route,
     messages: list[dict],
@@ -232,8 +247,9 @@ def _call_route(
             request_body["reasoning"] = {"effort": settings.reasoning}
         return batch.call(
             base_url=route.base_url, api_key=route.api_key or "", model=model,
-            custom_id=cache.cache_key(model, prompt_version,
-                                      settings.reasoning, messages),
+            custom_id=cache.cache_key(
+                model, prompt_version, settings.reasoning, messages,
+                route=_route_cache_identity(route, model, settings.reasoning)),
             request_body=request_body, provider_only=only,
             wait_s=settings.batch_wait_s)
 
@@ -899,9 +915,13 @@ def _call_budgeted_route(
                 )
             actual_cost = bounds.upper_charge(prompt_tokens, completion_tokens)
             actual_model = getattr(response, "model", None)
+            # Validity includes not-truncated at the journal stage (#1033):
+            # a crash between this record_response and the settle-fold
+            # below must not leave a journal recovery reads as valid.
             valid = (
                 actual_model == model
                 and completion_tokens <= budget.max_completion_tokens
+                and not truncated
             )
             details = response_identity | {
                 "model": actual_model,
@@ -1239,6 +1259,16 @@ def _recover_budgeted_response(
                     # real charge from above.
                     actual_cost = saved_cost
                 details = identity
+                # Mirror the OpenRouter branch (#1033): a journalled
+                # length-truncated response is settled at its usage
+                # charge but its attestation is invalidated, so the
+                # post-settle refusal below fires instead of returning
+                # partial content. (New journals already carry
+                # attestation_valid=False; this covers journals written
+                # before the journal-stage fix.)
+                if identity.get("truncated") is True:
+                    details = dict(details)
+                    details["attestation_valid"] = False
                 budget.settle(attempt["attempt_id"], actual_cost, details=details)
             except (SpendAttemptUnsettled, SpendBreachError):
                 raise
@@ -1373,7 +1403,8 @@ def chat(
             for member in route.models:
                 hit = cache.read(
                     cache.cache_key(
-                        member, prompt_version, settings.reasoning, messages
+                        member, prompt_version, settings.reasoning, messages,
+                        route=_route_cache_identity(route, member, settings.reasoning),
                     )
                 )
                 if hit is not None:
@@ -1408,7 +1439,8 @@ def chat(
             logger.warning("route %s@%s failed (%s) — trying next route",
                            route.model, route.provider, e)
             continue
-        cache.write(cache.cache_key(model, prompt_version,
-                                    settings.reasoning, messages), content)
+        cache.write(cache.cache_key(
+            model, prompt_version, settings.reasoning, messages,
+            route=_route_cache_identity(route, model, settings.reasoning)), content)
         return content
     raise last_err if last_err else RuntimeError("no routes configured")

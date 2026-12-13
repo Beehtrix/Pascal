@@ -710,3 +710,15 @@ def test_gitlab_list_directory_404_returns_empty_and_non404_propagates():
     client = _client([("/repository/tree", server_error)])
     with pytest.raises(urllib.error.HTTPError):
         client.list_directory("group/proj", "missing/dir", ref, 42)
+def test_gitlab_webhook_non_latin1_token_rejected_401_not_crash(tmp_path):
+    """Regression #961: a token header that cannot latin-1-encode
+    (e.g. "secret€") must 401 invalid_token — the try/except around
+    compare_digest is load-bearing; replacing it with the bare call
+    lets UnicodeEncodeError escape as a 500."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers = {"X-Gitlab-Token": "secret€", "X-Gitlab-Event-UUID": "evt-uni"}
+    body = json.dumps(_mr_payload()).encode()
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        401, {"status": "invalid_token"},
+    )
+    assert store.claim_next(worker_id="w") is None

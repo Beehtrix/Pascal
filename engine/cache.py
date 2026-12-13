@@ -50,6 +50,22 @@ def max_cache_age_s() -> int:
     return _env_positive_int("REVIEW_CACHE_MAX_AGE_DAYS", 30) * 86400
 
 
+def _is_cache_owned(path: Path) -> bool:
+    """True iff `path` is a Pascal response-cache file (#1036).
+
+    `cache.write` only ever emits `<40-hex-sha1>.json` (`cache_key`
+    output), so pruning must neither delete nor even COUNT any other
+    `*.json` in a shared REVIEW_CACHE_DIR (e.g. an operator's own
+    settings.json): ownership is the exact 40-char lowercase-hex stem.
+    """
+    stem = path.stem
+    return (
+        path.suffix == ".json"
+        and len(stem) == 40
+        and all(c in "0123456789abcdef" for c in stem)
+    )
+
+
 def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
                      now: float | None = None,
                      keep: Path | None = None) -> None:
@@ -62,7 +78,10 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
     repeat request re-billed silently. Age eviction still applies
     to it on later writes."""
     try:
-        entries = [p for p in directory.glob("*.json") if p.is_file()]
+        entries = [
+            p for p in directory.glob("*.json")
+            if p.is_file() and _is_cache_owned(p)
+        ]
     except OSError:
         return
     cutoff = (time.time() if now is None else now) - max_age_s
@@ -83,10 +102,18 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
 
 
 def cache_key(model: str, prompt_version: str, reasoning: str | None,
-              messages: list[dict]) -> str:
+              messages: list[dict], route: str = "", pin: str = "") -> str:
+    # ``route`` (#982) distinguishes routes that would send different
+    # request kwargs; ``pin`` (#981) is the resolved provider slug.
+    # Both empty hashes exactly as legacy callers did, preserving
+    # existing entries for default callers/tests.
     payload = json.dumps(messages, sort_keys=True)
-    return hashlib.sha1(
-        f"{model}::{prompt_version}::{reasoning}::{payload}".encode()).hexdigest()
+    seed = f"{model}::{prompt_version}::{reasoning}::{payload}"
+    if route:
+        seed = f"{seed}::{route}"
+    if pin:
+        seed = f"{seed}::pin={pin}"
+    return hashlib.sha1(seed.encode()).hexdigest()
 
 
 def read(key: str) -> str | None:
