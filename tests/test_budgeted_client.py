@@ -290,6 +290,33 @@ def test_budgeted_chat_refuses_an_inline_served_model_outside_the_priced_route(
     assert attempt["details"]["attestation_valid"] is False
 
 
+@pytest.mark.parametrize("bad_id", [None, "", 123])
+def test_budgeted_chat_refuses_a_response_with_no_generation_id(
+    tmp_path, monkeypatch, bad_id
+):
+    """#891: a response with no usable generation id cannot be attested
+    or cross-checked against the generation record, even when its inline
+    facts are otherwise valid. The reservation is retained (the request
+    may have been billed) and nothing is settled or served."""
+    response = _openrouter_inline_response()
+    response.id = bad_id
+    store, job, budget, settings, sent = _openrouter_harness(
+        monkeypatch,
+        tmp_path,
+        generation_stats=_unavailable_generation_record,
+        response=response,
+    )
+
+    with pytest.raises(SpendAttemptUnsettled, match="may be billed"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+    assert sent["calls"] == 1
+    attempt = store.spend_attempts(job.job_id)[-1]
+    assert attempt["state"] == "reserved"
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0.001200"
+
+
 def test_recovery_refuses_a_record_that_disagrees_with_the_journalled_response(
     tmp_path, monkeypatch
 ):
