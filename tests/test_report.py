@@ -88,6 +88,69 @@ def test_review_metrics_aggregates(tmp_path):
     assert [d["jobs"] for d in metrics["daily"]] == [1, 2]
 
 
+def test_metrics_skip_anomalous_costs_and_keep_cents(tmp_path):
+    """Regression #992: only canonical money text counts; huge sums exact."""
+    db_path = _seed(tmp_path)
+    # Seed one real job_id to attach anomalous settled rows to.
+    import sqlite3 as _sq
+    conn = _sq.connect(db_path)
+    job_id = conn.execute("SELECT job_id FROM review_jobs LIMIT 1").fetchone()[0]
+    amounts = ["-1.50", "abc", "NaN", "1_000.00", " 2.50 ", "Infinity"]
+    for i, amt in enumerate(amounts):
+        conn.execute(
+            "INSERT INTO spend_attempts"
+            " (job_id, attempt_id, reserved_usd, actual_usd, state, details_json, created_at)"
+            " VALUES (?, ?, '0.01', ?, 'settled', '{}', 0)",
+            (job_id, f"odd-{i}", amt),
+        )
+    # One huge canonical amount: prec must keep cents (.99) after summation.
+    conn.execute(
+        "INSERT INTO spend_attempts"
+        " (job_id, attempt_id, reserved_usd, actual_usd, state, details_json, created_at)"
+        " VALUES (?, 'huge-0', '0.01', ?, 'settled', '{}', 0)",
+        (job_id, "9" * 40 + ".99"),
+    )
+    conn.commit()
+    conn.close()
+    metrics = DeliveryStore(db_path, read_only=True).review_metrics()
+    # Anomalous rows skipped; canonical seeded 0.0030 + huge kept exact.
+    assert metrics["cost_usd_total"] == "9" * 40 + ".9930"
+
+
+def test_review_metrics_since_excludes_future_jobs(tmp_path):
+    """Regression #990: --since-days window must end at now."""
+    db_path = _seed(tmp_path)
+    w = DeliveryStore(db_path)
+    job = w.enqueue_review(
+        delivery_id="future-1", payload_sha256="f" * 64, repo="owner/repo",
+        number=99, head_sha="f" * 40, installation_id=3, prompt_version="v15",
+        received_at=time.time() + 365 * DAY,
+    )
+    w.save_review_result(job.job_id, "mf", {"comments": [
+        {"path": "a.py", "line": 1, "body": "**[minor/style] Future**"}]}, state="ready")
+    w.mark_review_posted(job.job_id, "mf", 42)
+    metrics = DeliveryStore(db_path, read_only=True).review_metrics(since=time.time() - 10 * DAY)
+    # 2 seeded recent jobs only; future job excluded.
+    assert metrics["total_jobs"] == 2
+
+
+
+def test_csv_rows_neutralize_formula_injection():
+    """Regression #989: leading =,+,-,@ must be prefixed with '."""
+    metrics = {"repos": [{"repo": "=2+2", "jobs": 1, "completed": 0,
+                          "posted_reviews": 0, "findings_total": 0,
+                          "findings_by_severity": {"blocker": 0, "major": 0, "minor": 0, "nit": 0, "unknown": 0},
+                          "cost_usd": "0"},
+                         {"repo": " =evil", "jobs": 1, "completed": 0,
+                          "posted_reviews": 0, "findings_total": 0,
+                          "findings_by_severity": {"blocker": 0, "major": 0, "minor": 0, "nit": 0, "unknown": 0},
+                          "cost_usd": "0"}]}
+    rows = report_mod._csv_rows(metrics)
+    assert rows[0]["repo"].startswith("'")
+    assert rows[1]["repo"].startswith("'")
+
+
+
 def test_review_metrics_since_filter(tmp_path):
     db_path = _seed(tmp_path)
     store = DeliveryStore(db_path, read_only=True)

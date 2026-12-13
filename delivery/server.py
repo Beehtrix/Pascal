@@ -398,7 +398,7 @@ def create_server(
     platform: str = "github",
 ) -> ThreadingHTTPServer:
     """Create an HTTP listener; loopback-only by default, TLS belongs upstream."""
-    if not secret:
+    if not secret or not secret.strip():
         raise ValueError("GitHub webhook secret is required")
 
     class Handler(BaseHTTPRequestHandler):
@@ -413,29 +413,35 @@ def create_server(
 
         def _send(self, status: int, value: dict) -> None:
             raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+            except ConnectionError:
+                pass  # peer gone (#987): nothing to report to
 
         def _send_html(self, status: int, html: str) -> None:
             raw = html.encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            # The dashboard asks operators to type the webhook secret:
-            # never frameable or sniffable (#387).
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header(
-                "Content-Security-Policy", "frame-ancestors 'none'"
-            )
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                # The dashboard asks operators to type the webhook secret:
+                # never frameable or sniffable (#387).
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header(
+                    "Content-Security-Policy", "frame-ancestors 'none'"
+                )
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+            except ConnectionError:
+                pass  # peer gone (#987)
 
         def _authorized(self) -> bool:
             provided = self.headers.get("X-Pascal-Secret", "")
@@ -623,7 +629,7 @@ def main() -> int:
     configure_logging()
     load_dotenv()
     secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "")
-    if not secret:
+    if not secret or not secret.strip():
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")
     host = os.environ.get("GITHUB_WEBHOOK_HOST", "127.0.0.1")
     try:

@@ -809,6 +809,8 @@ def _call_budgeted_route(
             "quantization": bounds.quantization,
             "price_policy_id": bounds.price_policy_id,
             "served_model_names": list(bounds.served_model_names),
+            # Journalled so crash recovery applies the same refusal (#994).
+            "truncated": truncated,
         }
         if is_openrouter:
             response_identity["inline_spend_facts"] = {
@@ -932,6 +934,12 @@ def _call_budgeted_route(
                 "reservation bound and the review is refused",
                 recoverable=False,
             )
+        if truncated:
+            # Fold truncation into attestation before settle (#994): a
+            # settled length-truncated answer must never be resurrected
+            # by cached_response/recovery as a valid review.
+            details = dict(details)
+            details["attestation_valid"] = False
         budget.settle(attempt_id, actual_cost, details=details)
         if truncated:
             raise SpendAttemptUnsettled(
@@ -1162,6 +1170,9 @@ def _recover_budgeted_response(
                 )
                 if recovered_cost is None:
                     raise ValueError("no reportable cost in the journalled response")
+                if identity.get("truncated") is True:
+                    details = dict(details)
+                    details["attestation_valid"] = False
                 budget.settle(attempt["attempt_id"], recovered_cost, details=details)
             except (SpendAttemptUnsettled, SpendBreachError):
                 raise
