@@ -412,16 +412,37 @@ class DeliveryStore:
                 job_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
                 }
+                # Structural 4-col UNIQUE detection via PRAGMA
+                # index_list/index_info (#971): SQLite stores the
+                # creator's verbatim DDL, so a case-sensitive regex on
+                # table sql misses lowercase/non-canonical spellings
+                # and the #47 symptom recurs. The regex (now
+                # case-insensitive) stays as a belt-and-braces fallback
+                # for autoindexes index_list might not surface.
                 table_row = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'review_jobs'"
                 ).fetchone()
                 table_sql = table_row[0] if table_row and table_row[0] else ""
-                needs_rebuild = bool(
-                    re.search(
-                        r"UNIQUE\s*\(\s*repo,\s*number,\s*head_sha,\s*prompt_version\s*\)",
-                        table_sql,
+                _four = ["repo", "number", "head_sha", "prompt_version"]
+                needs_rebuild = False
+                for _idx in conn.execute("PRAGMA index_list(review_jobs)"):
+                    # (seq, name, unique, origin, partial)
+                    if not _idx[2]:
+                        continue
+                    _cols = [r[2] for r in conn.execute(
+                        f"PRAGMA index_info({_idx[1]!r})")]
+                    # index_info row: (seqno, cid, name); expression
+                    # indexes yield name=None and never match _four.
+                    if _cols == _four:
+                        needs_rebuild = True
+                        break
+                if not needs_rebuild:
+                    needs_rebuild = bool(
+                        re.search(
+                            r"UNIQUE\s*\(\s*repo,\s*number,\s*head_sha,\s*prompt_version\s*\)",
+                            table_sql, re.IGNORECASE,
+                        )
                     )
-                )
                 needs_pass_mode = "pass_mode" not in job_columns
                 if needs_pass_mode or needs_rebuild:
                     # Snapshot FK violations before migrating (#702):

@@ -1188,6 +1188,38 @@ def _legacy_pre_pass_mode_db(path, *, stale_scratch=False, orphan=False):
     return path
 
 
+def test_pre_pass_mode_rebuild_detects_lowercase_unique(tmp_path):
+    """Regression #971: lowercase 4-col UNIQUE must still trigger rebuild."""
+    path = tmp_path / "lower.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "create table review_jobs ("
+        "job_id text primary key, repo text not null, "
+        "number integer not null, head_sha text not null, "
+        "installation_id integer not null, prompt_version text not null, "
+        "state text not null, created_at real not null, "
+        "updated_at real not null, attempt_count integer not null default 0, "
+        "lease_owner text, lease_token text, lease_until real, "
+        "unique (repo, number, head_sha, prompt_version))"
+    )
+    conn.execute(
+        "insert into review_jobs (job_id, repo, number, head_sha, "
+        "installation_id, prompt_version, state, created_at, updated_at) "
+        "values ('legacy-job', 'owner/repo', 17, ?, 3, 'v5', 'queued', 1, 1)",
+        ("a" * 40,),
+    )
+    conn.commit()
+    conn.close()
+    store = DeliveryStore(path)
+    # pass_mode now part of the key: second pass_mode for same head queues.
+    res1 = _enqueue(store, delivery_id="d1", digest="a" * 64,
+                    head_sha="a" * 40, pass_mode="single")
+    res2 = _enqueue(store, delivery_id="d2", digest="b" * 64,
+                    head_sha="a" * 40, pass_mode="per_file")
+    assert res1.job_id == "legacy-job"  # dedupe onto rebuilt row
+    assert res2.created or res2.job_id != res1.job_id
+
+
 def test_pascal_commands_column_order_not_contract(tmp_path):
     """Regression #972: ALTER-appended vs fresh order both serve queries."""
     # Fresh path (source_kind before created_at in _SCHEMA).
