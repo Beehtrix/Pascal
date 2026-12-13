@@ -1424,6 +1424,38 @@ def test_worker_polls_reaction_feedback_for_stored_findings(tmp_path, monkeypatc
     assert rows == [(99, "negative", 1), (99, "positive", 2)]
 
 
+def test_worker_reaction_poll_skips_non_scalar_comment_fields(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    _job(store)
+    github = ConversationalGitHub(review_comments=[
+        # A record whose path/line/body is not the scalar shape Pascal posts
+        # cannot match a stored finding; it must be skipped, not raise.
+        {"id": 97, "path": ["src/a.py"], "line": 1, "body": _STORED_FINDING["body"],
+         "reactions": {"+1": 5}},
+        {"id": 98, "path": "src/a.py", "line": True, "body": _STORED_FINDING["body"],
+         "reactions": {"+1": 5}},
+        {"id": 99, "path": "src/a.py", "line": 1, "body": {"text": "x"},
+         "reactions": {"+1": 5}},
+        {"id": 100, "path": "src/a.py", "line": 1, "body": _STORED_FINDING["body"],
+         "reactions": {"+1": 2, "-1": 1}},
+    ])
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        rows = conn.execute(
+            "SELECT comment_id, sentiment, reaction_count "
+            "FROM comment_feedback WHERE repo = 'owner/repo' "
+            "ORDER BY comment_id, sentiment"
+        ).fetchall()
+    assert rows == [(100, "negative", 1), (100, "positive", 2)]
+
+
 class LinkedIssueGitHub(FakeGitHub):
     def __init__(self, *, body="Closes #42", issue=None, fail=False):
         super().__init__()
