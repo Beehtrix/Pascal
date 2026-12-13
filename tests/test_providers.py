@@ -960,6 +960,33 @@ def test_cost_bound_refuses_endpoint_without_supported_parameter_list(monkeypatc
         "https://openrouter.ai/api/v1", "m/x", "Pinned", "k")
     assert bounds.completion_limit_parameter == "max_completion_tokens"
 
+def test_cost_bound_refuses_provider_outside_route_allowlist(monkeypatch):
+    """#900: a pinned provider not in the route allowlist is refused by
+    provider_cost_bounds itself (the last-line guard after upstream
+    filtering); an allowlist entry matching case-insensitively, or a
+    blank-only allowlist (no restriction), still prices."""
+    endpoint = _ep(
+        "Pinned", "0.000001", "0.000002", context_length=4000,
+        supported_parameters=["max_completion_tokens"])
+    monkeypatch.setattr(providers, "fetch_endpoints", lambda *a: [endpoint])
+    with pytest.raises(
+            providers.UnpriceableRoute, match="violates the route allowlist"):
+        providers._catalog_cache.clear()
+        providers.provider_cost_bounds(
+            "https://openrouter.ai/api/v1", "m/x", "Pinned", "k",
+            allowed_providers=("Other",))
+    # Control: case-insensitive match, and blank-only allowlist, price.
+    providers._catalog_cache.clear()
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k",
+        allowed_providers=("pinned",))
+    assert bounds.prompt_rate == Decimal("0.000001")
+    providers._catalog_cache.clear()
+    bounds = providers.provider_cost_bounds(
+        "https://openrouter.ai/api/v1", "m/x", "Pinned", "k",
+        allowed_providers=("", None))
+    assert bounds.prompt_rate == Decimal("0.000001")
+
 
 def test_cost_bound_uses_a_supported_token_limit_alias(monkeypatch):
     endpoint = _ep(
@@ -1263,6 +1290,23 @@ def test_openai_cost_bounds_apply_the_high_context_price_tier():
         Decimal("0.20") / Decimal("1000000") * bounds.max_prompt_tokens
         + Decimal("0.75") / Decimal("1000000") * 1024
     )
+
+def test_openai_cost_bounds_refuse_prompt_bound_beyond_luna_context():
+    """#899: a serialized prompt bound over 1,050,000 exceeds the direct
+    GPT-6 Luna context — openai_cost_bounds refuses it as UnpriceableRoute
+    instead of pricing prompts beyond the model's context. A small prompt
+    still prices with its conservative bound."""
+    over_context = [{"role": "user", "content": "x" * 1_100_000}]
+    with pytest.raises(
+            providers.UnpriceableRoute,
+            match="conservative prompt bound exceeds GPT-6 Luna context"):
+        providers.openai_cost_bounds(
+            "https://api.openai.com/v1", "gpt-6-luna", over_context)
+    # Control: a small prompt prices at its serialized bound.
+    bounds = providers.openai_cost_bounds(
+        "https://api.openai.com/v1", "gpt-6-luna",
+        [{"role": "user", "content": "hello"}])
+    assert bounds.max_prompt_tokens == 4259
 
 
 def test_openai_usage_cost_upper_bound_uses_actual_context_tier():
