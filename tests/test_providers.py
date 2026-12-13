@@ -1488,3 +1488,23 @@ def test_catalog_single_flight_waiters_share_one_fetch(monkeypatch):
     assert out["waiter"] == [{"model": "a/model"}]
     assert out["other"] == [{"model": "b/model"}]
     assert counts == {"a/model": 1, "b/model": 1}
+
+
+def test_serialized_prompt_bound_rejects_empty_messages():
+    """#906: _serialized_prompt_bound refuses empty/non-list messages
+    instead of pricing an empty prompt (which would return a bound
+    sized only by the constant slack)."""
+    from engine.providers import (
+        UnpriceableRoute,
+        _serialized_prompt_bound,
+        direct_cost_bounds,
+    )
+
+    for bad in ([], None, "x", 0):
+        with pytest.raises(UnpriceableRoute, match="non-empty chat messages"):
+            _serialized_prompt_bound(bad, "test-route")
+    with pytest.raises(UnpriceableRoute, match="non-empty chat messages"):
+        direct_cost_bounds("local", "http://localhost:1234/v1", "m", [])
+    # Control: non-empty messages bound.
+    assert _serialized_prompt_bound(
+        [{"role": "user", "content": "hi"}], "test-route") == 4256
