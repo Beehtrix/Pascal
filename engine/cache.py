@@ -83,11 +83,15 @@ def _prune_cache_dir(directory: Path, max_files: int, max_age_s: float,
 
 
 def cache_key(model: str, prompt_version: str, reasoning: str | None,
-              messages: list[dict], pin: str = "") -> str:
-    # ``pin`` (#981): slug of the provider the request would be pinned
-    # to. Empty pin hashes exactly as legacy callers did.
+              messages: list[dict], route: str = "", pin: str = "") -> str:
+    # ``route`` (#982) distinguishes routes that would send different
+    # request kwargs; ``pin`` (#981) is the resolved provider slug.
+    # Both empty hashes exactly as legacy callers did, preserving
+    # existing entries for default callers/tests.
     payload = json.dumps(messages, sort_keys=True)
     seed = f"{model}::{prompt_version}::{reasoning}::{payload}"
+    if route:
+        seed = f"{seed}::{route}"
     if pin:
         seed = f"{seed}::pin={pin}"
     return hashlib.sha1(seed.encode()).hexdigest()

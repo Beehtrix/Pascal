@@ -42,7 +42,6 @@ from .webhook import MAX_BODY_BYTES
 
 logger = logging.getLogger(__name__)
 
-GITLAB_API_VERSION_PATH = "/api/v4"
 _MAX_PAGES = 30
 _SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _PROJECT_PART_RE = re.compile(r"[A-Za-z0-9_.-]+")
@@ -161,6 +160,17 @@ class GitLabClient:
     def _diffs_to_files(diffs: list[dict]) -> list[dict]:
         files = []
         for diff in diffs:
+            # #967: too_large/collapsed mean GitLab withheld this
+            # file's diff content; mapping it to "" would review an
+            # oversized text change as clean. Fail closed (strict
+            # True only, mirroring compare_timeout #804); binary
+            # files (diff None, flags absent) still map to "".
+            if diff.get("too_large") is True or diff.get("collapsed") is True:
+                raise ValueError(
+                    "GitLab diff incomplete for "
+                    f"{diff.get('new_path') or diff.get('old_path')!r} "
+                    "(too_large/collapsed): refusing empty patch"
+                )
             filename = diff.get("new_path") or diff.get("old_path") or ""
             patch = diff.get("diff")
             if isinstance(patch, str):

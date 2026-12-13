@@ -162,7 +162,6 @@ ROUTES: list[RouteSpec] = [
 # by model id. An explicit route outside ROUTES is still honored — it is the
 # documented escape hatch for a one-off experiment; with no model pinned it
 # inherits the endpoint's ROUTES candidate (or the chain head's) (#746).
-DEFAULT_BASE_URL = "https://integrate.api.nvidia.com/v1"
 # Local model base URL. Override with REVIEW_LOCAL_BASE_URL env var.
 # Defaults to Ollama's default port (11434) /v1 path, but many users run
 # vLLM/llama.cpp on 8080. Can be set to any OpenAI-compatible endpoint.

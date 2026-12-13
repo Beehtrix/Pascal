@@ -213,6 +213,19 @@ def _pin_slug(route, model: str, settings: Settings,
         return ""
     only = (pin.get("provider") or {}).get("only") or []
     return only[0] if only else ""
+def _route_cache_identity(route, model: str, reasoning: str | None) -> str:
+    """Cache-key route component (#982).
+
+    Two routes serving the same model+messages can send different
+    request kwargs (temperature omitted vs 0, reasoning_effort kwarg
+    vs extra_body reasoning, distinct local endpoints for "auto"), so
+    their answers must not share a legacy cache entry. Identity is
+    provider + base_url + the temperature that would be sent.
+    """
+    temperature = providers.chat_temperature_for_request(
+        route.provider, route.base_url, model, reasoning
+    )
+    return f"{route.provider}|{route.base_url}|temp={temperature}"
 
 
 def _call_route(
@@ -271,6 +284,7 @@ def _call_route(
             base_url=route.base_url, api_key=route.api_key or "", model=model,
             custom_id=cache.cache_key(
                 model, prompt_version, settings.reasoning, messages,
+                route=_route_cache_identity(route, model, settings.reasoning),
                 pin=(pin_slug if pin_slug is not None else (slug or ""))),
             request_body=request_body, provider_only=only,
             wait_s=settings.batch_wait_s)
@@ -1456,7 +1470,10 @@ def chat(
                         member_pin = ""
                 hit = cache.read(cache.cache_key(
                     member, prompt_version, settings.reasoning,
-                    messages, pin=member_pin))
+                    messages,
+                    route=_route_cache_identity(
+                        route, member, settings.reasoning),
+                    pin=member_pin))
                 if hit is not None:
                     return hit
         try:
@@ -1504,6 +1521,8 @@ def chat(
                                                messages, slug)
         cache.write(cache.cache_key(model, prompt_version,
                                     settings.reasoning, messages,
+                                    route=_route_cache_identity(
+                                        route, model, settings.reasoning),
                                     pin=write_pin), content)
         return content
     raise last_err if last_err else RuntimeError("no routes configured")
