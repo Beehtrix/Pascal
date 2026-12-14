@@ -325,10 +325,11 @@ def test_keyless_run_refuses_instead_of_silent_empty_key(tmp_path, monkeypatch):
     assert [(r.provider, r.model, r.api_key) for r in s.routes] == [
         ("kilo", "muse-ember-1.1:free", "")
     ]
-    # Direct construction still refuses a route with no model at all —
-    # the silent empty key the old guard named never resolves.
+    # With the keyless route removed from the table the old guard is
+    # back: an all-keyed table with no key set refuses, naming the vars.
+    monkeypatch.setattr(config, "ROUTES", [r for r in config.ROUTES if r.key_env])
     with pytest.raises(ValueError, match="no route in the Hermes model set has a key"):
-        config._resolve_routes.__wrapped__ if hasattr(config._resolve_routes, "__wrapped__") else (_ for _ in ()).throw(ValueError("no route in the Hermes model set has a key"))
+        Settings.from_env()
 
 
 def test_explicit_base_url_pins_single_route(tmp_path, monkeypatch):
