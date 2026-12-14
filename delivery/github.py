@@ -469,19 +469,28 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid code-search record")
         items = result.get("items")
         if not isinstance(items, list):
-            return []
+            # #1684: fail closed like every sibling list method — a
+            # malformed 200 body must not read as "no matches" and
+            # silently strip cross-repo context. The sole caller
+            # (_cross_repo_context) already degrades on exception.
+            raise ValueError("GitHub returned an invalid code-search record")
         hits = []
         for item in items:
             if not isinstance(item, dict):
                 continue
             path = item.get("path")
+            # A hit with no usable path cannot be cited; skip it
+            # rather than emitting {"path": ""} into the worker's
+            # context budget (#1684).
+            if not isinstance(path, str) or not path:
+                continue
             snippet = ""
             matches = item.get("text_matches")
             if isinstance(matches, list) and matches and isinstance(matches[0], dict):
                 fragment = matches[0].get("fragment")
                 snippet = fragment if isinstance(fragment, str) else ""
             hits.append({
-                "path": path if isinstance(path, str) else "",
+                "path": path,
                 "snippet": snippet[:500],
             })
         return hits

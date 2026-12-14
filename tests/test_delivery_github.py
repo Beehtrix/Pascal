@@ -582,6 +582,43 @@ def test_get_issue_fetches_issue_record(tmp_path, monkeypatch):
         app.get_issue("owner/repo", 0, 3)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"message": "Validation Failed"},
+        {"total_count": 0},
+        {"items": {"path": "a.py"}},
+        {"items": None},
+    ],
+)
+def test_search_code_refuses_malformed_payload(tmp_path, monkeypatch, payload):
+    """Regression #1684: a dict without a list `items` must raise
+    ValueError like every sibling list method, not fail open to []
+    (indistinguishable from "no matches")."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: payload)
+    with pytest.raises(ValueError, match="invalid code-search record"):
+        app.search_code("owner/sibling", "sym", 3)
+
+
+def test_search_code_skips_hits_without_usable_path(tmp_path, monkeypatch):
+    """Regression #1684: a hit whose path is not a non-empty string
+    is skipped instead of emitting {"path": ""} into the worker's
+    cross-repo context budget."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"items": [
+        {"path": "src/ok.py", "text_matches": [{"fragment": "hit"}]},
+        {"path": 7, "text_matches": [{"fragment": "bad"}]},
+        {"path": "", "text_matches": [{"fragment": "bad2"}]},
+        {"text_matches": [{"fragment": "bad3"}]},
+    ]})
+    assert app.search_code("owner/sibling", "sym", 3) == [
+        {"path": "src/ok.py", "snippet": "hit"}
+    ]
+
+
 def test_search_code_maps_items_and_fragments(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
