@@ -579,7 +579,7 @@ class Settings:
         # which range-checks min_confidence to [0, 1].
         bounds = (
             ("min_confidence", 0.0, 1.0),
-            ("timeout_s", 0.0, None, True),  # > 0 (exclusive low)
+            ("timeout_s", 0.0, 86400.0, True),  # > 0, at most one day
             ("max_blended_rate", 0.0, None),
             ("batch_wait_s", 0.0, None),
         )
@@ -591,7 +591,8 @@ class Settings:
                 high is not None and value > high
             ):
                 msg = (
-                    f"{name} must be in ({low}, +inf)" if exclusive
+                    f"{name} must be in ({low}, {high}]" if exclusive and high is not None
+                    else f"{name} must be in ({low}, +inf)" if exclusive
                     else f"{name} must be in [{low}, {high}]"
                     if high is not None
                     else f"{name} must be >= {low}"
