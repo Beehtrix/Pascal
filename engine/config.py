@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import logging.handlers
 import math
 import os
 from dataclasses import dataclass
@@ -444,17 +445,43 @@ def _resolve_routes(
     return tuple(chain)
 
 
-def configure_logging() -> None:
+def log_file(role: str) -> Path:
+    """Where ``role`` ("worker"/"server") writes its log file.
+
+    Anchored beside ``REVIEW_DELIVERY_DB`` — the ledger already names the
+    deployment's data dir, so the logs need no second knob; ``data/`` is
+    gitignored. Both processes log here because a review that blocks in
+    the worker is only explicable next to the delivery the server took.
+    """
+    db = Path(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    return db.parent / "logs" / f"{role}.log"
+
+
+def configure_logging(log_to: Path | None = None) -> None:
     """Configure root logging once for a long-lived entrypoint (#386).
 
     Shared by the server and worker mains so the two processes cannot
     drift: without this the worker's INFO logs hit the WARNING default
     and are silently dropped. basicConfig is a no-op if the root
     logger already has handlers (e.g. under a test harness).
+
+    ``log_to`` adds a rotating file handler alongside stderr. stdout
+    alone lost the 10:33 blocked-review traceback when the process was
+    started from a terminal that later closed; the file survives.
     """
+    handlers = None
+    if log_to is not None:
+        log_to.parent.mkdir(parents=True, exist_ok=True)
+        handlers = [
+            logging.StreamHandler(),
+            logging.handlers.RotatingFileHandler(
+                log_to, maxBytes=5 * 1024 * 1024, backupCount=3
+            ),
+        ]
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=handlers,
     )
 
 
