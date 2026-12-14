@@ -486,7 +486,10 @@ class GitHubApp:
             # (_cross_repo_context) already degrades on exception.
             raise ValueError("GitHub returned an invalid code-search record")
         hits = []
-        for item in items:
+        # #1676: enforce on the way in the per_page=10 requested above —
+        # a misbehaving/proxied/mocked transport returning 100k items
+        # must not materialize 100k hit dicts (the worker uses only [:3]).
+        for item in items[:10]:
             if not isinstance(item, dict):
                 continue
             path = item.get("path")
@@ -501,7 +504,7 @@ class GitHubApp:
                 fragment = matches[0].get("fragment")
                 snippet = fragment if isinstance(fragment, str) else ""
             hits.append({
-                "path": path,
+                "path": path[:500],
                 "snippet": snippet[:500],
             })
         return hits
