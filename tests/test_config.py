@@ -210,6 +210,21 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
         with pytest.raises(ValueError, match="verify_exec_cmd"):
             Settings(**base, verify_exec_cmd=bad_cmd)
 
+    # Regression #1349: reasoning gets the same hygiene as sibling
+    # strings — non-string/blank refused at construction, padded
+    # values stripped, whitespace-only env maps to None.
+    assert Settings(**base, reasoning="medium").reasoning == "medium"
+    assert Settings(**base, reasoning="none").reasoning == "none"
+    assert Settings(**base, reasoning=" high ").reasoning == "high"
+    for bad_reasoning in (123, b"high", ["high"], "   ", ""):
+        with pytest.raises(ValueError, match="reasoning must be a non-empty"):
+            Settings(**base, reasoning=bad_reasoning)
+    monkeypatch.setenv("REVIEW_REASONING", "   ")
+    assert Settings.from_env().reasoning is None
+    monkeypatch.setenv("REVIEW_REASONING", " high ")
+    assert Settings.from_env().reasoning == "high"
+    monkeypatch.delenv("REVIEW_REASONING", raising=False)
+
     # The env boundary goes through the same validation.
     monkeypatch.setenv("REVIEW_PASS_MODE", "bogus-mode")
     with pytest.raises(ValueError, match="unknown pass_mode"):
