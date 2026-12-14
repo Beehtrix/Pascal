@@ -159,6 +159,12 @@ ROUTES: list[RouteSpec] = [
         "muse-ember-1-1:free",
         "CROWLLM_API_KEY",
     ),
+    RouteSpec(
+        "kilo",
+        "https://ai-gateway.kilo.ai/api/v1",
+        "muse-ember-1.1:free",
+        "",  # keyless endpoint — always in the chain, no key required
+    ),
     # RouteSpec(
     #     "nvidia",
     #     "https://integrate.api.nvidia.com/v1",
@@ -184,7 +190,7 @@ ROUTES: list[RouteSpec] = [
 # Local fallback route: an operator-hosted OpenAI-compatible endpoint
 # (Ollama/vLLM/llama.cpp/a local gateway). When LOCAL_API_KEY is set, the
 # local route is appended AFTER every cloud route in the chain, so a run
-# falls back to it only when OpenRouter/CrowLLM (and any other keyed route)
+# falls back to it only when OpenRouter/CrowLLM/Kilo (and any other keyed route)
 # fail — it never shadows a working cloud route. Override the endpoint
 # with REVIEW_LOCAL_BASE_URL and the model with REVIEW_MODEL (default
 # "auto", which such gateways commonly accept as "route me").
@@ -292,7 +298,10 @@ def _local_route(model: str | None = None) -> Route | None:
 
 
 def _keyed_routes() -> list[Route]:
-    """Every ROUTES entry whose key env var is set — the usable chain.
+    """Every ROUTES entry usable without an operator key — the usable chain.
+
+    A keyed entry appears only when its key env var is set; a keyless
+    entry (``key_env=""``) always appears, carrying an empty key.
 
     Non-OpenRouter model lists resolve to one single-model Route each
     (ordered fallbacks — no catalog to rank them by); OpenRouter lists
@@ -306,8 +315,8 @@ def _keyed_routes() -> list[Route]:
         if not models:
             raise ValueError(
                 f"ROUTES entry {spec.provider}@{spec.base_url} lists no models")
-        api_key = os.environ.get(spec.key_env, "").strip()
-        if not api_key:
+        api_key = os.environ.get(spec.key_env, "").strip() if spec.key_env else ""
+        if spec.key_env and not api_key:
             continue
         if len(models) > 1 and providers.is_openrouter(spec.base_url):
             keyed.append(Route(provider=spec.provider, base_url=spec.base_url,
@@ -373,6 +382,8 @@ def _resolve_routes(
             )
         keyed_match = next((r for r in keyed if model in r.models), None)
         if keyed_match is None:
+            # A key_env="" entry is keyless by design (and keyed_match is
+            # None only for a keyed entry) — name the env var to set.
             raise ValueError(
                 f"REVIEW_MODEL={model!r} is in the Hermes set but its key env var "
                 f"({entry.key_env}) is not set in the project .env — refusing to run keyless."
@@ -391,7 +402,7 @@ def _resolve_routes(
             return (local,)
         raise ValueError(
             "no route in the Hermes model set has a key — set one of "
-            + ", ".join(sorted({s.key_env for s in ROUTES} | {"LOCAL_API_KEY"}))
+            + ", ".join(sorted({s.key_env for s in ROUTES if s.key_env} | {"LOCAL_API_KEY"}))
             + " in the project .env"
         )
     # Local fallback (#local-fallback): with LOCAL_API_KEY configured, the
