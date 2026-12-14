@@ -3843,3 +3843,85 @@ def test_lease_seconds_rejects_a_bool_text_or_non_positive(tmp_path, bad):
             max_completion_tokens=100,
             lease_seconds=bad,
         )
+
+
+def test_finite_or_none_sanitizes_only_non_finite_floats():
+    """Regression #1701: no test covered _finite_or_none's #873
+    sanitization — mutating it to return the value verbatim kept the
+    worker suite green while re-opening the attestation crash (a
+    legacy details row carrying Infinity/NaN crashes
+    save_review_result(allow_nan=False)). Pin the top-level contract:
+    non-finite floats -> None; finite/non-float values verbatim."""
+    from delivery.worker import _finite_or_none
+
+    assert _finite_or_none(float("inf")) is None
+    assert _finite_or_none(float("-inf")) is None
+    assert _finite_or_none(float("nan")) is None
+    assert _finite_or_none(0.0) == 0.0
+    assert _finite_or_none(1.5) == 1.5
+    assert _finite_or_none(10) == 10
+    assert _finite_or_none("model-x") == "model-x"
+    assert _finite_or_none(None) is None
+    assert _finite_or_none(True) is True
+
+
+def test_attestation_sanitizes_top_level_non_finite_details(tmp_path):
+    """Regression #1701 (end-to-end, #873 shape): a settled attempt
+    whose persisted details carry a top-level non-finite field must
+    build an attestation that save_review_result(allow_nan=False)
+    accepts — the non-finite token counts become None, not a crash.
+    Details are seeded via raw SQL (the legacy row shape json.loads
+    accepts) so this pins the reader-side sanitization."""
+    from types import SimpleNamespace
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, FakeGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    claim = SimpleNamespace(
+        job_id=job.job_id, repo="owner/repo", number=17,
+        head_sha="a" * 40, prompt_version=PROMPT_VERSION,
+    )
+    det = {
+        "model": "model-x", "provider": "ProviderX", "prompt_tokens": 10,
+        "completion_tokens": 4, "max_prompt_tokens": 1000,
+        "max_completion_tokens": 100,
+        "completion_limit_parameter": "max_completion_tokens",
+        "attestation_valid": True,
+    }
+    store.reserve_attempt(job.job_id, "good", "0.001")
+    store.record_attempt_response(
+        job.job_id, "good", {"generation_id": "g1", "response_content": "[]"})
+    store.settle_attempt(job.job_id, "good", "0.0005",
+                         details=dict(det, actual_cost_usd="0.0005"))
+    # Poison the persisted details the way a legacy #873 row looks:
+    # json.loads accepts Infinity/NaN literals, so the row reads back
+    # with non-finite floats.
+    conn = sqlite3.connect(store.path)
+    poisoned = (
+        '{"model": "model-x", "provider": "ProviderX",'
+        ' "prompt_tokens": Infinity, "completion_tokens": NaN,'
+        ' "max_prompt_tokens": 1000, "max_completion_tokens": 100,'
+        ' "completion_limit_parameter": "max_completion_tokens",'
+        ' "attestation_valid": true, "generation_id": "g1"}'
+    )
+    conn.execute(
+        "UPDATE spend_attempts SET details_json = ? WHERE job_id = ?",
+        (poisoned, job.job_id),
+    )
+    conn.commit()
+    conn.close()
+
+    attestation = worker._attestation(claim)
+    assert attestation["prompt_tokens"] is None
+    assert attestation["completion_tokens"] is None
+    assert attestation["attempts"][0]["prompt_tokens"] is None
+    assert attestation["attempts"][0]["completion_tokens"] is None
+    assert attestation["model"] == "model-x"
+    # The whole attestation must survive the strict encoder the
+    # save path uses — appending the result marker fields mirrors
+    # _finish's save_review_result call shape.
+    json.dumps(attestation, allow_nan=False)
