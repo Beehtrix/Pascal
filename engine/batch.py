@@ -40,6 +40,7 @@ answers retrieved here after chat() had already fallen through to a
 standard route. reconcile() runs at chat() entry and via
 ``python -m engine.batch`` (cron-able), so a paid answer never rots.
 """
+
 from __future__ import annotations
 
 import json
@@ -88,8 +89,9 @@ class BatchRequestError(BatchError):
     produced) — the claim is cleared, so one later retry is allowed."""
 
 
-def _http(method: str, base_url: str, api_key: str, path: str,
-          body: dict | None = None) -> tuple[int, dict | None]:
+def _http(
+    method: str, base_url: str, api_key: str, path: str, body: dict | None = None
+) -> tuple[int, dict | None]:
     """One Batch API call → (status, parsed body or None).
 
     Transport failures (URLError, OSError, timeouts) propagate to the
@@ -100,18 +102,25 @@ def _http(method: str, base_url: str, api_key: str, path: str,
         f"{base_url.rstrip('/')}{path}",
         data=json.dumps(body).encode() if body is not None else None,
         method=method,
-        headers={"Authorization": f"Bearer {api_key}",
-                 "Content-Type": "application/json"})
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+    )
     try:
         with providers.open_no_redirect(req, timeout=_TIMEOUT_S) as resp:
             # Bounded reads (#146): the batch body carries inline
             # results, so it gets its own larger cap (_MAX_BODY_BYTES);
             # the error path below is diagnostic only, 64 KiB slice.
-            raw = providers.read_bounded(resp, cap=_MAX_BODY_BYTES, timeout_s=_TIMEOUT_S)
+            raw = providers.read_bounded(
+                resp, cap=_MAX_BODY_BYTES, timeout_s=_TIMEOUT_S
+            )
             return resp.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         try:
-            return e.code, json.loads(providers.read_bounded(e, cap=_ERROR_BODY_CAP, timeout_s=_TIMEOUT_S))
+            return e.code, json.loads(
+                providers.read_bounded(e, cap=_ERROR_BODY_CAP, timeout_s=_TIMEOUT_S)
+            )
         except Exception:  # noqa: BLE001 — unreadable/oversized error body
             return e.code, None
 
@@ -184,9 +193,16 @@ def _create_claim(key: str, owner: str = "") -> bool:
     except FileExistsError:
         return False
     with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(
-            {"custom_id": key, "batch_id": None, "created_at": time.time(),
-             "owner": owner}))
+        f.write(
+            json.dumps(
+                {
+                    "custom_id": key,
+                    "batch_id": None,
+                    "created_at": time.time(),
+                    "owner": owner,
+                }
+            )
+        )
         f.flush()
         os.fsync(f.fileno())
     _fsync_dir(LEDGER_DIR)
@@ -198,9 +214,16 @@ def _record(key: str, batch_id: str, owner: str = "") -> None:
     the only writer, and only between create and submit)."""
     tmp = _claim_path(key).with_suffix(".tmp")
     with tmp.open("w") as f:
-        f.write(json.dumps(
-            {"custom_id": key, "batch_id": batch_id, "created_at": time.time(),
-             "owner": owner}))
+        f.write(
+            json.dumps(
+                {
+                    "custom_id": key,
+                    "batch_id": batch_id,
+                    "created_at": time.time(),
+                    "owner": owner,
+                }
+            )
+        )
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, _claim_path(key))
@@ -218,8 +241,11 @@ def _clear(key: str) -> None:
     except FileNotFoundError:
         pass
     except OSError as e:
-        logger.warning("batch claim clear failed for %s (%s) — claim "
-                       "kept; reconcile will retry", key, e)
+        logger.warning(
+            "batch claim clear failed for %s (%s) — claim kept; reconcile will retry",
+            key,
+            e,
+        )
 
 
 def _extract(body, batch_id: str, custom_id: str) -> str:
@@ -233,32 +259,56 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
         if not isinstance(r, dict) or r.get("custom_id") != custom_id:
             continue
         if r.get("error"):
+            raise BatchRequestError(f"batch {batch_id} request failed: {r['error']}")
+        response = r.get("response")
+        inner = response.get("body") if isinstance(response, dict) else None
+        if not isinstance(inner, dict):
             raise BatchRequestError(
-                f"batch {batch_id} request failed: {r['error']}")
-        inner = (r.get("response") or {}).get("body") or {}
-        choices = inner.get("choices") or []
-        if not choices:
+                f"batch {batch_id} returned a malformed response body for {custom_id}"
+            )
+        choices = inner.get("choices")
+        if not isinstance(choices, list) or not choices:
             raise BatchRequestError(
-                f"batch {batch_id} returned no choices for {custom_id}")
+                f"batch {batch_id} returned no choices for {custom_id}"
+            )
+        choice = choices[0]
+        if not isinstance(choice, dict):
+            raise BatchRequestError(
+                f"batch {batch_id} returned a malformed choice for {custom_id}"
+            )
         # A length-truncated completion is a partial answer, never a
         # successful one (#1034): caching it would serve cut-off review
         # JSON from the ordinary cache forever. Plain BatchError keeps
         # the claim (the batch billed for this answer; a resubmit would
         # duplicate the spend) — reconcile retries next pass and the
         # caller falls through to the synchronous route.
-        finish_reason = choices[0].get("finish_reason")
+        finish_reason = choice.get("finish_reason")
         if finish_reason == "length":
             raise BatchError(
                 f"batch {batch_id} answer for {custom_id} was truncated "
-                f"(finish_reason=length) — not cached; claim kept")
-        content = (choices[0].get("message") or {}).get("content") or ""
+                f"(finish_reason=length) — not cached; claim kept"
+            )
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            # `-> str` is a promise: an int or a list cached a payload that
+            # cache.read then refuses, and broke the reviewer's parsers (#1293).
+            raise BatchRequestError(
+                f"batch {batch_id} returned no text content for {custom_id}"
+            )
         return content
     raise BatchError(f"completed batch {batch_id} has no result for {custom_id}")
 
 
-def call(base_url: str, api_key: str, model: str, custom_id: str,
-         request_body: dict, provider_only: list[str] | None = None,
-         wait_s: float = 1800.0) -> str:
+def call(
+    base_url: str,
+    api_key: str,
+    model: str,
+    custom_id: str,
+    request_body: dict,
+    provider_only: list[str] | None = None,
+    wait_s: float = 1800.0,
+) -> str:
     """Answer one request through the Batch API, durably and idempotently.
 
     Adopts an open claim for ``custom_id`` (never resubmits one), submits
@@ -290,7 +340,8 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
         raise BatchError(
             f"batch claim for {custom_id} belongs to {claim.get('owner')!r}, "
             f"not {owner!r} — refusing cross-pin adoption; delete "
-            f"{_claim_path(custom_id)} to reset if intended")
+            f"{_claim_path(custom_id)} to reset if intended"
+        )
     if claim is not None and not claim.get("batch_id"):
         # Unresolved crash window (or a concurrent claimant mid-submit):
         # the fate of a previous POST may be unknown, and the list
@@ -298,7 +349,8 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
         raise BatchError(
             f"unresolved batch claim for {custom_id} — a previous submit's "
             f"fate is unknown; refusing to resubmit. Delete "
-            f"{_claim_path(custom_id)} to reset if you know it failed.")
+            f"{_claim_path(custom_id)} to reset if you know it failed."
+        )
     batch_id = (claim or {}).get("batch_id")
     if batch_id is None:
         if not _create_claim(custom_id, owner):
@@ -306,7 +358,8 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
             if cached is not None:
                 return cached
             raise BatchError(
-                f"another process just claimed {custom_id} — standing down")
+                f"another process just claimed {custom_id} — standing down"
+            )
         # Another caller may have finished and filed this request after our
         # initial cache read but before we acquired the now-cleared claim.
         cached = cache.read(custom_id)
@@ -315,15 +368,19 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
             return cached
         # Field order is load-bearing: the API stream-parses and rejects
         # a body whose `requests` array appears before endpoint/model.
-        payload: dict = {"endpoint": "/v1/chat/completions",
-                         "model": model.split(":", 1)[0]}
+        payload: dict = {
+            "endpoint": "/v1/chat/completions",
+            "model": model.split(":", 1)[0],
+        }
         if provider_only:
             # allow_fallbacks:false keeps the batch on the submit-time
             # provider: without it a capacity rejection silently moves
             # the batch to the next cheapest provider at THAT provider's
             # price — a different bill than the one that won the ranking.
-            payload["provider"] = {"only": list(provider_only),
-                                   "allow_fallbacks": False}
+            payload["provider"] = {
+                "only": list(provider_only),
+                "allow_fallbacks": False,
+            }
         payload["requests"] = [{"custom_id": custom_id, "body": request_body}]
         try:
             status, body = _http("POST", base_url, api_key, "/batches", payload)
@@ -332,14 +389,14 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
         if status in (400, 404, 422):
             # Definitive synchronous rejection — nothing was persisted.
             _clear(custom_id)
-            raise BatchError(f"batch submit rejected (HTTP {status}): "
-                             f"{json.dumps(body)[:200]}")
+            raise BatchError(
+                f"batch submit rejected (HTTP {status}): {json.dumps(body)[:200]}"
+            )
         batch_id = _batch_of(body).get("id") if body else None
         if status != 202 or not batch_id:
             # 5xx or a body without an id: the batch may exist — keep the
             # claim and let the chain answer this request.
-            raise BatchError(f"batch submit returned HTTP {status} "
-                             f"without a usable id")
+            raise BatchError(f"batch submit returned HTTP {status} without a usable id")
         try:
             _record(custom_id, batch_id, owner)
         except OSError as e:
@@ -352,22 +409,25 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
             logger.error(
                 "batch %s submitted for %s but recording it failed "
                 "(%s) — recover via this id; do not resubmit",
-                batch_id, custom_id, e)
+                batch_id,
+                custom_id,
+                e,
+            )
             raise BatchError(
                 f"batch {batch_id} submitted for {custom_id} but "
                 f"recording it failed ({e}); claim kept with null id "
                 f"— recover via batch id {batch_id}, do not "
-                f"delete+resubmit") from e
+                f"delete+resubmit"
+            ) from e
         logger.info("batch %s submitted for %s via %s", batch_id, custom_id, model)
 
     deadline = time.monotonic() + wait_s
     while True:
         try:
-            status, body = _http(
-                "GET", base_url, api_key, f"/batches/{batch_id}")
+            status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
         except Exception as e:  # noqa: BLE001 — poll blips are transient
             logger.warning("batch %s poll failed (%s) — retrying", batch_id, e)
-            status, body = 0, None          # 0 is never a real status
+            status, body = 0, None  # 0 is never a real status
         if status == 410:
             # Results purged after retention: the batch billed, so a
             # resubmit would be a repeat — keep the claim forever.
@@ -377,18 +437,19 @@ def call(base_url: str, api_key: str, model: str, custom_id: str,
             try:
                 content = _extract(body, batch_id, custom_id)
             except BatchRequestError:
-                _clear(custom_id)          # no answer produced — retry ok
+                _clear(custom_id)  # no answer produced — retry ok
                 raise
             cache.write(custom_id, content)
             _clear(custom_id)
             return content
         if s in _FINAL_DEAD:
-            _clear(custom_id)              # no answer will ever come
+            _clear(custom_id)  # no answer will ever come
             raise BatchError(f"batch {batch_id} {s}")
         if time.monotonic() >= deadline:
             raise BatchPendingError(
                 f"batch {batch_id} still open after {wait_s}s — claim kept; "
-                f"a later reconcile files the answer when it lands")
+                f"a later reconcile files the answer when it lands"
+            )
         time.sleep(POLL_INTERVAL_S)
 
 
@@ -416,11 +477,10 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         if owner and owner.split("|", 1)[0] != base_url:
             continue  # #983: another route's batch — its reconcile owns it
         if cache.read(key) is not None:
-            _clear(key)                    # already filed — drop the claim
+            _clear(key)  # already filed — drop the claim
             continue
         try:
-            status, body = _http(
-                "GET", base_url, api_key, f"/batches/{batch_id}")
+            status, body = _http("GET", base_url, api_key, f"/batches/{batch_id}")
         except Exception as e:  # noqa: BLE001 — next pass retries
             logger.warning("batch reconcile poll failed for %s (%s)", batch_id, e)
             continue
@@ -446,8 +506,9 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         cache.write(key, content)
         _clear(key)
         filed.append(key)
-        logger.info("batch %s answered %s — filed into the response cache",
-                    batch_id, key)
+        logger.info(
+            "batch %s answered %s — filed into the response cache", batch_id, key
+        )
     return filed
 
 
@@ -458,8 +519,14 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001 — clean CLI error, no traceback (#93)
         print(f"Error loading settings: {exc}", file=sys.stderr)
         return 1
-    route = next((r for r in settings.routes
-                  if providers.is_openrouter(r.base_url) and r.api_key), None)
+    route = next(
+        (
+            r
+            for r in settings.routes
+            if providers.is_openrouter(r.base_url) and r.api_key
+        ),
+        None,
+    )
     if route is None:
         print("no keyed OpenRouter route — nothing to reconcile")
         return 0

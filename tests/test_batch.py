@@ -4,6 +4,7 @@ The HTTP layer is faked; the ledger and the response cache are real
 (tmp cwd — both live under data/). The hard invariant under test:
 never two submissions for one review request, whatever crashes.
 """
+
 from __future__ import annotations
 
 import json
@@ -53,18 +54,28 @@ def _open(status="in_progress"):
 
 
 def _completed(custom_id, content="batch-answer"):
-    return 200, {"data": {"status": "completed", "results": [{
-        "custom_id": custom_id, "error": None,
-        "response": {"status_code": 200, "body": {"choices": [
-            {"message": {"content": content}}]}}}]}}
+    return 200, {
+        "data": {
+            "status": "completed",
+            "results": [
+                {
+                    "custom_id": custom_id,
+                    "error": None,
+                    "response": {
+                        "status_code": 200,
+                        "body": {"choices": [{"message": {"content": content}}]},
+                    },
+                }
+            ],
+        }
+    }
 
 
 def _claim_file(tmp_path, key, batch_id):
     d = tmp_path / "data" / "batch"
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{key}.json"
-    p.write_text(json.dumps(
-        {"custom_id": key, "batch_id": batch_id, "created_at": 0}))
+    p.write_text(json.dumps({"custom_id": key, "batch_id": batch_id, "created_at": 0}))
     return p
 
 
@@ -82,10 +93,10 @@ class _BoundedResp:
 
     def read(self, size=-1):
         if size is None or size < 0:
-            out = self._body[self._offset:]
+            out = self._body[self._offset :]
             self._offset = len(self._body)
             return out
-        out = self._body[self._offset:self._offset + size]
+        out = self._body[self._offset : self._offset + size]
         self._offset += len(out)
         return out
 
@@ -105,7 +116,8 @@ def test_http_refuses_oversized_success_body(monkeypatch):
     4 MiB provider default — the reviewer round-1 point."""
     oversized = b"x" * (batch._MAX_BODY_BYTES + 1)
     monkeypatch.setattr(
-        batch.providers, "open_no_redirect",
+        batch.providers,
+        "open_no_redirect",
         lambda req, timeout=None: _BoundedResp(oversized),
     )
     with pytest.raises(ValueError, match="exceeds"):
@@ -116,13 +128,13 @@ def test_http_accepts_batch_body_above_provider_cap(monkeypatch):
     """Round 1: 5 MiB of valid JSON parses — polling a legitimate
     multi-result body must not be refused by the 4 MiB catalog cap."""
     import json as _json
-    payload = _json.dumps(
-        {"data": {"pad": "x" * (5 * 1024 * 1024)}}
-    ).encode()
+
+    payload = _json.dumps({"data": {"pad": "x" * (5 * 1024 * 1024)}}).encode()
     assert len(payload) > 4 * 1024 * 1024
     assert len(payload) <= batch._MAX_BODY_BYTES
     monkeypatch.setattr(
-        batch.providers, "open_no_redirect",
+        batch.providers,
+        "open_no_redirect",
         lambda req, timeout=None: _BoundedResp(payload),
     )
     status, body = batch._http("GET", OR, "k", "/batches/b-1")
@@ -139,7 +151,9 @@ def test_http_caps_error_body_to_none(monkeypatch):
 
     def raise_with_body(req, timeout=None):
         raise urllib.error.HTTPError(
-            url=req.full_url, code=400, msg="bad request",
+            url=req.full_url,
+            code=400,
+            msg="bad request",
             hdrs=email.message.Message(),
             fp=_BoundedResp(oversized, status=400),
         )
@@ -205,14 +219,18 @@ def test_http_does_not_forward_credentials_across_redirects():
 
 def test_fresh_submit_polls_and_files_answer(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    fake = _install(monkeypatch, [
-        _submitted("b-1"),
-        _open("in_progress"),
-        (200, {"error": "not readable yet"}),      # observed live: transient
-        _completed(KEY, "answer-1"),
-    ])
-    out = batch.call(OR, "k", "m/x:batch", KEY, BODY,
-                     provider_only=["Anthropic"], wait_s=30)
+    fake = _install(
+        monkeypatch,
+        [
+            _submitted("b-1"),
+            _open("in_progress"),
+            (200, {"error": "not readable yet"}),  # observed live: transient
+            _completed(KEY, "answer-1"),
+        ],
+    )
+    out = batch.call(
+        OR, "k", "m/x:batch", KEY, BODY, provider_only=["Anthropic"], wait_s=30
+    )
     assert out == "answer-1"
 
     posts = [c for c in fake.calls if c[0] == "POST"]
@@ -222,15 +240,14 @@ def test_fresh_submit_polls_and_files_answer(tmp_path, monkeypatch):
     # batch-level model is the BASE slug; the suffix selects the variant
     assert body["model"] == "m/x"
     assert body["endpoint"] == "/v1/chat/completions"
-    assert body["provider"] == {"only": ["Anthropic"],
-                                 "allow_fallbacks": False}
+    assert body["provider"] == {"only": ["Anthropic"], "allow_fallbacks": False}
     assert body["requests"][0]["custom_id"] == KEY
     assert body["requests"][0]["body"] == BODY
     # `requests` must serialize last (the API stream-parses and 400s if first)
     assert list(body)[-1] == "requests"
 
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
-    assert cache.read(KEY) == "answer-1"          # filed under the cache key
+    assert cache.read(KEY) == "answer-1"  # filed under the cache key
 
 
 def test_late_batch_call_uses_cached_answer_without_resubmitting(tmp_path, monkeypatch):
@@ -247,18 +264,20 @@ def test_late_batch_call_uses_cached_answer_without_resubmitting(tmp_path, monke
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
-def test_completed_answer_is_durable_before_claim_clears(
-        tmp_path, monkeypatch):
+def test_completed_answer_is_durable_before_claim_clears(tmp_path, monkeypatch):
     """F1 regression: the answer must be in the cache BEFORE the
     claim is cleared. Clearing first loses both (no answer filed,
     no claim), and the next call submits a SECOND batch for the
     same review request — proven live by an ENOSPC probe. Here a
     write failure stands in for the crash."""
     monkeypatch.chdir(tmp_path)
-    fake = _install(monkeypatch, [
-        _submitted("b-1"),
-        _completed(KEY, "answer-1"),
-    ])
+    fake = _install(
+        monkeypatch,
+        [
+            _submitted("b-1"),
+            _completed(KEY, "answer-1"),
+        ],
+    )
     real_write = cache.write
 
     def boom(key, content):
@@ -271,9 +290,12 @@ def test_completed_answer_is_durable_before_claim_clears(
     # the claim survives (batch id recorded), so no resubmit can
     # ever happen for this request — that is the invariant.
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
-    assert json.loads(
-        (tmp_path / "data" / "batch" / f"{KEY}.json").read_text()
-    )["batch_id"] == "b-1"
+    assert (
+        json.loads((tmp_path / "data" / "batch" / f"{KEY}.json").read_text())[
+            "batch_id"
+        ]
+        == "b-1"
+    )
     assert cache.read(KEY) is None
 
     # Second call: the write is healed, the claim still stands.
@@ -328,14 +350,17 @@ def test_corrupt_cache_entry_is_treated_as_a_miss(tmp_path, monkeypatch):
 def test_status_of_non_dict_data_returns_none(bad_data):
     """Regression #975: non-dict data wrapper must not crash the poller."""
     assert batch._status_of(200, {"data": bad_data}) is None
-    assert batch._batch_of({"data": bad_data}) == {"data": bad_data}  # falls back to outer body
+    assert batch._batch_of({"data": bad_data}) == {
+        "data": bad_data
+    }  # falls back to outer body
 
 
 def test_call_polls_through_non_dict_data_wrapper(tmp_path, monkeypatch):
     """Regression #975: a 200 with {"data": []} polls, never AttributeError."""
     monkeypatch.chdir(tmp_path)
-    fake = _install(monkeypatch, [_submitted("b-975"), (200, {"data": []}),
-                                  _completed(KEY)])
+    fake = _install(
+        monkeypatch, [_submitted("b-975"), (200, {"data": []}), _completed(KEY)]
+    )
     out = batch.call(OR, "k", "m/x:batch", KEY, {"messages": []}, wait_s=30)
     assert out == "batch-answer"
     assert len(fake.calls) == 3
@@ -347,7 +372,7 @@ def test_existing_claim_is_adopted_never_resubmitted(tmp_path, monkeypatch):
     fake = _install(monkeypatch, [_completed(KEY, "adopted")])
     out = batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert out == "adopted"
-    assert all(c[0] == "GET" for c in fake.calls)   # zero POSTs — adopted
+    assert all(c[0] == "GET" for c in fake.calls)  # zero POSTs — adopted
 
 
 def test_cross_pin_claim_is_not_adopted(tmp_path, monkeypatch):
@@ -358,11 +383,21 @@ def test_cross_pin_claim_is_not_adopted(tmp_path, monkeypatch):
     owner = batch._owner_identity(OR, ["Anthropic"])
     d = tmp_path / "data" / "batch"
     d.mkdir(parents=True, exist_ok=True)
-    (d / f"{KEY}.json").write_text(json.dumps(
-        {"custom_id": KEY, "batch_id": "b-9", "created_at": 0, "owner": owner}))
+    (d / f"{KEY}.json").write_text(
+        json.dumps(
+            {"custom_id": KEY, "batch_id": "b-9", "created_at": 0, "owner": owner}
+        )
+    )
     with pytest.raises(batch.BatchError, match="cross-pin|belongs to"):
-        batch.call(base_url=OR, api_key="k", model="m/x:batch", custom_id=KEY,
-                   request_body={"messages": []}, provider_only=["OpenAI"], wait_s=1)
+        batch.call(
+            base_url=OR,
+            api_key="k",
+            model="m/x:batch",
+            custom_id=KEY,
+            request_body={"messages": []},
+            provider_only=["OpenAI"],
+            wait_s=1,
+        )
     assert fake.calls == []  # never polled/submitted under wrong pin
 
 
@@ -376,15 +411,19 @@ def test_unresolved_claim_never_resubmits(tmp_path, monkeypatch):
     with pytest.raises(batch.BatchError, match="refusing to resubmit"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert fake.calls == []
-    assert p.read_text()                            # claim untouched
+    assert p.read_text()  # claim untouched
 
 
 def test_definitive_rejection_clears_claim_for_one_retry(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    fake = _install(monkeypatch, [
-        (400, {"error": {"message": "no :batch endpoint"}}),
-        _submitted("b-2"), _completed(KEY, "second-try"),
-    ])
+    fake = _install(
+        monkeypatch,
+        [
+            (400, {"error": {"message": "no :batch endpoint"}}),
+            _submitted("b-2"),
+            _completed(KEY, "second-try"),
+        ],
+    )
     with pytest.raises(batch.BatchError, match="rejected"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "second-try"
@@ -397,7 +436,7 @@ def test_ambiguous_submit_failure_keeps_claim_forever(tmp_path, monkeypatch):
     with pytest.raises(batch.BatchError, match="ambiguously"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     claim = json.loads((tmp_path / "data" / "batch" / f"{KEY}.json").read_text())
-    assert claim["batch_id"] is None                # unresolved — kept
+    assert claim["batch_id"] is None  # unresolved — kept
     with pytest.raises(batch.BatchError, match="refusing to resubmit"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert len([c for c in fake.calls if c[0] == "POST"]) == 1  # never a second
@@ -409,15 +448,18 @@ def test_deadline_expiry_keeps_claim(tmp_path, monkeypatch):
     with pytest.raises(batch.BatchPendingError, match="claim kept"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=0)
     claim = json.loads((tmp_path / "data" / "batch" / f"{KEY}.json").read_text())
-    assert claim["batch_id"] == "b-3"               # kept for a later reconcile
+    assert claim["batch_id"] == "b-3"  # kept for a later reconcile
 
 
 def test_failed_batch_clears_claim(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    _install(monkeypatch, [
-        _submitted("b-4"),
-        (200, {"data": {"status": "failed", "error": {"message": "nope"}}}),
-    ])
+    _install(
+        monkeypatch,
+        [
+            _submitted("b-4"),
+            (200, {"data": {"status": "failed", "error": {"message": "nope"}}}),
+        ],
+    )
     with pytest.raises(batch.BatchError, match="failed"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
@@ -425,12 +467,27 @@ def test_failed_batch_clears_claim(tmp_path, monkeypatch):
 
 def test_per_request_error_clears_claim(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    _install(monkeypatch, [
-        _submitted("b-5"),
-        (200, {"data": {"status": "completed", "results": [{
-            "custom_id": KEY, "error": {"message": "provider blew up"},
-            "response": {"status_code": 500, "body": {}}}]}}),
-    ])
+    _install(
+        monkeypatch,
+        [
+            _submitted("b-5"),
+            (
+                200,
+                {
+                    "data": {
+                        "status": "completed",
+                        "results": [
+                            {
+                                "custom_id": KEY,
+                                "error": {"message": "provider blew up"},
+                                "response": {"status_code": 500, "body": {}},
+                            }
+                        ],
+                    }
+                },
+            ),
+        ],
+    )
     with pytest.raises(batch.BatchRequestError):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
@@ -442,12 +499,30 @@ def test_completed_result_with_empty_choices_clears_claim(tmp_path, monkeypatch)
     claim for one retry instead of stranding it behind an IndexError
     that escapes _extract (call catches only BatchRequestError)."""
     monkeypatch.chdir(tmp_path)
-    _install(monkeypatch, [
-        _submitted("b-8"),
-        (200, {"data": {"status": "completed", "results": [{
-            "custom_id": KEY, "error": None,
-            "response": {"status_code": 200, "body": {"choices": []}}}]}}),
-    ])
+    _install(
+        monkeypatch,
+        [
+            _submitted("b-8"),
+            (
+                200,
+                {
+                    "data": {
+                        "status": "completed",
+                        "results": [
+                            {
+                                "custom_id": KEY,
+                                "error": None,
+                                "response": {
+                                    "status_code": 200,
+                                    "body": {"choices": []},
+                                },
+                            }
+                        ],
+                    }
+                },
+            ),
+        ],
+    )
     with pytest.raises(batch.BatchRequestError, match="no choices"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
@@ -457,12 +532,30 @@ def test_completed_batch_missing_result_keeps_claim(tmp_path, monkeypatch):
     """A completed batch with no result for us is a state that must not
     trigger a resubmit — the batch billed."""
     monkeypatch.chdir(tmp_path)
-    _install(monkeypatch, [
-        _submitted("b-6"),
-        (200, {"data": {"status": "completed", "results": [
-            {"custom_id": "someone-else", "error": None,
-             "response": {"status_code": 200, "body": {"choices": []}}}]}}),
-    ])
+    _install(
+        monkeypatch,
+        [
+            _submitted("b-6"),
+            (
+                200,
+                {
+                    "data": {
+                        "status": "completed",
+                        "results": [
+                            {
+                                "custom_id": "someone-else",
+                                "error": None,
+                                "response": {
+                                    "status_code": 200,
+                                    "body": {"choices": []},
+                                },
+                            }
+                        ],
+                    }
+                },
+            ),
+        ],
+    )
     with pytest.raises(batch.BatchError, match="no result"):
         batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
     assert (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
@@ -479,15 +572,18 @@ def test_purged_results_keep_claim(tmp_path, monkeypatch):
 def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     key_a, key_b, key_c, key_d = "a" * 40, "b" * 40, "c" * 40, "d" * 40
-    _claim_file(tmp_path, key_a, "b-a")       # completed → filed + cleared
-    _claim_file(tmp_path, key_b, "b-b")       # still open → left alone
-    _claim_file(tmp_path, key_c, "b-c")       # failed → cleared
-    _claim_file(tmp_path, key_d, None)        # unresolved → untouched
-    fake = _install(monkeypatch, [
-        _completed(key_a, "answer-a"),
-        _open(),
-        (200, {"data": {"status": "expired"}}),
-    ])
+    _claim_file(tmp_path, key_a, "b-a")  # completed → filed + cleared
+    _claim_file(tmp_path, key_b, "b-b")  # still open → left alone
+    _claim_file(tmp_path, key_c, "b-c")  # failed → cleared
+    _claim_file(tmp_path, key_d, None)  # unresolved → untouched
+    fake = _install(
+        monkeypatch,
+        [
+            _completed(key_a, "answer-a"),
+            _open(),
+            (200, {"data": {"status": "expired"}}),
+        ],
+    )
     filed = batch.reconcile(OR, "k")
     assert filed == [key_a]
     assert cache.read(key_a) == "answer-a"
@@ -496,15 +592,14 @@ def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     assert not (tmp_path / "data" / "batch" / f"{key_c}.json").exists()
     p = tmp_path / "data" / "batch" / f"{key_d}.json"
     assert p.exists() and json.loads(p.read_text())["batch_id"] is None
-    assert len(fake.calls) == 3                  # unresolved claim: no GET
+    assert len(fake.calls) == 3  # unresolved claim: no GET
 
 
-def test_reconcile_drops_claim_whose_answer_is_already_cached(
-        tmp_path, monkeypatch):
+def test_reconcile_drops_claim_whose_answer_is_already_cached(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _claim_file(tmp_path, KEY, "b-done")
     cache.write(KEY, "already-here")
-    fake = _install(monkeypatch, [])              # zero HTTP calls
+    fake = _install(monkeypatch, [])  # zero HTTP calls
     assert batch.reconcile(OR, "k") == []
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
     assert fake.calls == []
@@ -524,26 +619,28 @@ def test_reconcile_recovers_completed_batch_with_corrupt_cache_entry(
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
-def test_main_reconciles_with_the_first_keyed_openrouter_route(
-        tmp_path, monkeypatch):
+def test_main_reconciles_with_the_first_keyed_openrouter_route(tmp_path, monkeypatch):
     """`python -m engine.batch` reconciles once with the OpenRouter creds
     resolved from Settings, and reports nothing without such a route."""
     monkeypatch.chdir(tmp_path)
     n = {"reconcile": 0}
 
     class _S:
-        routes = (Route(provider="openrouter", base_url=OR,
-                        models=("m/x",), api_key="k"),)
+        routes = (
+            Route(provider="openrouter", base_url=OR, models=("m/x",), api_key="k"),
+        )
 
         @staticmethod
         def from_env():
             return _S()
-    monkeypatch.setattr(batch, "Settings", _S)     # type: ignore[misc]
+
+    monkeypatch.setattr(batch, "Settings", _S)  # type: ignore[misc]
 
     def fake_reconcile(base_url, api_key):
         n["reconcile"] += 1
         assert (base_url, api_key) == (OR, "k")
         return ["a" * 40]
+
     monkeypatch.setattr(batch, "reconcile", fake_reconcile)
     assert batch.main() == 0 and n["reconcile"] == 1
 
@@ -553,8 +650,9 @@ def test_main_reconciles_with_the_first_keyed_openrouter_route(
         @staticmethod
         def from_env():
             return _NoOR()
+
     monkeypatch.setattr(batch, "Settings", _NoOR)  # type: ignore[misc]
-    assert batch.main() == 0 and n["reconcile"] == 1   # unchanged — nothing to do
+    assert batch.main() == 0 and n["reconcile"] == 1  # unchanged — nothing to do
 
 
 def test_main_settings_failure_is_clean_error(monkeypatch, capsys):
@@ -579,6 +677,7 @@ def test_record_failure_after_submit_preserves_batch_id(tmp_path, monkeypatch, c
     the claim file is kept (batch_id null), so the operator can
     recover the handle and must NOT delete+resubmit."""
     import logging
+
     monkeypatch.chdir(tmp_path)
     _install(monkeypatch, [_submitted("batch_123")])
 
@@ -603,6 +702,7 @@ def test_clear_failure_after_filing_keeps_answer(tmp_path, monkeypatch, caplog):
     answer is returned; the stuck claim is recoverable by
     reconcile, which drops claims whose answer is already cached."""
     import logging
+
     monkeypatch.chdir(tmp_path)
     _install(monkeypatch, [_submitted("b-1"), _completed(KEY, "answer-1")])
 
@@ -621,8 +721,7 @@ def test_clear_failure_after_filing_keeps_answer(tmp_path, monkeypatch, caplog):
     assert KEY in caplog.text
 
 
-def test_create_claim_and_record_fsync_file_and_directory(
-        tmp_path, monkeypatch):
+def test_create_claim_and_record_fsync_file_and_directory(tmp_path, monkeypatch):
     """Regression #1002: claim create/record must fsync (power loss)."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(batch, "LEDGER_DIR", tmp_path / "data" / "batch")
@@ -645,11 +744,31 @@ def test_create_claim_and_record_fsync_file_and_directory(
 
 
 def _completed_truncated(key):
-    return (200, {"data": {"status": "completed", "results": [{
-        "custom_id": key, "error": None,
-        "response": {"status_code": 200, "body": {"choices": [{
-            "finish_reason": "length",
-            "message": {"content": "partial"}}]}}}]}})
+    return (
+        200,
+        {
+            "data": {
+                "status": "completed",
+                "results": [
+                    {
+                        "custom_id": key,
+                        "error": None,
+                        "response": {
+                            "status_code": 200,
+                            "body": {
+                                "choices": [
+                                    {
+                                        "finish_reason": "length",
+                                        "message": {"content": "partial"},
+                                    }
+                                ]
+                            },
+                        },
+                    }
+                ],
+            }
+        },
+    )
 
 
 def test_batch_length_truncated_answer_not_cached_claim_kept(tmp_path, monkeypatch):
@@ -708,13 +827,83 @@ def test_batch_call_rejects_string_provider_only(tmp_path, monkeypatch):
     os.chdir(tmp_path)
     fake = _install(monkeypatch, [_submitted(), _completed("k1")])
     with pytest.raises(TypeError, match="provider_only"):
-        batch.call(OR, KEY, "model-x", "k1",
-                   {"messages": []}, provider_only="StreamLake", wait_s=1)
+        batch.call(
+            OR,
+            KEY,
+            "model-x",
+            "k1",
+            {"messages": []},
+            provider_only="StreamLake",
+            wait_s=1,
+        )
     assert fake.calls == []  # nothing submitted
     # Control: a real list pin submits verbatim.
     fake2 = _install(monkeypatch, [_submitted(), _completed("k2")])
-    out = batch.call(OR, KEY, "model-x", "k2",
-                     {"messages": []}, provider_only=["StreamLake"], wait_s=1)
+    out = batch.call(
+        OR,
+        KEY,
+        "model-x",
+        "k2",
+        {"messages": []},
+        provider_only=["StreamLake"],
+        wait_s=1,
+    )
     assert out == "batch-answer"
     assert fake2.calls[0][2]["provider"] == {
-        "only": ["StreamLake"], "allow_fallbacks": False}
+        "only": ["StreamLake"],
+        "allow_fallbacks": False,
+    }
+
+
+# ── #1293: a malformed completed-batch result is a BatchRequestError ──
+
+
+def _completed_body(body):
+    return {
+        "results": [
+            {
+                "custom_id": KEY,
+                "error": None,
+                "response": {"status_code": 200, "body": body},
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "not a body",
+        {},
+        {"choices": "x"},
+        {"choices": ["x"]},
+        {"choices": [{"finish_reason": "stop", "message": "x"}]},
+        {"choices": [{"message": {"content": 123}}]},
+        {"choices": [{"message": {"content": ["a"]}}]},
+        {"choices": [{"message": None}]},
+    ],
+)
+def test_extract_refuses_a_malformed_result(body):
+    with pytest.raises(batch.BatchRequestError):
+        batch._extract(_completed_body(body), "b-1", KEY)
+
+
+def test_extract_refuses_a_malformed_response_object():
+    body = {"results": [{"custom_id": KEY, "response": "x"}]}
+    with pytest.raises(batch.BatchRequestError, match="malformed response body"):
+        batch._extract(body, "b-1", KEY)
+
+
+def test_extract_still_returns_text_and_an_empty_string():
+    assert (
+        batch._extract(
+            _completed_body({"choices": [{"message": {"content": "hi"}}]}), "b-1", KEY
+        )
+        == "hi"
+    )
+    assert (
+        batch._extract(
+            _completed_body({"choices": [{"message": {"content": ""}}]}), "b-1", KEY
+        )
+        == ""
+    )
