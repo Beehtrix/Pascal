@@ -1347,11 +1347,19 @@ class DeliveryWorker:
                     continue
                 if not isinstance(hits, list):
                     continue
-                for hit in hits[:3]:
+                added = 0
+                for hit in hits:
+                    if added >= 3:
+                        break
                     if not isinstance(hit, dict):
                         continue
                     path = hit.get("path") if isinstance(hit.get("path"), str) else ""
                     snippet = hit.get("snippet") if isinstance(hit.get("snippet"), str) else ""
+                    # Content-free hits (both adapters manufacture them when
+                    # fields are missing/non-str) carry nothing and must not
+                    # spend the per-search cap (#1673).
+                    if not path and not snippet:
+                        continue
                     text = f"# {symbol} referenced in {linked_repo}:\n{path}: {snippet}"
                     entry = {"source": f"{linked_repo}:{path}", "text": text}
                     # Charge the serialized entry (#582): the source
@@ -1361,6 +1369,7 @@ class DeliveryWorker:
                         continue
                     budget -= cost
                     entries.append(entry)
+                    added += 1
         return entries
 
     def _linked_issues(self, claim: JobClaim, pull: dict) -> list[dict]:

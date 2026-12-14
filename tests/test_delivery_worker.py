@@ -2169,6 +2169,47 @@ class CrossRepoGitHub(RepoRulesGitHub):
         return [{"path": "src/caller.py", "snippet": "helper() called"}]
 
 
+class JunkFirstCrossRepoGitHub(CrossRepoGitHub):
+    def search_code(self, repo, query, installation_id):
+        self.searches.append((repo, query))
+        # Both adapters manufacture empty hits when fields are missing or
+        # non-str; a real hit can sit past them in the same response.
+        return [
+            {"path": None, "snippet": None},
+            {"path": "", "snippet": 42},
+            {"snippet": ["not", "a", "str"]},
+            {"path": "src/real.py", "snippet": "helper() called"},
+        ]
+
+
+def test_worker_skips_content_free_cross_repo_hits(tmp_path, monkeypatch):
+    """#1673: empty hits cost neither a contract entry nor the hit cap."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = JunkFirstCrossRepoGitHub(
+        files={".pascal/review.toml": 'linked_repos = ["owner/sibling"]\n'},
+        pull_files=[
+            {
+                "filename": "src/a.py",
+                "patch": "@@ -1 +1,3 @@\n x = 1\n+def helper():\n+    return 1\n",
+            },
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    cross_repo = [
+        c for c in captured["pr"]["contracts"]
+        if c["source"].startswith("owner/sibling:")
+    ]
+    # The real hit past three unusable ones still reaches the prompt...
+    assert [c["source"] for c in cross_repo] == ["owner/sibling:src/real.py"]
+    assert "helper() called" in cross_repo[0]["text"]
+    # ...and no content-free entry is charged against the budget.
+    assert all(c["source"] != "owner/sibling:" for c in cross_repo)
+
+
 def test_worker_fetches_cross_repo_call_sites(tmp_path, monkeypatch):
     """#30: symbols defined in the diff are searched in linked repos."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
