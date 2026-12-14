@@ -472,8 +472,13 @@ class DeliveryWorker:
         self._maybe_prune_retention(current)
         self._drain_commands()
         dead_lettered: list[DeadLetter] = []
+        # Claim with a fresh timestamp sampled AFTER the (unbounded)
+        # command drain (#980): reusing tick-start `current` would make
+        # lease_until = tick_start + lease_seconds, so a slow drain
+        # could leave the claim born expired and immediately reclaimable.
+        claim_now = time.time() if now is None else current
         claim = self.store.claim_next(
-            worker_id=worker_id, now=current, lease_seconds=self.lease_seconds,
+            worker_id=worker_id, now=claim_now, lease_seconds=self.lease_seconds,
             dead_lettered=dead_lettered,
         )
         # Jobs this scan dead-lettered exhausted their attempts without
