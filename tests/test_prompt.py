@@ -1,7 +1,9 @@
 """TDD for engine.prompt: structure, truncation, version stamping."""
+
 import json
 
 from engine.prompt import (
+    build_payload_files,
     MAX_CONTEXT_LINES,
     MAX_CONTRACT_ENTRY_CHARS,
     MAX_CONTRACTS_TOTAL_CHARS,
@@ -38,7 +40,8 @@ def _all_builder_names():
     from engine import prompt as prompt_mod
 
     return sorted(
-        name for name in dir(prompt_mod)
+        name
+        for name in dir(prompt_mod)
         if name.startswith("build_messages") and callable(getattr(prompt_mod, name))
     )
 
@@ -82,7 +85,8 @@ def test_every_public_builder_accepts_context_kwargs():
             # Dispatch passes the context kwargs BY KEYWORD: a
             # positional-only declaration would pass `in` yet TypeError.
             assert params[param].kind is not inspect.Parameter.POSITIONAL_ONLY, (
-                name, param,
+                name,
+                param,
             )
 
 
@@ -112,9 +116,9 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
                 # (`_REGISTRY["v7"] = ...`) loads its container, it does
                 # not rebind it.
                 names.extend(
-                    child.id for child in ast.walk(target)
-                    if isinstance(child, ast.Name)
-                    and isinstance(child.ctx, ast.Store)
+                    child.id
+                    for child in ast.walk(target)
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
                 )
             return names
         if (
@@ -126,9 +130,7 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if not include_imports:
                 return []
-            return [
-                alias.asname or alias.name.split(".")[0] for alias in node.names
-            ]
+            return [alias.asname or alias.name.split(".")[0] for alias in node.names]
         return []
 
     def collect(statements, seen, filename, *, nested=False):
@@ -162,8 +164,9 @@ def test_no_shadowed_duplicate_definitions_in_prompt_and_reviewer():
 
 
 def test_messages_shape():
-    msgs = build_messages("Add feature", "because reasons",
-                          [{"path": "a.py", "patch": "+x = 1"}])
+    msgs = build_messages(
+        "Add feature", "because reasons", [{"path": "a.py", "patch": "+x = 1"}]
+    )
     assert [m["role"] for m in msgs] == ["system", "user"]
     assert "precision, not silence" in msgs[0]["content"]
     assert "json" in msgs[0]["content"].lower()
@@ -175,8 +178,9 @@ def test_messages_shape():
 
 
 def test_empty_patch_and_body_handled():
-    msgs = build_messages("t", "", [{"path": "a.py", "patch": ""},
-                                    {"path": "b.py", "patch": "+y"}])
+    msgs = build_messages(
+        "t", "", [{"path": "a.py", "patch": ""}, {"path": "b.py", "patch": "+y"}]
+    )
     payload = _payload(msgs[1]["content"])
     assert [f["path"] for f in payload["files"]] == ["b.py"]
 
@@ -188,11 +192,14 @@ def test_every_builder_enforces_total_caps():
     by MAX_TOTAL_LINES patches (+1 truncation notice per file) and
     MAX_CONTEXT_LINES context lines, whichever builder is used.
     """
-    files = [{
-        "path": f"f{i}.py",
-        "patch": "\n".join("+x" for _ in range(5000)),
-        "context": "\n".join(f"c{j}" for j in range(2000)),
-    } for i in range(2)]
+    files = [
+        {
+            "path": f"f{i}.py",
+            "patch": "\n".join("+x" for _ in range(5000)),
+            "context": "\n".join(f"c{j}" for j in range(2000)),
+        }
+        for i in range(2)
+    ]
     for build in _shared_builders():  # #748: derived, includes v16 (the default)
         payload = _payload(build("t", "b", files)[1]["content"])
         patch_lines = sum(len(f["patch"].splitlines()) for f in payload["files"])
@@ -213,8 +220,10 @@ def test_long_patch_truncated():
 
 def test_total_size_capped_proportionally():
     """Many large patches: every file keeps a share, total stays bounded."""
-    files = [{"path": f"f{i}.py", "patch": "\n".join(f"+x {j}" for j in range(500))}
-             for i in range(20)]
+    files = [
+        {"path": f"f{i}.py", "patch": "\n".join(f"+x {j}" for j in range(500))}
+        for i in range(20)
+    ]
     msgs = build_messages("t", "b", files)
     payload = _payload(msgs[1]["content"])
     # every file still reviewed
@@ -227,14 +236,24 @@ def test_total_size_capped_proportionally():
 
 
 def _files(counts):
-    return [{"path": f"f{i}.py", "patch": "\n".join("+x" for _ in range(n))}
-            for i, n in enumerate(counts)]
+    return [
+        {"path": f"f{i}.py", "patch": "\n".join("+x" for _ in range(n))}
+        for i, n in enumerate(counts)
+    ]
 
 
 def test_compute_caps_never_exceeds_total_budget():
     """Sum of caps <= MAX_TOTAL_LINES in both branches, however many files."""
-    for counts in ([100] * 200, [100] * 10, [500] * 20, [10000], [10000, 10],
-                   [1] * 199 + [19801], [10] * 2000, [0, 0, 5000]):
+    for counts in (
+        [100] * 200,
+        [100] * 10,
+        [500] * 20,
+        [10000],
+        [10000, 10],
+        [1] * 199 + [19801],
+        [10] * 2000,
+        [0, 0, 5000],
+    ):
         caps = _compute_caps(_files(counts))
         assert len(caps) == len(counts)
         assert sum(caps) <= MAX_TOTAL_LINES, counts[:3]
@@ -245,73 +264,136 @@ def test_compute_caps_typical_proportional_shares_unchanged():
     assert _compute_caps(_files([500] * 20)) == [75] * 20
     # Under budget: per-file cap bounded by the file's own size.
     assert _compute_caps(_files([100, 900])) == [100, 400]
+
+
 def test_review_rules_are_injected_as_untrusted_payload_data():
     """Repo rules ride in the JSON payload (untrusted banner), not system."""
-    rules = [{"source": ".pascal/rules/db.md", "text": "Never raw SQL.",
-              "paths": ["src/db/**"], "severity": "major"}]
-    msgs = build_messages("t", "b", [{"path": "src/db/q.py", "patch": "+x"}], rules=rules)
+    rules = [
+        {
+            "source": ".pascal/rules/db.md",
+            "text": "Never raw SQL.",
+            "paths": ["src/db/**"],
+            "severity": "major",
+        }
+    ]
+    msgs = build_messages(
+        "t", "b", [{"path": "src/db/q.py", "patch": "+x"}], rules=rules
+    )
     payload = _payload(msgs[1]["content"])
     assert payload["review_rules"] == rules
     assert "Never raw SQL" not in msgs[0]["content"]
     # v15 shares the payload shaping, rules included.
-    v15 = _payload(build_messages_v15("t", "b", [{"path": "a.py", "patch": "+x"}],
-                                      rules=rules)[1]["content"])
+    v15 = _payload(
+        build_messages_v15("t", "b", [{"path": "a.py", "patch": "+x"}], rules=rules)[1][
+            "content"
+        ]
+    )
     assert v15["review_rules"] == rules
     # Absent rules: payload shape is unchanged.
-    plain = _payload(build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"])
+    plain = _payload(
+        build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"]
+    )
     assert "review_rules" not in plain
 
 
 def test_linked_issues_are_injected_as_untrusted_payload_data():
-    issues = [{"number": 42, "title": "Crash on save", "body": "Stack trace...",
-               "state": "open"}]
-    msgs = build_messages("t", "Closes #42", [{"path": "a.py", "patch": "+x"}],
-                          linked_issues=issues)
+    issues = [
+        {
+            "number": 42,
+            "title": "Crash on save",
+            "body": "Stack trace...",
+            "state": "open",
+        }
+    ]
+    msgs = build_messages(
+        "t", "Closes #42", [{"path": "a.py", "patch": "+x"}], linked_issues=issues
+    )
     payload = _payload(msgs[1]["content"])
     assert payload["linked_issues"] == issues
     assert "Stack trace" not in msgs[0]["content"]
     # Invalid entries are dropped at the prompt boundary.
-    bad = _payload(build_messages(
-        "t", "b", [{"path": "a.py", "patch": "+x"}],
-        linked_issues=[{"number": "x", "title": "t"}, {"number": 1, "title": "ok"}],
-    )[1]["content"])
+    bad = _payload(
+        build_messages(
+            "t",
+            "b",
+            [{"path": "a.py", "patch": "+x"}],
+            linked_issues=[{"number": "x", "title": "t"}, {"number": 1, "title": "ok"}],
+        )[1]["content"]
+    )
     assert bad["linked_issues"] == [{"number": 1, "title": "ok", "body": ""}]
     # Absent context: payload shape is unchanged.
-    plain = _payload(build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"])
+    plain = _payload(
+        build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"]
+    )
     assert "linked_issues" not in plain
 
 
 def test_feedback_memory_is_injected_as_untrusted_payload_data():
-    memory = [{"path": "src/a.py", "finding_title": "Bug", "signal": "often-refuted",
-               "positive": 1, "negative": 4}]
-    msgs = build_messages("t", "b", [{"path": "src/a.py", "patch": "+x"}], memory=memory)
+    memory = [
+        {
+            "path": "src/a.py",
+            "finding_title": "Bug",
+            "signal": "often-refuted",
+            "positive": 1,
+            "negative": 4,
+        }
+    ]
+    msgs = build_messages(
+        "t", "b", [{"path": "src/a.py", "patch": "+x"}], memory=memory
+    )
     payload = _payload(msgs[1]["content"])
     assert payload["feedback_memory"] == memory
     assert "often-refuted" not in msgs[0]["content"]
     # Invalid entries dropped at the prompt boundary.
-    bad = _payload(build_messages(
-        "t", "b", [{"path": "a.py", "patch": "+x"}],
-        memory=[{"path": "a.py", "finding_title": "t", "signal": "bogus",
-                 "positive": 1, "negative": 0},
-                {"path": "a.py", "finding_title": "t", "signal": "confirmed-useful",
-                 "positive": True, "negative": 0}],
-    )[1]["content"])
+    bad = _payload(
+        build_messages(
+            "t",
+            "b",
+            [{"path": "a.py", "patch": "+x"}],
+            memory=[
+                {
+                    "path": "a.py",
+                    "finding_title": "t",
+                    "signal": "bogus",
+                    "positive": 1,
+                    "negative": 0,
+                },
+                {
+                    "path": "a.py",
+                    "finding_title": "t",
+                    "signal": "confirmed-useful",
+                    "positive": True,
+                    "negative": 0,
+                },
+            ],
+        )[1]["content"]
+    )
     assert "feedback_memory" not in bad
 
 
 def test_contract_context_is_injected_as_untrusted_payload_data():
     contracts = [{"source": "openapi.yaml", "text": "openapi: 3.0"}]
-    msgs = build_messages("t", "b", [{"path": "a.py", "patch": "+x"}], contracts=contracts)
+    msgs = build_messages(
+        "t", "b", [{"path": "a.py", "patch": "+x"}], contracts=contracts
+    )
     payload = _payload(msgs[1]["content"])
     assert payload["contract_context"] == contracts
     assert "openapi: 3.0" not in msgs[0]["content"]
-    bad = _payload(build_messages(
-        "t", "b", [{"path": "a.py", "patch": "+x"}],
-        contracts=[{"source": "../escape.yaml", "text": "x"},
-                   {"source": "ok.yaml", "text": "y"}],
-    )[1]["content"])
+    bad = _payload(
+        build_messages(
+            "t",
+            "b",
+            [{"path": "a.py", "patch": "+x"}],
+            contracts=[
+                {"source": "../escape.yaml", "text": "x"},
+                {"source": "ok.yaml", "text": "y"},
+            ],
+        )[1]["content"]
+    )
     assert bad["contract_context"] == [{"source": "ok.yaml", "text": "y"}]
-    plain = _payload(build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"])
+    plain = _payload(
+        build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[1]["content"]
+    )
     assert "contract_context" not in plain
 
 
@@ -327,15 +409,15 @@ def test_contracts_payload_enforces_total_budget():
     from engine.prompt import _contracts_payload
 
     big = "x" * MAX_CONTRACT_ENTRY_CHARS
-    entries = [
-        {"source": f"c{i}.yaml", "text": big} for i in range(50)
-    ]
+    entries = [{"source": f"c{i}.yaml", "text": big} for i in range(50)]
     payload = _contracts_payload(entries)
     total = sum(len(e["text"]) for e in payload)
     assert total == MAX_CONTRACTS_TOTAL_CHARS
     assert len(payload) == 2  # 8000 + 4000(truncated), rest dropped
     assert len(payload[0]["text"]) == MAX_CONTRACT_ENTRY_CHARS
-    assert len(payload[1]["text"]) == MAX_CONTRACTS_TOTAL_CHARS - MAX_CONTRACT_ENTRY_CHARS
+    assert (
+        len(payload[1]["text"]) == MAX_CONTRACTS_TOTAL_CHARS - MAX_CONTRACT_ENTRY_CHARS
+    )
 
 
 def test_contracts_payload_matches_worker_upstream_budgets():
@@ -383,13 +465,14 @@ def test_repository_context_is_bounded_and_marked_as_untrusted_source():
 
 
 def test_prompt_requires_supplied_evidence_for_cross_file_claims():
-    system = build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[0][
-        "content"
-    ]
+    system = build_messages("t", "b", [{"path": "a.py", "patch": "+x"}])[0]["content"]
 
     assert PROMPT_VERSION == "v16"
     assert "may be reported only\nwhen the relevant definition" in system
-    assert "If needed evidence is absent or you cannot verify it, omit the finding" in system
+    assert (
+        "If needed evidence is absent or you cannot verify it, omit the finding"
+        in system
+    )
 
 
 def test_untrusted_fields_cannot_escape_prompt_structure():
@@ -428,6 +511,7 @@ def test_v9_drops_silence_anchors_keeps_v8_payload():
     """v9's recall hypothesis: strip the '[] is often correct' / '0-3 issues'
     permission-to-be-silent anchors, change nothing else."""
     from engine.prompt import SYSTEM_V8, SYSTEM_V9, build_messages_v8, build_messages_v9
+
     assert "valid and often correct answer" in SYSTEM_V8
     assert "valid and often correct answer" not in SYSTEM_V9
     assert "0-3 real issues" in SYSTEM_V8
@@ -472,7 +556,9 @@ def test_v15_followup_summary_scoped_to_update_diff():
     assert "instead summarize" not in first[0]["content"]
     follow = build_messages_v15("t", "b", files, update_diff=update)
     payload = _payload(follow[1]["content"])
-    assert payload["update_diff"] == [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    assert payload["update_diff"] == [
+        {"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    ]
     assert "instead summarize" in follow[0]["content"]
     assert "update_diff" in follow[0]["content"]
 
@@ -542,7 +628,9 @@ def test_non_string_linked_and_memory_fields_drop_not_str_coerce():
     (['a','b'] must not reach the model as "['a', 'b']")."""
     files = [{"path": "a.py", "patch": "+x=1"}]
     msgs = build_messages(
-        "T", "B", files,
+        "T",
+        "B",
+        files,
         linked_issues=[
             {"number": 7, "title": ["a", "b"], "body": {"x": 1}},
             {"number": 8, "title": 123, "body": "ok"},
@@ -550,12 +638,27 @@ def test_non_string_linked_and_memory_fields_drop_not_str_coerce():
             {"number": 10, "title": None, "body": None},
         ],
         memory=[
-            {"path": ["a.py"], "finding_title": {"t": 2},
-             "signal": "confirmed-useful", "positive": 1, "negative": 0},
-            {"path": "a.py", "finding_title": 42,
-             "signal": "confirmed-useful", "positive": 1, "negative": 0},
-            {"path": "a.py", "finding_title": "real title",
-             "signal": "confirmed-useful", "positive": 1, "negative": 0},
+            {
+                "path": ["a.py"],
+                "finding_title": {"t": 2},
+                "signal": "confirmed-useful",
+                "positive": 1,
+                "negative": 0,
+            },
+            {
+                "path": "a.py",
+                "finding_title": 42,
+                "signal": "confirmed-useful",
+                "positive": 1,
+                "negative": 0,
+            },
+            {
+                "path": "a.py",
+                "finding_title": "real title",
+                "signal": "confirmed-useful",
+                "positive": 1,
+                "negative": 0,
+            },
         ],
     )
     payload = _payload(msgs[1]["content"])
@@ -564,8 +667,13 @@ def test_non_string_linked_and_memory_fields_drop_not_str_coerce():
         {"number": 10, "title": "", "body": ""},
     ]
     assert payload["feedback_memory"] == [
-        {"path": "a.py", "finding_title": "real title",
-         "signal": "confirmed-useful", "positive": 1, "negative": 0},
+        {
+            "path": "a.py",
+            "finding_title": "real title",
+            "signal": "confirmed-useful",
+            "positive": 1,
+            "negative": 0,
+        },
     ]
     assert "['a', 'b']" not in msgs[1]["content"]
 
@@ -633,14 +741,22 @@ def test_memory_payload_drops_negative_counts():
     from engine.prompt import _memory_payload
 
     good = {
-        "signal": "confirmed-useful", "path": "a.py",
-        "finding_title": "t", "positive": 1, "negative": 0,
+        "signal": "confirmed-useful",
+        "path": "a.py",
+        "finding_title": "t",
+        "positive": 1,
+        "negative": 0,
     }
     out = _memory_payload([good])
-    assert out == [{
-        "path": "a.py", "finding_title": "t",
-        "signal": "confirmed-useful", "positive": 1, "negative": 0,
-    }]
+    assert out == [
+        {
+            "path": "a.py",
+            "finding_title": "t",
+            "signal": "confirmed-useful",
+            "positive": 1,
+            "negative": 0,
+        }
+    ]
     for kw in ({"positive": -2}, {"negative": -1}):
         bad = dict(good, **kw)
         assert _memory_payload([bad]) == []
@@ -673,6 +789,39 @@ def test_payload_helpers_reject_non_iterable_containers():
         assert helper(None) == []
         assert helper([]) == []
         assert helper(()) == []
-    assert _linked_issues_payload(
-        [{"number": 1, "title": "t", "body": "b"}]
-    ) == [{"number": 1, "title": "t", "body": "b"}]
+    assert _linked_issues_payload([{"number": 1, "title": "t", "body": "b"}]) == [
+        {"number": 1, "title": "t", "body": "b"}
+    ]
+
+
+# ── #1287: a malformed file entry is dropped, never raised through the payload ──
+
+
+def test_build_payload_files_drops_malformed_entries():
+    good = {"path": "a.py", "patch": "+x"}
+    assert build_payload_files(
+        [
+            good,
+            None,
+            {"path": "b.py", "patch": 123},
+            {"path": 7, "patch": "+y"},
+            "nope",
+            {},
+        ]
+    ) == [{"path": "a.py", "patch": "+x"}]
+
+
+def test_build_payload_files_takes_files_none():
+    assert build_payload_files(None) == []
+
+
+def test_build_payload_files_drops_a_non_string_context():
+    assert build_payload_files([{"path": "a.py", "patch": "+x", "context": 123}]) == [
+        {"path": "a.py", "patch": "+x"}
+    ]
+
+
+def test_build_payload_files_still_uses_filename_and_truncates():
+    files = [{"filename": "a.py", "patch": "+x", "context": "one\ntwo\nthree"}]
+    (entry,) = build_payload_files(files)
+    assert entry["path"] == "a.py" and "source_context" in entry
