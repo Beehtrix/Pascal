@@ -143,7 +143,11 @@ def _usable_timeout(value: object) -> bool:
 
 def _describe(value: object) -> str:
     """A short repr, so a huge int does not put 400 digits in the message."""
-    text = repr(value)
+    try:
+        text = repr(value)
+    except ValueError:
+        # repr() of an int past int_max_str_digits raises instead of printing.
+        return "<unrepresentable value>"
     return text if len(text) <= 40 else text[:37] + "..."
 
 
