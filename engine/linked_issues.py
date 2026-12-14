@@ -224,7 +224,11 @@ def fetch_linked_issues(
     remaining context is still returned. Total body text across all
     issues never exceeds ``total_chars``.
     """
-    if not numbers:
+    # A bytes/bytearray container iterates as ints (49, 50, ...), so
+    # every byte value would become a "requested" issue number and
+    # silently fetch unrelated issues (#1722). It never means that --
+    # mirrors the str outcome below (no numbers -> no context).
+    if isinstance(numbers, (bytes, bytearray)) or not numbers:
         return []
     # Input hygiene (#1251): only real positive ints, deduped in
     # order — bools (True == 1), floats and duplicates previously

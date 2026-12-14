@@ -173,6 +173,30 @@ def test_fetch_linked_issues_validates_and_dedupes_numbers():
     assert sorted(calls) == [2, 3]
 
 
+def test_fetch_linked_issues_rejects_bytes_containers():
+    """#1722: bytes/bytearray iterate as ints (b"123" -> 49, 50, 51),
+    so treating one as issue numbers silently fetched unrelated
+    issues. It must degrade to no context with zero get_issue calls,
+    like the str case."""
+    class Gh:
+        def __init__(self):
+            self.calls = []
+
+        def get_issue(self, repo, number, installation_id):
+            self.calls.append(number)
+            return {"number": number, "title": "t", "body": "b"}
+
+    for container in (b"123", bytearray(b"12")):
+        gh = Gh()
+        assert fetch_linked_issues(gh, "o/r", container, 1) == []
+        assert gh.calls == []
+
+    # List/tuple/set inputs are unaffected.
+    gh = Gh()
+    out = fetch_linked_issues(gh, "o/r", (1, 2), 1)
+    assert [e["number"] for e in out] == [1, 2]
+
+
 def test_parse_linked_issue_numbers_huge_ref_never_raises():
     """Regression #1238: a >4300-digit reference raised ValueError
     from int() (Python's int-string limit), escaping the worker's
