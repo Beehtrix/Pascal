@@ -98,6 +98,25 @@ def test_parse_repo_config_linked_repos_validated():
     assert config.linked_repos == ("owner/a", "owner/b", "owner/c")
 
 
+def test_parse_repo_config_linked_repos_dedups_case_insensitively():
+    """Repo identity is case-insensitive (#1675): a case variant is the
+    same project, so it must not spend one of the three cap slots nor a
+    second cross-repo search."""
+    config = parse_repo_config(
+        """
+        linked_repos = ["o/r", "O/R", "a/b", "c/d"]
+        """
+    )
+    assert config.linked_repos == ("o/r", "a/b", "c/d")
+    # The first spelling wins, whichever case it uses.
+    config = parse_repo_config(
+        """
+        linked_repos = ["O/R", "o/r"]
+        """
+    )
+    assert config.linked_repos == ("O/R",)
+
+
 def test_parse_repo_config_defaults_on_missing_or_invalid_toml():
     assert parse_repo_config(None) == RepoConfig()
     assert parse_repo_config("") == RepoConfig()
