@@ -1074,3 +1074,67 @@ def test_cli_uses_the_worker_prompt_unless_overridden(monkeypatch, override, exp
         monkeypatch.setenv("REVIEW_PROMPT_VERSION", override)
 
     assert cli._cli_settings().prompt_version == expected
+
+
+def test_apply_suggestions_cap_counts_applied_not_considered():
+    """Regression #1244: the 20-per-iteration cap was sliced BEFORE
+    applicability (file exists / line in range), so 20 stale-line
+    or missing-file suggestions at high confidence crowded out
+    every applicable one. The cap must count applied suggestions."""
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td)
+        (root / "a.py").write_text("one\ntwo\nthree\nfour\nfive\n")
+        stale = [
+            _comment(path="a.py", line=999 + i, title=f"stale-{i}",
+                     suggestion="x", confidence=0.99)
+            for i in range(20)
+        ]
+        good = _comment(path="a.py", line=3, title="good", suggestion="THREE",
+                        confidence=0.5)
+        applied = cli.apply_suggestions(
+            stale + [good], root, allowed_paths={"a.py", "missing.py"})
+        assert [(a["path"], a["line"]) for a in applied] == [("a.py", 3)]
+        assert (root / "a.py").read_text() == "one\ntwo\nTHREE\nfour\nfive\n"
+
+        # Missing-file variant: 20 high-confidence suggestions for a
+        # file absent on disk must not crowd out the applicable one.
+        (root / "a.py").write_text("one\ntwo\nthree\nfour\nfive\n")
+        missing = [
+            _comment(path="missing.py", line=1, title=f"miss-{i}",
+                     suggestion="x", confidence=0.99)
+            for i in range(20)
+        ]
+        applied = cli.apply_suggestions(
+            missing + [good], root, allowed_paths={"a.py", "missing.py"})
+        assert [(a["path"], a["line"]) for a in applied] == [("a.py", 3)]
+
+
+def test_apply_suggestions_cap_selects_in_confidence_order():
+    """Review regression (#1244 follow-up): with >20 applicable
+    suggestions the cap must be spent in CONFIDENCE order, not in
+    alphabetical-file / descending-line order. 20 low-confidence
+    suggestions in a.py (lines 25..6) must not crowd out a
+    high-confidence suggestion in z.py."""
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td)
+        (root / "a.py").write_text("\n".join(f"a{i}" for i in range(1, 31)) + "\n")
+        (root / "z.py").write_text("z1\nz2\n")
+        lows = [
+            _comment(path="a.py", line=25 - i, title=f"low-{i}",
+                     suggestion=f"LOW{i}", confidence=0.1)
+            for i in range(20)
+        ]
+        high = _comment(path="z.py", line=1, title="high",
+                        suggestion="HIGH", confidence=0.99)
+        applied = cli.apply_suggestions(
+            lows + [high], root, allowed_paths={"a.py", "z.py"})
+        got = {(a["path"], a["line"]) for a in applied}
+        assert ("z.py", 1) in got
+        assert len(applied) == 20
+        assert (root / "z.py").read_text().splitlines()[0] == "HIGH"

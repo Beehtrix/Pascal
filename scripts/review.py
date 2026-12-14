@@ -366,18 +366,35 @@ def apply_suggestions(
             )
         ),
         key=lambda c: -c.confidence,
-    )[:MAX_FIX_SUGGESTIONS_PER_ITERATION]
+    )
+    # No cap slice here (#1244): suggestions that can never apply
+    # (missing file, line out of range) burned every slot before
+    # applicability was checked. The cap counts APPLIED suggestions
+    # and is enforced in CONFIDENCE order: applicability is checked
+    # per candidate (highest confidence first), the first
+    # MAX_FIX_SUGGESTIONS_PER_ITERATION applicable ones are selected,
+    # and only then applied grouped by file bottom-up. Enforcing the
+    # cap during the per-file application loop would spend the
+    # budget in alphabetical-file/descending-line order, dropping
+    # high-confidence suggestions in later files.
     seen: set[tuple[str, int]] = set()
-    by_file: dict[str, list[Comment]] = {}
+    deduped: list[Comment] = []
     for comment in candidates:
         key = (comment.path, comment.line)
         if key in seen:
             continue
         seen.add(key)
-        by_file.setdefault(comment.path, []).append(comment)
+        deduped.append(comment)
 
-    applied: list[dict] = []
-    for path in sorted(by_file):
+    # Per-file read cache: target path, lines, real line count, BOM.
+    # None means the file cannot be written (symlink, escapes root,
+    # missing, non-UTF-8) — every candidate for it is inapplicable.
+    file_cache: dict[str, tuple[Path, list[str], int, bool] | None] = {}
+
+    def _load(path: str):
+        if path in file_cache:
+            return file_cache[path]
+        loaded = None
         # Lexical path first (#349): resolve() follows symlinks, so a
         # symlinked component (dir or final file) must be refused
         # before resolving — otherwise the write lands on the link
@@ -392,46 +409,72 @@ def apply_suggestions(
             if probe == root_path or root_path not in probe.parents:
                 break
             probe = probe.parent
-        if has_symlink:
+        if not has_symlink:
+            target = lexical.resolve()
+            if target.is_relative_to(root_path) and target.is_file():
+                try:
+                    # newline="" keeps CRLF endings intact so untouched
+                    # bytes survive the round-trip (no whole-file diff
+                    # rewrite).
+                    with target.open("r", encoding="utf-8", newline="") as fh:
+                        text = fh.read()
+                except (OSError, UnicodeDecodeError):
+                    text = None
+                if text is not None:
+                    has_bom = text.startswith("\ufeff")
+                    if has_bom:
+                        text = text[1:]
+                    lines = text.split("\n")
+                    # split("\n") on a newline-terminated file yields a
+                    # phantom trailing element; the real line count
+                    # excludes it. A 0-byte file splits to [""] and has
+                    # NO real lines (#605).
+                    real_line_count = (
+                        0 if text == "" else len(lines) - (1 if text.endswith("\n") else 0)
+                    )
+                    loaded = (target, lines, real_line_count, has_bom)
+        file_cache[path] = loaded
+        return loaded
+
+    # Select in confidence order (candidates is already sorted by
+    # -confidence): a candidate is selected iff its file loads and
+    # its line is in range; inapplicable ones never spend the cap.
+    selected_by_file: dict[str, list[Comment]] = {}
+    selected_count = 0
+    for comment in deduped:
+        if selected_count >= MAX_FIX_SUGGESTIONS_PER_ITERATION:
+            break
+        loaded = _load(comment.path)
+        if loaded is None:
             continue
-        target = lexical.resolve()
-        if not target.is_relative_to(root_path) or not target.is_file():
+        _, _, real_line_count, _ = loaded
+        if not 1 <= comment.line <= real_line_count:
             continue
-        try:
-            # newline="" keeps CRLF endings intact so untouched bytes
-            # survive the round-trip (no whole-file diff rewrite).
-            with target.open("r", encoding="utf-8", newline="") as fh:
-                text = fh.read()
-        except (OSError, UnicodeDecodeError):
-            continue
-        has_bom = text.startswith("\ufeff")
-        if has_bom:
-            text = text[1:]
-        lines = text.split("\n")
-        # split("\n") on a newline-terminated file yields a phantom
-        # trailing element; the real line count excludes it. A
-        # 0-byte file splits to [""] and has NO real lines (#605).
-        real_line_count = (
-            0 if text == "" else len(lines) - (1 if text.endswith("\n") else 0)
-        )
+        selected_by_file.setdefault(comment.path, []).append(comment)
+        selected_count += 1
+
+    applied: list[dict] = []
+    for path in sorted(selected_by_file):
+        loaded = file_cache[path]
+        assert loaded is not None  # selected implies loaded above
+        target, lines, _real_line_count, has_bom = loaded
         file_applied = []
-        for comment in sorted(by_file[path], key=lambda c: -c.line):
-            if 1 <= comment.line <= real_line_count:
-                original = lines[comment.line - 1]
-                had_cr = original.endswith("\r")
-                core = original[:-1] if had_cr else original
-                replacement = comment.suggestion
-                if replacement and replacement[0] not in " \t":
-                    # Preserve the replaced line's indentation when the
-                    # suggestion omits it (else broken syntax) — including
-                    # whitespace-only originals, whose whole text is the
-                    # indent (#695).
-                    indent = core[: len(core) - len(core.lstrip(" \t"))]
-                    replacement = indent + replacement
-                lines[comment.line - 1] = replacement + ("\r" if had_cr else "")
-                file_applied.append(
-                    {"path": path, "line": comment.line, "title": comment.title}
-                )
+        for comment in sorted(selected_by_file[path], key=lambda c: -c.line):
+            original = lines[comment.line - 1]
+            had_cr = original.endswith("\r")
+            core = original[:-1] if had_cr else original
+            replacement = comment.suggestion
+            if replacement and replacement[0] not in " \t":
+                # Preserve the replaced line's indentation when the
+                # suggestion omits it (else broken syntax) — including
+                # whitespace-only originals, whose whole text is the
+                # indent (#695).
+                indent = core[: len(core) - len(core.lstrip(" \t"))]
+                replacement = indent + replacement
+            lines[comment.line - 1] = replacement + ("\r" if had_cr else "")
+            file_applied.append(
+                {"path": path, "line": comment.line, "title": comment.title}
+            )
         if file_applied:
             data = ("\ufeff" if has_bom else "") + "\n".join(lines)
             # Temp+replace on a fresh inode (#808): an in-place write
