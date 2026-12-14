@@ -158,17 +158,26 @@ def cache_key(model: str, prompt_version: str, reasoning: str | None,
                 continue
             seen = seen | {id(value)}
             stack.extend((v, depth + 1, seen) for v in value)
+    # Field-boundary-safe seed (#1301): hash a JSON array rather than
+    # "::"-joining raw fields. The old join let a value containing "::"
+    # shift a boundary (model="a::v", prompt_version="p" collided with
+    # model="a", prompt_version="v::p"), and stringified reasoning=None
+    # collided with reasoning="None". JSON encoding preserves types
+    # (null vs "None") and escapes separators, so distinct requests
+    # cannot collide by boundary-shifting. This changes every key once
+    # (a one-time cache flush) — the #1301 fix direction's accepted
+    # trade-off; route=""/pin="" still hash identically to omitting them.
     try:
-        payload = json.dumps(messages, sort_keys=True)
+        seed = json.dumps(
+            [model, prompt_version, reasoning, route, pin, messages],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
     except (TypeError, ValueError, RecursionError) as exc:
         raise UnkeyableMessages(
             f"messages are not JSON-keyable: {exc}") from exc
-    seed = f"{model}::{prompt_version}::{reasoning}::{payload}"
-    if route:
-        seed = f"{seed}::{route}"
-    if pin:
-        seed = f"{seed}::pin={pin}"
-    return hashlib.sha1(seed.encode()).hexdigest()
+    return hashlib.sha1(seed.encode("utf-8")).hexdigest()
 
 
 def read(key: str) -> str | None:
