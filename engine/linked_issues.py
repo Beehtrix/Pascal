@@ -109,15 +109,27 @@ def _blank_unterminated_fences(text: str) -> str:
             re.fullmatch(r" {0,3}", prefix) is not None
             and not (run[0] == "`" and "`" in info)
         )
+        # For a valid opener only a line-anchored closing fence counts
+        # (same run, <=3 spaces, nothing else but spaces/CR on the
+        # line); any same-run occurrence closes a non-opener inline
+        # span. Search to EOF for valid openers (fences may contain
+        # blank lines); non-openers stop at the paragraph end.
         blank = _BLANK_LINE_RE.search(text, m.end())
+        if valid_opener:
+            closing_re = re.compile(
+                r"(?m)^ {0,3}" + re.escape(run) + r"[`~]*[ \t]*\r?$"
+            )
+            closing = closing_re.search(text, m.end())
+            if closing is not None:
+                pos = closing.end()
+                continue
+            deletions.append((m.start(), len(text)))
+            break
         limit = blank.start() if blank else len(text)
         closing = re.search(re.escape(run), text[m.end():limit])
         if closing is not None:
             pos = m.end() + closing.end()
             continue
-        if valid_opener:
-            deletions.append((m.start(), len(text)))
-            break
         deletions.append((m.start(), limit))
         pos = limit
     if not deletions:
@@ -142,15 +154,16 @@ def _strip_code_constructs(text: str) -> str:
     """
     try:
         text = _FENCED_BLOCK_RE.sub(" ", text)
+        # Indented blocks next (before unterminated-fence blanking, so
+        # a fence run inside an indented block cannot swallow following
+        # prose, and before inline spans, so a leading span cannot
+        # push a 1-3-space prose line to 4 spaces).
+        text = _INDENTED_BLOCK_RE.sub(" ", text)
         # Unterminated fences run to end-of-text: blank them before the
         # inline pass (which would mangle stray ``` into single-backtick
         # spans and leak their contents). Non-opener runs only blank
         # their own paragraph (see helper).
         text = _blank_unterminated_fences(text)
-        # Indented blocks BEFORE inline spans (documented order):
-        # stripping a leading span first could push a 1-3-space prose
-        # line to 4 spaces and misread it as an indented code block.
-        text = _INDENTED_BLOCK_RE.sub(" ", text)
         text = _INLINE_SPAN_RE.sub(" ", text)
     except Exception:  # noqa: BLE001 — best-effort sanitize, scan raw on failure
         return text
