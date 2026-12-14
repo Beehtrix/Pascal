@@ -74,6 +74,36 @@ _INDENTED_BLOCK_RE = re.compile(
 # No blank line inside a span: a stray backtick in one paragraph
 # must not swallow a real reference in the next paragraph.
 _INLINE_SPAN_RE = re.compile(r"(`+)(?:(?!\r?\n[ \t]*\r?\n).)*?\1", re.DOTALL)
+_FENCE_RUN_RE = re.compile(r"`{3,}|~{3,}")
+_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
+
+
+def _first_unterminated_fence(text: str) -> int:
+    """Index of the first fence run that opens an unterminated fence, or -1.
+
+    Closed inline triple-backtick spans (```code``` followed by prose)
+    are skipped; a run with no same-length closing run before a blank
+    line/EOF is unterminated. Line-anchored tilde runs have no inline
+    form, so any remaining one is unterminated.
+    """
+    pos = 0
+    while True:
+        m = _FENCE_RUN_RE.search(text, pos)
+        if m is None:
+            return -1
+        run = m.group(0)
+        if run[0] == "~":
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            if text[line_start:m.start()].strip(" \t") == "":
+                return m.start()
+            pos = m.end()
+            continue
+        blank = _BLANK_LINE_RE.search(text, m.end())
+        limit = blank.start() if blank else len(text)
+        closing = re.search(re.escape(run), text[m.end():limit])
+        if closing is None:
+            return m.start()
+        pos = m.end() + closing.end()
 
 
 def _strip_code_constructs(text: str) -> str:
@@ -87,18 +117,16 @@ def _strip_code_constructs(text: str) -> str:
     """
     try:
         text = _FENCED_BLOCK_RE.sub(" ", text)
-        # An unterminated fence runs to end-of-text in Markdown: blank
-        # the tail from the first line-anchored fence opener (or any
-        # stray ```) so it cannot leak code-scoped refs.
-        tail = _FENCE_OPENER_RE.search(text)
-        cut = tail.start() if tail else -1
-        stray = text.find("```")
-        if stray != -1 and (cut == -1 or stray < cut):
-            cut = stray
+        # An unterminated fence runs to end-of-text in Markdown: cut the
+        # tail at the first unterminated fence run BEFORE the inline
+        # pass (which would mangle stray ``` into single-backtick spans
+        # and leak their contents). Closed inline ``` spans are not
+        # fences — the helper skips them, preserving following prose.
+        cut = _first_unterminated_fence(text)
         if cut != -1:
             text = text[:cut]
-        text = _INDENTED_BLOCK_RE.sub(" ", text)
         text = _INLINE_SPAN_RE.sub(" ", text)
+        text = _INDENTED_BLOCK_RE.sub(" ", text)
     except Exception:  # noqa: BLE001 — best-effort sanitize, scan raw on failure
         return text
     return text
