@@ -855,3 +855,32 @@ def test_create_review_rejects_events_outside_comment_approve(tmp_path, monkeypa
         comments=[], event="APPROVE",
     )
     assert [c["event"] for c in calls] == ["COMMENT", "APPROVE"]
+
+
+def test_create_review_rejects_non_dict_inline_comments(tmp_path, monkeypatch):
+    """Regression #1332: a non-dict inline comment escaped as a raw
+    AttributeError ('int' has no 'get') while every other malformed
+    field raises the named ValueError. Non-dict entries — alone or
+    after a valid comment — must refuse pre-flight, posting nothing."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    calls = []
+
+    def fake_api(method, api_path, installation_id, payload=None):
+        calls.append(payload)
+        return {"id": 42}
+
+    monkeypatch.setattr(app, "_api_json", fake_api)
+    valid = {"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "finding"}
+    for bad_comments in ([123], [None], ["x"], [[1]], [valid, 123], [valid, None]):
+        with pytest.raises(ValueError, match="inline comment must be an object"):
+            app.create_review(
+                "owner/repo", 17, 3, commit_id="a" * 40, body="b",
+                comments=bad_comments,
+            )
+    assert calls == []  # nothing was posted
+    # A well-formed comment still posts.
+    app.create_review(
+        "owner/repo", 17, 3, commit_id="a" * 40, body="b", comments=[valid],
+    )
+    assert len(calls) == 1

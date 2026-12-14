@@ -394,6 +394,12 @@ class GitLabClient:
             ):
                 raise ValueError("GitLab merge request has no diff refs for positions")
             for comment in comments:
+                # Same #1332 guard as the GitHub twin: a non-dict entry
+                # refused with the loop's named ValueError before any
+                # .get() — inside the pre-post validation loop, so the
+                # marker note is never posted ahead of a clean failure.
+                if not isinstance(comment, dict):
+                    raise ValueError("inline comment is invalid for GitLab discussion")
                 path = comment.get("path")
                 line = comment.get("line")
                 side = comment.get("side", "RIGHT")
