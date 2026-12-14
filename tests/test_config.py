@@ -219,6 +219,15 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
     for bad_reasoning in (123, b"high", ["high"], "   ", ""):
         with pytest.raises(ValueError, match="reasoning must be a non-empty"):
             Settings(**base, reasoning=bad_reasoning)
+    # Regression #1597: the documented vocabulary is enforced —
+    # garbage like "banana" fails fast at startup instead of being
+    # forwarded verbatim as the provider effort param. "none" stays
+    # valid: it is the deliberate sentinel engine/providers.py
+    # special-cases (pinned-route temperature), pinned above.
+    assert Settings(**base, reasoning="low").reasoning == "low"
+    for garbage in ("banana", "LOW", "medium-high", "minimal"):
+        with pytest.raises(ValueError, match="reasoning must be"):
+            Settings(**base, reasoning=garbage)
     monkeypatch.setenv("REVIEW_REASONING", "   ")
     assert Settings.from_env().reasoning is None
     monkeypatch.setenv("REVIEW_REASONING", " high ")

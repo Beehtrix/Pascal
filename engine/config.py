@@ -532,7 +532,7 @@ class Settings:
     model: str
     min_confidence: float
     allow_nits: bool
-    reasoning: str | None = None  # low|medium|high; None = provider default
+    reasoning: str | None = None  # low|medium|high|none; None = provider default
     timeout_s: float = 1200.0  # per-request LLM timeout; see client.py
     routes: tuple[Route, ...] = ()
     max_blended_rate: float = DEFAULT_MAX_BLENDED_RATE  # $/Mtok; see client.py
@@ -650,7 +650,18 @@ class Settings:
         if self.reasoning is not None:
             if not isinstance(self.reasoning, str) or not self.reasoning.strip():
                 raise ValueError("reasoning must be a non-empty string or None")
-            object.__setattr__(self, "reasoning", self.reasoning.strip())
+            stripped = self.reasoning.strip()
+            # #1597: enforce the documented vocabulary so garbage
+            # (REVIEW_REASONING=banana) fails fast at startup instead
+            # of being forwarded verbatim as the provider effort.
+            # "none" stays valid: providers.py special-cases it as the
+            # reasoning-disabled sentinel (pinned-route temperature).
+            if stripped not in ("low", "medium", "high", "none"):
+                raise ValueError(
+                    "reasoning must be 'low', 'medium', 'high', or 'none' "
+                    "(or None for the provider default)"
+                )
+            object.__setattr__(self, "reasoning", stripped)
         if self.verify_exec_cmd is not None and (
             not isinstance(self.verify_exec_cmd, str)
             or not self.verify_exec_cmd.strip()
