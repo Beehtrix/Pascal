@@ -28,6 +28,7 @@ being run against anything outside the workspace.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import shlex
 import signal
@@ -92,9 +93,7 @@ def _safe_path(raw: str | None) -> str:
     same name in the workspace root, fabricating verification
     evidence. Drop empty/relative segments; when nothing survives
     (or PATH is unset), pin the sane absolute default."""
-    segments = [
-        seg for seg in (raw or "").split(os.pathsep) if seg.startswith("/")
-    ]
+    segments = [seg for seg in (raw or "").split(os.pathsep) if seg.startswith("/")]
     return os.pathsep.join(segments) if segments else _DEFAULT_PATH
 
 
@@ -125,8 +124,23 @@ def _drain_stream(stream, sink: dict, key: str) -> None:
     sink[key] = "".join(chunks)[-MAX_OUTPUT_CHARS:]
 
 
-def run_check(argv: list[str], *, workspace: Path,
-              timeout_s: float = DEFAULT_TIMEOUT_S) -> ExecutionResult:
+def _usable_timeout(value: object) -> bool:
+    """True for a timeout that bounds the wait: a finite number above zero.
+
+    `NaN` and `inf` reach `proc.wait` and never fire; a string raises `TypeError`
+    from the deadline arithmetic and escapes the never-raises contract (#1284).
+    """
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
+def run_check(
+    argv: list[str], *, workspace: Path, timeout_s: float = DEFAULT_TIMEOUT_S
+) -> ExecutionResult:
     """Run `argv` (no shell) in `workspace` with a scrubbed env.
 
     Never raises for ordinary failures: spawn errors, timeouts, and
@@ -135,9 +149,32 @@ def run_check(argv: list[str], *, workspace: Path,
     timeout kills the child's whole process group so spawned
     grandchildren cannot outlive the check.
     """
+    if isinstance(argv, (str, bytes)):
+        return ExecutionResult(
+            (),
+            None,
+            "",
+            "",
+            False,
+            "argv must be a list of strings, not one bare string",
+        )
+    try:
+        argv = tuple(argv)
+    except TypeError:
+        return ExecutionResult(
+            (), None, "", "", False, "argv must be an iterable of strings"
+        )
     if not argv or not all(isinstance(a, str) and a for a in argv):
-        return ExecutionResult(tuple(argv or ()), None, "", "", False,
-                               "empty or invalid argv")
+        return ExecutionResult(argv, None, "", "", False, "empty or invalid argv")
+    if not _usable_timeout(timeout_s):
+        return ExecutionResult(
+            argv,
+            None,
+            "",
+            "",
+            False,
+            f"timeout_s must be a finite number above zero, got {timeout_s!r}",
+        )
     try:
         proc = subprocess.Popen(
             argv,
@@ -155,8 +192,12 @@ def run_check(argv: list[str], *, workspace: Path,
     assert proc.stdout is not None and proc.stderr is not None
     sink: dict[str, str] = {}
     readers = [
-        threading.Thread(target=_drain_stream, args=(proc.stdout, sink, "out"), daemon=True),
-        threading.Thread(target=_drain_stream, args=(proc.stderr, sink, "err"), daemon=True),
+        threading.Thread(
+            target=_drain_stream, args=(proc.stdout, sink, "out"), daemon=True
+        ),
+        threading.Thread(
+            target=_drain_stream, args=(proc.stderr, sink, "err"), daemon=True
+        ),
     ]
     for reader in readers:
         reader.start()
@@ -230,7 +271,8 @@ def ephemeral_workspace(files: dict[str, str]):
     seen_targets: set[str] = set()
     for relative, content in files.items():
         if (
-            not isinstance(relative, str) or not relative
+            not isinstance(relative, str)
+            or not relative
             or relative.startswith("/")
             or any(part in ("", ".", "..") for part in relative.split("/"))
         ):
@@ -255,7 +297,8 @@ def ephemeral_workspace(files: dict[str, str]):
         root = Path(tmp).resolve()
         for relative, content in validated:
             if (
-                not isinstance(relative, str) or not relative
+                not isinstance(relative, str)
+                or not relative
                 or relative.startswith("/")
                 or any(part in ("", ".", "..") for part in relative.split("/"))
             ):
