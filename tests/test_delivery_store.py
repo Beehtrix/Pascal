@@ -787,6 +787,34 @@ def test_existing_spend_caps_migrate_to_open_status(tmp_path):
     assert store.register_spend_cap("legacy", "1.00") is False
 
 
+def test_spend_cap_null_status_backfilled_to_open(tmp_path):
+    """Regression #1642: a pre-existing nullable status column can
+    hold NULL rows (legacy/hand-migrated shape). Init only ALTERs
+    when the column is absent, so NULL rows stayed wedged:
+    register_spend_cap raised 'closed' and close_spend_cap raised
+    'invalid status' forever. Init must backfill NULL -> 'open'."""
+    path = tmp_path / "delivery.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE spend_caps ("
+        "cap_id TEXT PRIMARY KEY, limit_usd TEXT NOT NULL, status TEXT)"
+    )
+    conn.execute("INSERT INTO spend_caps VALUES (?, ?, NULL)", ("legacy", "1.00"))
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+
+    with sqlite3.connect(path) as conn:
+        status = conn.execute(
+            "SELECT status FROM spend_caps WHERE cap_id = 'legacy'"
+        ).fetchone()[0]
+    assert status == "open"
+    assert store.spend_cap_state("legacy")["closed"] is False
+    assert store.register_spend_cap("legacy", "1.00") is False
+    assert store.close_spend_cap("legacy") is True
+
+
 def test_unbound_legacy_budget_cannot_reserve_on_benchmark_cap(tmp_path):
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
