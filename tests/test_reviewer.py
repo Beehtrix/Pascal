@@ -867,3 +867,34 @@ def test_review_parsers_tolerate_deep_and_huge_int_model_output():
     ):
         summary, findings, _extras = parse_review_v15(text, {})
         assert findings == []
+
+
+def test_parse_review_v15_keeps_walkthrough_when_findings_missing_or_nonlist():
+    """Regression #1671: a valid-JSON envelope whose findings is
+    absent/non-list must keep its parsed summary/effort/merge_risk/
+    intent/proof (identical envelope with findings=[] keeps them in
+    both arms). Findings still fall back to the v8 parser."""
+    import json as _json
+
+    from engine.reviewer import parse_review_v15
+
+    pr = {"files": []}
+    envelope = {
+        "summary": "did things", "effort": 2, "merge_risk": "low",
+        "intent": "why", "proof": "tests",
+    }
+    expected_extras = {
+        "effort": 2, "merge_risk": "low", "intent": "why", "proof": "tests",
+    }
+    # Control: findings=[] keeps everything.
+    summary, findings, extras = parse_review_v15(
+        _json.dumps({**envelope, "findings": []}), pr
+    )
+    assert (summary, findings, extras) == ("did things", [], expected_extras)
+    for variant in ({}, {"findings": "nope"}, {"findings": None}, {"findings": 7}):
+        summary, findings, extras = parse_review_v15(
+            _json.dumps({**envelope, **variant}), pr
+        )
+        assert summary == "did things", variant
+        assert findings == [], variant
+        assert extras == expected_extras, variant
