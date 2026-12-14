@@ -245,6 +245,8 @@ def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch
         ("openrouter", "meta/muse-ember-1.1:free"),
         # the CrowLLM fallback — after OpenRouter, before local
         ("crowllm", "muse-ember-1-1:free"),
+        # the Kilo fallback — keyless, after CrowLLM, before local
+        ("kilo", "muse-ember-1.1:free"),
     ]
     assert s.routes[0].models == ("meta/muse-ember-1.1:free",)
     # the commented-out nvidia route and unkeyed nous route are skipped
@@ -289,8 +291,9 @@ def test_review_model_pin_selects_in_set_route(tmp_path, monkeypatch):
     assert s.base_url == "https://openrouter.ai/api/v1"
     assert s.routes[0].model == "meta/muse-ember-1.1:free"
     assert len(s.routes[0].models) == 1
-    # One keyed route in the config: OpenRouter (NVIDIA commented out)
-    assert len(s.routes) == 1
+    # OpenRouter promoted to primary; the keyless Kilo route trails it
+    # (NVIDIA stays commented out).
+    assert [r.provider for r in s.routes] == ["openrouter", "kilo"]
 
 
 def test_repo_context_is_opt_in(tmp_path, monkeypatch):
@@ -315,6 +318,16 @@ def test_keyless_run_refuses_instead_of_silent_empty_key(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
+    # The keyless Kilo route always rides along, so a no-keys run resolves
+    # to it alone — empty api_key is its documented contract — instead of
+    # refusing with the no-key error.
+    s = Settings.from_env()
+    assert [(r.provider, r.model, r.api_key) for r in s.routes] == [
+        ("kilo", "muse-ember-1.1:free", "")
+    ]
+    # With the keyless route removed from the table the old guard is
+    # back: an all-keyed table with no key set refuses, naming the vars.
+    monkeypatch.setattr(config, "ROUTES", [r for r in config.ROUTES if r.key_env])
     with pytest.raises(ValueError, match="no route in the Hermes model set has a key"):
         Settings.from_env()
 
@@ -572,7 +585,7 @@ def test_env_example_model_examples_name_served_models():
 
     text = (Path(__file__).resolve().parent.parent / ".env.example").read_text()
     served_by_key = {
-        spec.key_env: set(_models_of(spec)) for spec in ROUTES
+        spec.key_env: set(_models_of(spec)) for spec in ROUTES if spec.key_env
     }
     for key_env, served in served_by_key.items():
         for line in text.splitlines():
@@ -617,7 +630,8 @@ def test_local_model_pin_resolves_to_local_route(tmp_path, monkeypatch):
     assert s.base_url == "http://localhost:11434/v1"
     assert s.api_key == "local-key"
     assert s.routes[0].provider == "local"
-    assert len(s.routes) == 1
+    # No cloud key is set, so only the keyless Kilo route trails local.
+    assert [r.provider for r in s.routes] == ["local", "kilo"]
 
 
 def test_local_auto_model_uses_local_default_base_url(tmp_path, monkeypatch):
@@ -965,3 +979,43 @@ def test_settings_rejects_nonsensical_finite_bounds(tmp_path, monkeypatch):
                   batch_wait_s=0.0, max_blended_rate=0.0,
                   category_thresholds={"style": 0.5, "correctness": 1})
     assert ok.min_confidence == 0.0
+
+# ── keyless Kilo route (#kilo-fallback) ───────────────────────────────
+
+def test_kilo_route_is_keyless_and_after_crowllm(tmp_path, monkeypatch):
+    """Kilo rides the chain with no key configured: after CrowLLM,
+    before local, carrying an empty api_key."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CROWLLM_API_KEY", "crow")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    s = Settings.from_env()
+    providers = [r.provider for r in s.routes]
+    assert providers == ["openrouter", "crowllm", "kilo", "local"]
+    kilo = s.routes[providers.index("kilo")]
+    assert kilo.base_url == "https://ai-gateway.kilo.ai/api/v1"
+    assert kilo.model == "muse-ember-1.1:free"
+    assert kilo.api_key == ""
+
+
+def test_kilo_only_chain_resolves_keyless(tmp_path, monkeypatch):
+    """No provider keys at all: the keyless Kilo route is the whole chain."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    s = Settings.from_env()
+    assert [(r.provider, r.model) for r in s.routes] == [("kilo", "muse-ember-1.1:free")]
+    assert s.base_url == "https://ai-gateway.kilo.ai/api/v1"
+    assert s.api_key == ""
+
+
+def test_kilo_model_pin_selects_kilo_without_a_key(tmp_path, monkeypatch):
+    """REVIEW_MODEL naming the Kilo-served model promotes Kilo primary
+    without demanding any key env var."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    s = Settings.from_env(model="muse-ember-1.1:free")
+    assert s.routes[0].provider == "kilo"
+    assert s.api_key == ""
