@@ -985,6 +985,9 @@ def test_settings_rejects_nonsensical_finite_bounds(tmp_path, monkeypatch):
         dict(category_thresholds={"style": float("nan")}),
         dict(category_thresholds={"style": 1.5}),
         dict(category_thresholds={"style": True}),
+        # Regression #1348: float(10**400) raises OverflowError, not
+        # ValueError — the named refusal must still win.
+        dict(category_thresholds={"style": 10**400}),
         dict(category_thresholds=["style"]),
     ):
         with pytest.raises(ValueError):

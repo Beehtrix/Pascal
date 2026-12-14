@@ -601,11 +601,20 @@ class Settings:
             if not isinstance(self.category_thresholds, dict):
                 raise ValueError("category_thresholds must be a dict or None")
             for cat, thresh in self.category_thresholds.items():
+                # float(10**400) raises OverflowError, not ValueError
+                # (#1348, #477/#608 shape) — guard the conversion the
+                # same way the numeric-fields loop above does.
+                try:
+                    finite = (
+                        isinstance(thresh, (int, float))
+                        and not isinstance(thresh, bool)
+                        and math.isfinite(float(thresh))
+                    )
+                except (TypeError, OverflowError):
+                    finite = False
                 if (
-                    isinstance(thresh, bool)
-                    or not isinstance(thresh, (int, float))
-                    or not math.isfinite(float(thresh))
-                    or not 0.0 <= float(thresh) <= 1.0
+                    not finite
+                    or not 0.0 <= thresh <= 1.0
                 ):
                     raise ValueError(
                         f"category_thresholds[{cat!r}] must be a finite "
