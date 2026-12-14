@@ -288,7 +288,14 @@ def fetch_linked_issues(
         if budget <= 0:
             break
         issue = by_number.get(number)
-        if not isinstance(issue, dict) or issue.get("number") != number:
+        # Response identity is type-strict (#1721): True == 1 and
+        # 1.0 == 1 under loose equality, so a bool/float "number" would
+        # pass as the requested issue and be re-emitted under it.
+        if (
+            not isinstance(issue, dict)
+            or type(issue.get("number")) is not int
+            or issue["number"] != number
+        ):
             continue
         title = issue.get("title") if isinstance(issue.get("title"), str) else ""
         body = issue.get("body") if isinstance(issue.get("body"), str) else ""
