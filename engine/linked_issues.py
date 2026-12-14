@@ -56,7 +56,7 @@ _NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORE
 # (`{3,}/~{3,}` backreference): a ```` block documenting a ``` fence
 # must not close at the inner ```, and ~~~ fences count too.
 _FENCED_BLOCK_RE = re.compile(
-    r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?^[ \t]{0,3}\1[ \t]*$", re.DOTALL
+    r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?^[ \t]{0,3}\1[`~]*[ \t]*\r?$", re.DOTALL
 )
 _FENCE_OPENER_RE = re.compile(r"(?m)^[ \t]{0,3}(?:`{3,}|~{3,})")
 # Indented block: blank-line-preceded (or start-of-text) run of

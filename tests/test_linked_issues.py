@@ -226,3 +226,5 @@ def test_parse_linked_issue_numbers_ignores_code_spans_fences_and_indented_block
     assert parse_linked_issue_numbers("`stray\n\nCloses #5 and `Fixes #7`") == [5]
     assert parse_linked_issue_numbers("Example:\r\n\r\n    Closes #42") == []
     assert parse_linked_issue_numbers("Example:\n   \n    Closes #42") == []
+    assert parse_linked_issue_numbers("```\nCloses #42\n````\nCloses #5") == [5]
+    assert parse_linked_issue_numbers("```\r\nCloses #42\r\n```\r\nCloses #5") == [5]
