@@ -224,3 +224,13 @@ def test_report_cli_since_days_filter(tmp_path, capsys):
     assert report_mod.main(["--db", str(db_path), "--since-days", "10"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["total_jobs"] == 2
+
+
+def test_reads_the_ledger_named_in_dotenv(tmp_path, monkeypatch, capsys):
+    """The worker reads .env, so a ledger named there must be the one reported on."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("REVIEW_DELIVERY_DB", raising=False)
+    (tmp_path / ".env").write_text("REVIEW_DELIVERY_DB=dotenv-ledger.sqlite3\n", encoding="utf-8")
+
+    assert report_mod.main([]) == 1
+    assert "dotenv-ledger.sqlite3" in capsys.readouterr().err

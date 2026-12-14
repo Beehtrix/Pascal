@@ -75,6 +75,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.since_days is not None and args.since_days < 0:
         parser.error("--since-days must be >= 0")
 
+    # The worker and the server read .env (delivery/worker.py, delivery/server.py);
+    # without this, a REVIEW_DELIVERY_DB set there is ignored and these tools
+    # report on the default ledger, or fail to open it (#1232).
+    from engine.config import load_dotenv
+
+    load_dotenv()
     db_path = args.db or os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
     try:
         store = DeliveryStore(db_path, read_only=True)
