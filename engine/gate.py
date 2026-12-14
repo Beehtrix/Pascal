@@ -269,7 +269,15 @@ def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> li
     Only comments with non-empty expert_origin are counted; unattributed
     comments pass through.
     """
-    if min_experts <= 1:
+    # Named ValueError for every non-int / non-positive threshold,
+    # mirroring apply_gate's max_comments validation (#1724): a str or
+    # None previously crashed raw TypeError at the comparison below,
+    # while float/NaN/inf thresholds silently dropped every finding.
+    if isinstance(min_experts, bool) or not isinstance(min_experts, int):
+        raise ValueError("min_experts must be a positive integer")
+    if min_experts < 1:
+        raise ValueError("min_experts must be a positive integer")
+    if min_experts == 1:
         return list(comments)
 
     attributed = [c for c in comments if c.expert_origin]
