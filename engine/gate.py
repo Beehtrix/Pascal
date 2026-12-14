@@ -32,8 +32,10 @@ def file_path_key(file) -> str | None:
 
     Only a non-empty *string* ``filename`` may shadow ``path``; any
     other ``filename`` value (truthy non-string such as an int, or an
-    empty string) defers to ``path``, and only a string ``path`` is
-    usable. The old ``file.get("filename") or file.get("path")`` picked
+    empty string) defers to ``path``, and only a non-empty string
+    ``path`` is usable (#1690: an empty ``path`` previously propagated
+    as "" and matched catch-all rules / counted as skip_paths-skipped).
+    The old ``file.get("filename") or file.get("path")`` picked
     the first truthy value regardless of type, so a malformed
     ``filename`` silently discarded a valid ``path``.
     """
@@ -43,7 +45,7 @@ def file_path_key(file) -> str | None:
     if isinstance(filename, str) and filename:
         return filename
     path = file.get("path")
-    return path if isinstance(path, str) else None
+    return path if isinstance(path, str) and path else None
 
 
 def path_skipped(file, globs) -> bool:
