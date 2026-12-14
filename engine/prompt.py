@@ -1,6 +1,7 @@
 """Prompt construction. PROMPT_VERSION is part of the LLM cache key, so
 bumping it deliberately invalidates cached responses when the prompt changes.
 """
+
 from __future__ import annotations
 
 import json
@@ -379,9 +380,11 @@ Output ONLY a JSON array — no prose, no markdown fences:
 An empty array [] is a valid and often correct answer."""
 
 MAX_PATCH_LINES = 400
-MAX_TOTAL_LINES = 1500  # ~10k tokens of diff; 30k-token prompts took 4min+ at reasoning=low
+MAX_TOTAL_LINES = (
+    1500  # ~10k tokens of diff; 30k-token prompts took 4min+ at reasoning=low
+)
 MAX_CONTEXT_LINES = 600
-MIN_FILE_LINES = 15     # every changed file keeps at least this much review surface
+MIN_FILE_LINES = 15  # every changed file keeps at least this much review surface
 
 
 def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
@@ -497,8 +500,12 @@ def _memory_payload(memory: list | None) -> list[dict]:
             continue
         positive, negative = entry.get("positive"), entry.get("negative")
         if (
-            isinstance(positive, bool) or not isinstance(positive, int) or positive < 0
-            or isinstance(negative, bool) or not isinstance(negative, int) or negative < 0
+            isinstance(positive, bool)
+            or not isinstance(positive, int)
+            or positive < 0
+            or isinstance(negative, bool)
+            or not isinstance(negative, int)
+            or negative < 0
         ):
             continue
         # (#1045) Same boundary rule as linked issues: non-string
@@ -512,13 +519,15 @@ def _memory_payload(memory: list | None) -> list[dict]:
             finding_title = ""
         if not isinstance(path, str) or not isinstance(finding_title, str):
             continue
-        payload.append({
-            "path": path[:500],
-            "finding_title": finding_title[:300],
-            "signal": signal,
-            "positive": positive,
-            "negative": negative,
-        })
+        payload.append(
+            {
+                "path": path[:500],
+                "finding_title": finding_title[:300],
+                "signal": signal,
+                "positive": positive,
+                "negative": negative,
+            }
+        )
     return payload
 
 
@@ -562,19 +571,24 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
         source = entry.get("source")
         text = entry.get("text")
         if (
-            not isinstance(source, str) or not source
+            not isinstance(source, str)
+            or not source
             or source.startswith("/")
             or any(part in ("", ".", "..") for part in source.split("/"))
-            or not isinstance(text, str) or not text
+            or not isinstance(text, str)
+            or not text
         ):
             continue
         kept = text[: min(MAX_CONTRACT_ENTRY_CHARS, remaining)]
         if not kept:
             continue
         remaining -= len(kept)
-        payload.append({
-            "source": source[:MAX_CONTRACT_SOURCE_CHARS], "text": kept,
-        })
+        payload.append(
+            {
+                "source": source[:MAX_CONTRACT_SOURCE_CHARS],
+                "text": kept,
+            }
+        )
     return payload
 
 
@@ -641,14 +655,6 @@ def _compute_context_caps(files: list[dict]) -> list[int]:
     for i in range(MAX_CONTEXT_LINES - sum(caps)):
         caps[i % len(caps)] += 1
     return caps
-
-
-
-
-
-
-
-
 
 
 # ── Checklist prompt (v10) ────────────────────────────────────────────────
@@ -987,6 +993,30 @@ Output ONLY a JSON array — no prose, no markdown fences:
 # ── Prompt builders ───────────────────────────────────────────────────────────
 
 
+def _payload_entry(file: object) -> dict | None:
+    """One file as the payload holds it, or None when it is not usable.
+
+    `files` can come from a user-supplied JSONL (`scripts/simple_review.py`) or a
+    local path, so an entry is checked before its fields are used: a `None`
+    entry, a non-string patch or context, or a path that is not a string used to
+    raise `AttributeError` inside `_compute_caps`, or put junk into the prompt
+    JSON (#1287).
+    """
+    if not isinstance(file, dict):
+        return None
+    patch = file.get("patch")
+    if not isinstance(patch, str):
+        return None
+    context = file.get("context")
+    path = file.get("path") or file.get("filename")
+    if not isinstance(path, str) or not path:
+        return None
+    return {
+        "path": path,
+        "patch": patch,
+        "context": context if isinstance(context, str) else "",
+    }
+
 
 def build_payload_files(files: list[dict]) -> list[dict]:
     """Capped payload shaping shared by review + verify prompts (#74).
@@ -996,12 +1026,13 @@ def build_payload_files(files: list[dict]) -> list[dict]:
     `_compute_context_caps` (total ≤ MAX_CONTEXT_LINES), with paths
     resolved from either `path` or GitHub's `filename` key.
     """
-    with_patch = [f for f in files if f.get("patch")]
-    with_context = [f for f in with_patch if f.get("context")]
+    entries = [_payload_entry(f) for f in files or []]
+    with_patch = [e for e in entries if e is not None and e["patch"]]
+    with_context = [e for e in with_patch if e["context"]]
     context_caps = iter(_compute_context_caps(with_context))
     payload_files = []
     for f, cap in zip(with_patch, _compute_caps(with_patch)):
-        entry = {"path": f.get("path") or f.get("filename"), "patch": _truncate(f["patch"], cap)}
+        entry = {"path": f["path"], "patch": _truncate(f["patch"], cap)}
         if f.get("context"):
             context_cap = next(context_caps)
             if context_cap:
@@ -1058,7 +1089,16 @@ def build_messages_v7(
     contracts: list | None = None,
 ) -> list[dict]:
     """v7: same structure as build_messages but uses SYSTEM_V7 which requires evidence_quote."""
-    return _build_messages_with_system(SYSTEM_V7, title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts)
+    return _build_messages_with_system(
+        SYSTEM_V7,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+    )
 
 
 def build_messages_v8(
@@ -1071,7 +1111,16 @@ def build_messages_v8(
     contracts: list | None = None,
 ) -> list[dict]:
     """v8: same structure as build_messages but uses SYSTEM_V8 which encourages evidence_quote but doesn't require it."""
-    return _build_messages_with_system(SYSTEM_V8, title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts)
+    return _build_messages_with_system(
+        SYSTEM_V8,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+    )
 
 
 def build_messages_v9(
@@ -1084,9 +1133,16 @@ def build_messages_v9(
     contracts: list | None = None,
 ) -> list[dict]:
     """v9: v8 with the silence-permitting anchors removed (recall test); same payload, same parser."""
-    return _build_messages_with_system(SYSTEM_V9, title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts)
-
-
+    return _build_messages_with_system(
+        SYSTEM_V9,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+    )
 
 
 def build_messages_v11(
@@ -1100,10 +1156,15 @@ def build_messages_v11(
 ) -> list[dict]:
     """v11: relaxed nit suppression, broader category coverage."""
     return _build_messages_with_system(
-        SYSTEM_V11, title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts,
+        SYSTEM_V11,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
     )
-
-
 
 
 def build_messages_v14(
@@ -1117,7 +1178,14 @@ def build_messages_v14(
 ) -> list[dict]:
     """v14: detection-breadth — maximize emission volume; gate filters noise."""
     return _build_messages_with_system(
-        SYSTEM_V14, title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts,
+        SYSTEM_V14,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
     )
 
 
@@ -1158,7 +1226,16 @@ def build_messages_v15(
     Follow-up rounds (#634) pass the incremental diff since the last
     reviewed head as update_diff; the system prompt then scopes the
     summary to those latest changes instead of the whole PR."""
-    messages = build_messages(title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts, update_diff=update_diff)
+    messages = build_messages(
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+        update_diff=update_diff,
+    )
     system = SYSTEM_V15
     if update_diff:
         system += _FOLLOWUP_SUMMARY_INSTRUCTION
@@ -1183,7 +1260,16 @@ def build_messages_v16(
     payload shaping; the system instructs extract-never-invent proof
     and the follow-up intent scope (#634) still applies when an
     update_diff is supplied."""
-    messages = build_messages(title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts, update_diff=update_diff)
+    messages = build_messages(
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+        update_diff=update_diff,
+    )
     system = SYSTEM_V16
     if update_diff:
         system += _FOLLOWUP_INTENT_INSTRUCTION
@@ -1242,7 +1328,6 @@ Output ONLY a JSON array -- no prose, no markdown fences:
   "category": "correctness",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "confidence": 0.0-1.0}]""",
-
     "security": """You are a senior code reviewer specializing in SECURITY defects.
 
 Your mandate: find injection vulnerabilities, secret exposure, missing auth
@@ -1281,7 +1366,6 @@ Output ONLY a JSON array -- no prose, no markdown fences:
   "category": "security",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "confidence": 0.0-1.0}]""",
-
     "performance": """You are a senior code reviewer specializing in PERFORMANCE defects.
 
 Your mandate: find O(n^2) loops, redundant queries, memory leaks, unnecessary
@@ -1321,7 +1405,6 @@ Output ONLY a JSON array -- no prose, no markdown fences:
   "category": "performance",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "confidence": 0.0-1.0}]""",
-
     "style": """You are a senior code reviewer specializing in STYLE & CONVENTIONS.
 
 Your mandate: find naming violations, formatting inconsistencies, misleading
@@ -1357,7 +1440,6 @@ Output ONLY a JSON array -- no prose, no markdown fences:
   "category": "style",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "confidence": 0.0-1.0}]""",
-
     "documentation": """You are a senior code reviewer specializing in DOCUMENTATION defects.
 
 Your mandate: find missing docs, unclear comments, outdated docs, missing
@@ -1395,7 +1477,6 @@ Output ONLY a JSON array -- no prose, no markdown fences:
   "category": "documentation",
   "title": "short imperative title", "body": "what breaks and why, then the fix",
   "confidence": 0.0-1.0}]""",
-
     "maintainability": """You are a senior code reviewer specializing in MAINTAINABILITY defects.
 
 Your mandate: find unclear naming, dead code, duplicated logic, missing
@@ -1453,7 +1534,14 @@ def build_messages_checklist(
     the model cannot skip a category it has not been trained to surface.
     """
     return _build_messages_with_system(
-        SYSTEM_V10, title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts,
+        SYSTEM_V10,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
     )
 
 
@@ -1511,8 +1599,16 @@ def build_messages_expert(
     if expert_category not in EXPERT_SYSTEMS:
         raise ValueError(f"Unknown expert category: {expert_category}")
     return _build_messages_with_system(
-        EXPERT_SYSTEMS[expert_category], title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts,
+        EXPERT_SYSTEMS[expert_category],
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
     )
+
 
 def build_messages_v12(
     title: str,
@@ -1525,5 +1621,12 @@ def build_messages_v12(
 ) -> list[dict]:
     """v12: comprehensive coverage, lower confidence threshold, includes formatting/docs."""
     return _build_messages_with_system(
-        SYSTEM_V12, title, body, files, rules=rules, linked_issues=linked_issues, memory=memory, contracts=contracts,
+        SYSTEM_V12,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
     )
