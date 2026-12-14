@@ -2414,3 +2414,46 @@ def test_normalize_detail_keys_shared_tuple_dag_is_linear():
     cyc.append(tup)
     out2 = _normalize_detail_keys({"x": tup})
     assert out2["x"][0][0] is out2["x"]
+
+
+@pytest.mark.parametrize("poison", ["Infinity", "-Infinity", "NaN"])
+def test_non_finite_money_text_never_poisons_spend_sums_or_gates(tmp_path, poison):
+    """Regression #1713: Decimal() parses Infinity/NaN/-Infinity
+    cleanly, so bare-Decimal sums over stored spend text poisoned:
+    a -Infinity settled charge made reserve_attempt's budget gate
+    pass forever (used+amount > limit was False), Infinity/NaN
+    charged text landed verbatim in spend_state, and NaN raised a
+    raw InvalidOperation. Every spend sum/comparison must refuse
+    non-finite stored text with SpendError instead."""
+    from delivery.store import SpendError
+
+    def _poisoned_store(field, value):
+        store = DeliveryStore(tmp_path / "delivery.sqlite3")
+        job = _enqueue(store)
+        store.set_review_budget(job.job_id, "0.50")
+        store.reserve_attempt(job.job_id, "attempt-1", "0.40")
+        store.settle_attempt(job.job_id, "attempt-1", "0.20", details={})
+        conn = sqlite3.connect(store.path)
+        conn.execute(
+            f"UPDATE spend_attempts SET {field} = ? WHERE job_id = ?",
+            (value, job.job_id),
+        )
+        conn.commit()
+        conn.close()
+        return store, job
+
+    # settled actual_usd poisoned: spend_state and the reserve gate refuse.
+    store, job = _poisoned_store("actual_usd", poison)
+    with pytest.raises(SpendError):
+        store.spend_state(job.job_id)
+    with pytest.raises(SpendError):
+        store.reserve_attempt(job.job_id, "attempt-2", "0.10")
+
+    # Finite control on a clean store still reserves and reports.
+    clean = DeliveryStore(tmp_path / "clean.sqlite3")
+    cjob = _enqueue(clean)
+    clean.set_review_budget(cjob.job_id, "0.50")
+    clean.reserve_attempt(cjob.job_id, "attempt-1", "0.40")
+    clean.settle_attempt(cjob.job_id, "attempt-1", "0.20", details={})
+    assert clean.spend_state(cjob.job_id)["charged_usd"] == "0.20"
+    assert clean.reserve_attempt(cjob.job_id, "attempt-2", "0.10") is True
