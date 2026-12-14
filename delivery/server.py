@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -56,6 +57,39 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._request_slots.release()
+
+
+class _DeliveryHTTPServerV6(_DeliveryHTTPServer):
+    """IPv6 twin of _DeliveryHTTPServer (AF_INET6 by default).
+
+    ThreadingHTTPServer is IPv4-only, so a resolvable IPv6 loopback
+    host such as ``::1`` (the natural IPv6 spelling of the documented
+    loopback default) tracebacked at bind with a raw ``gaierror``
+    (#1333). ``create_server`` picks this class when the resolved
+    host family is AF_INET6.
+    """
+
+    address_family = socket.AF_INET6
+
+
+def _resolve_bind_address(host: str, port: int) -> tuple[type[_DeliveryHTTPServer], tuple]:
+    """Resolve ``host`` to (server class, bind address) by family (#1333).
+
+    ``getaddrinfo`` with ``SOCK_STREAM`` picks the family the host
+    actually resolves to, so IPv4 hosts keep today's AF_INET behavior
+    and resolvable IPv6 hosts (``::1``, a ``localhost`` that resolves
+    ``::1`` first) bind on AF_INET6 instead of tracebacking. The
+    returned address is the canonical sockaddr tuple for the family —
+    for AF_INET6 that is the 4-tuple http.server expects. An
+    unresolvable host still raises ``socket.gaierror`` from here
+    (the #563 clean-exit surface); that is a genuinely unknown host,
+    not a wrong-family one.
+    """
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    family, _type, _proto, _canon, sockaddr = infos[0]
+    if family == socket.AF_INET6:
+        return _DeliveryHTTPServerV6, sockaddr
+    return _DeliveryHTTPServer, sockaddr
 
 
 # Single source for the webhook port default: entrypoint.sh's readiness
@@ -696,7 +730,8 @@ def create_server(
                 text = format
             logger.info("webhook %s %s", self.requestline, text)
 
-    return _DeliveryHTTPServer((host, port), Handler)
+    server_cls, bind_address = _resolve_bind_address(host, port)
+    return server_cls(bind_address, Handler)
 
 
 def main() -> int:

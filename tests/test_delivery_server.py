@@ -810,3 +810,49 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
         connection.close()
     finally:
         server.server_close()
+
+
+# ── IPv6 bind (#1333) ────────────────────────────────────────────────
+
+def test_create_server_binds_ipv6_loopback(tmp_path):
+    """Regression #1333: GITHUB_WEBHOOK_HOST=::1 is a valid resolvable
+    loopback host. ThreadingHTTPServer is AF_INET-only, so it
+    tracebacked at bind with a raw gaierror. create_server now
+    selects the family from the resolved host and serves on IPv6."""
+    import socket as _socket
+    import threading
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server = create_server(store=store, secret="test-secret", host="::1", port=0)
+    try:
+        assert server.address_family == _socket.AF_INET6
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection(
+                "::1", server.server_address[1], timeout=5
+            )
+            conn.request("GET", "/healthz")
+            resp = conn.getresponse()
+            assert resp.status == 200
+            assert json.loads(resp.read()) == {"status": "ok"}
+            conn.close()
+        finally:
+            server.shutdown()
+    finally:
+        server.server_close()
+
+
+def test_create_server_ipv4_host_stays_ipv4(tmp_path):
+    """Guard for #1333: an IPv4 host keeps the plain AF_INET server —
+    family selection follows the resolved host, IPv6 only when the
+    host actually resolves there."""
+    import socket as _socket
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server = create_server(store=store, secret="test-secret", host="127.0.0.1", port=0)
+    try:
+        assert server.address_family == _socket.AF_INET
+        assert server.server_address[0] == "127.0.0.1"
+    finally:
+        server.server_close()
