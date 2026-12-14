@@ -1853,10 +1853,10 @@ def test_claim_lease_not_born_expired_after_slow_drain(tmp_path, monkeypatch):
     _job(store)
     worker = DeliveryWorker(
         store, cast(GitHubApp, FakeGitHub()), _settings(),
-        budget_usd="0.01", max_completion_tokens=100, lease_seconds=30.0,
+        budget_usd="0.01", max_completion_tokens=100, lease_seconds=0.2,
     )
     def slow_drain():
-        _time.sleep(0.3)
+        _time.sleep(0.6)
     monkeypatch.setattr(worker, "_drain_commands", slow_drain)
     monkeypatch.setattr(worker, "_maybe_prune_retention", lambda current: None)
     monkeypatch.setattr(worker, "_record_heartbeat", lambda wid, cur: None)
@@ -1869,8 +1869,12 @@ def test_claim_lease_not_born_expired_after_slow_drain(tmp_path, monkeypatch):
     result = worker.run_once(worker_id="test")  # now=None -> fresh sample
     assert result is not None
     claim = seen["claim"]
-    # lease_until must be ~claim_time+30, well after drain end (not tick+30-0.3 shortfall mattering here; assert not expired & > start)
-    assert claim.lease_until > _time.time() + 20
+    # Lease (0.2s) is SHORTER than the drain (0.6s): with tick-start
+    # sampling the claim would be born expired (lease_until ~tick+0.2,
+    # already past by the time the drain ends ~tick+0.6). Sampling
+    # after the drain keeps lease_until in the future. This fails on
+    # the pre-fix code and passes after the fix (#980).
+    assert claim.lease_until > _time.time()
 
 
 def test_worker_renews_lease_during_long_review(tmp_path, monkeypatch):
