@@ -218,3 +218,11 @@ def test_parse_linked_issue_numbers_ignores_code_spans_fences_and_indented_block
     assert parse_linked_issue_numbers("    Closes #42\n\n    Fixes #43\n") == []
     assert parse_linked_issue_numbers("Summary:\n\n  Closes #123") == [123]
     assert parse_linked_issue_numbers("Intro:\n\n  - Closes #5") == [5]
+
+    # Review regressions round 2 (#1039): variable-length/tilde fences,
+    # spans not crossing paragraph boundaries, CRLF/space blank lines.
+    assert parse_linked_issue_numbers("````\n```\nCloses #42\n```\n````") == []
+    assert parse_linked_issue_numbers("~~~\nCloses #42\n~~~") == []
+    assert parse_linked_issue_numbers("`stray\n\nCloses #5 and `Fixes #7`") == [5]
+    assert parse_linked_issue_numbers("Example:\r\n\r\n    Closes #42") == []
+    assert parse_linked_issue_numbers("Example:\n   \n    Closes #42") == []

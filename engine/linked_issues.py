@@ -52,7 +52,13 @@ _NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORE
 # real references out of the MAX_LINKED_ISSUES cap. Order matters:
 # fenced blocks first (a fence inside a span cannot desynchronize the
 # span pass), then indented blocks, then inline spans.
-_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+# Line-anchored fence closed by a run of the SAME char/length
+# (`{3,}/~{3,}` backreference): a ```` block documenting a ``` fence
+# must not close at the inner ```, and ~~~ fences count too.
+_FENCED_BLOCK_RE = re.compile(
+    r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?^[ \t]{0,3}\1[ \t]*$", re.DOTALL
+)
+_FENCE_OPENER_RE = re.compile(r"(?m)^[ \t]{0,3}(?:`{3,}|~{3,})")
 # Indented block: blank-line-preceded (or start-of-text) run of
 # lines indented 4+ spaces or a tab (Markdown indented-code rule;
 # 1-3-space prose/list continuations are NOT code), allowing blank
@@ -60,12 +66,14 @@ _FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 # ('Example:\n\n    Closes #42\n\n    Fixes #43') is part of the
 # same block, not leaked prose (#1039 review).
 _INDENTED_BLOCK_RE = re.compile(
-    r"(?:\A|\n\n)(?:(?:    |\t)[^\n]*\n?|\n(?=(?:    |\t)))+"
+    r"(?:\A|\r?\n[ \t]*\r?\n)(?:(?:    |\t)[^\n]*\n?|[ \t]*\r?\n(?=(?:    |\t)))+"
 )
 # Inline code span: a backtick run closed by the SAME-length run,
 # possibly across lines — ``Closes #123`` (double-backtick) and
 # multi-line spans must not leak their contents as real references.
-_INLINE_SPAN_RE = re.compile(r"(`+).*?\1", re.DOTALL)
+# No blank line inside a span: a stray backtick in one paragraph
+# must not swallow a real reference in the next paragraph.
+_INLINE_SPAN_RE = re.compile(r"(`+)(?:(?!\r?\n[ \t]*\r?\n).)*?\1", re.DOTALL)
 
 
 def _strip_code_constructs(text: str) -> str:
@@ -80,9 +88,15 @@ def _strip_code_constructs(text: str) -> str:
     try:
         text = _FENCED_BLOCK_RE.sub(" ", text)
         # An unterminated fence runs to end-of-text in Markdown: blank
-        # the tail so a stray opening ``` cannot leak code-scoped refs.
-        if "```" in text:
-            text = text.split("```", 1)[0]
+        # the tail from the first line-anchored fence opener (or any
+        # stray ```) so it cannot leak code-scoped refs.
+        tail = _FENCE_OPENER_RE.search(text)
+        cut = tail.start() if tail else -1
+        stray = text.find("```")
+        if stray != -1 and (cut == -1 or stray < cut):
+            cut = stray
+        if cut != -1:
+            text = text[:cut]
         text = _INDENTED_BLOCK_RE.sub(" ", text)
         text = _INLINE_SPAN_RE.sub(" ", text)
     except Exception:  # noqa: BLE001 — best-effort sanitize, scan raw on failure
