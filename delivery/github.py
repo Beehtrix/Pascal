@@ -187,7 +187,12 @@ class GitHubApp:
             if expiry <= now + _TOKEN_SKEW_S:
                 raise ValueError("GitHub returned a token that is already expiring")
             with self._lock:
-                self._tokens[installation_id] = (token, expiry)
+                # #1664: store only if fresher — an evicted-generation
+                # holder completing late must not overwrite a fresher
+                # cached token with an earlier-expiring one.
+                existing = self._tokens.get(installation_id)
+                if existing is None or expiry > existing[1]:
+                    self._tokens[installation_id] = (token, expiry)
             return token
 
     @staticmethod

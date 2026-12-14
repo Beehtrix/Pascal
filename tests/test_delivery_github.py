@@ -312,6 +312,47 @@ def test_installation_token_registries_stay_bounded(tmp_path, monkeypatch):
     assert len(calls) == 1
 
 
+def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypatch):
+    """Regression #1664: an evicted-generation holder completing late
+    must not overwrite a fresher cached token with an earlier-expiring
+    one. Store only when absent or expiry is newer."""
+    import threading
+
+    path, _ = _key_file(tmp_path)
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    soon = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat()
+    far = datetime.fromtimestamp(now + 7200, tz=timezone.utc).isoformat()
+    slow_started = threading.Event()
+    release = threading.Event()
+    id1_calls = []
+    class FakeOpener:
+        def open(self, request, timeout):
+            if "/installations/1/" in request.full_url:
+                id1_calls.append(1)
+                if len(id1_calls) == 1:
+                    slow_started.set()
+                    assert release.wait(timeout=10)
+                    return _Response({"token": "OLD-token", "expires_at": soon})
+                return _Response({"token": "NEW-token", "expires_at": far})
+            return _Response({"token": "tok-other", "expires_at": far})
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    results = {}
+    slow = threading.Thread(target=lambda: results.__setitem__(1, app.installation_token(1)))
+    slow.start()
+    assert slow_started.wait(timeout=5)
+    cap = github._MAX_TOKEN_LOCKS
+    app._token_locks.update({100000 + i: threading.Lock() for i in range(cap)})
+    assert app.installation_token(2) == "tok-other"  # overflow clears registries
+    assert app.installation_token(1) == "NEW-token"
+    assert app._tokens[1][0] == "NEW-token"
+    release.set()
+    slow.join(timeout=5)
+    assert results[1] == "OLD-token"  # the evicted holder still returns its token
+    assert app._tokens[1][0] == "NEW-token"  # ...but must not regress the cache
+
+
 def test_app_api_paginates_files_and_posts_one_review(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     files = [
