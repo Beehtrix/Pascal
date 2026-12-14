@@ -38,7 +38,7 @@ from .gitlab import GitLabClient
 from .platform import DeliveryClient
 from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
-from .store import _SHA_RE, BudgetExceeded, DeadLetter, DeliveryStore, JobClaim
+from .store import _SHA_RE, BudgetExceeded, DeadLetter, DeliveryStore, JobClaim, SpendError
 
 logger = logging.getLogger(__name__)
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
@@ -52,6 +52,24 @@ _MAX_SANE_BUDGET_USD = Decimal("1e308")
 # 2**31 completion tokens: above every provider-advertised limit,
 # below absurd 10^20 values that poison reserve math.
 _MAX_SANE_COMPLETION_TOKENS = 2**31
+
+def _validate_stored_limit(stored_limit) -> Decimal:
+    """Parse a persisted budget limit for reclaim (#1727).
+
+    Raises ValueError for anything that is not a finite, non-negative
+    decimal -- including 'junk' (InvalidOperation is an
+    ArithmeticError, not a ValueError, so it must be translated here)
+    and 'Infinity'/'NaN', which Decimal parses cleanly but which must
+    never become an unbounded claim.budget_limit. Callers treat the
+    ValueError exactly like a missing budget row.
+    """
+    try:
+        amount = Decimal(str(stored_limit))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("stored budget limit is not a finite amount") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("stored budget limit is not a finite amount")
+    return amount
 # Repo-context fetch caps (best-effort; the prompt truncates context lines
 # anyway, these bound the GitHub API work and prompt payload size).
 _CONTEXT_MAX_FILES = 20
@@ -675,15 +693,42 @@ class DeliveryWorker:
             # until it dead-letters. Only set the budget when absent;
             # the stored limit is then the job's ceiling (see _review:
             # the split-mode per-RPC cap derives from it).
+            # #1727: parse the stored limit INSIDE the guard. The
+            # conversion used to sit outside it, so a corrupt
+            # limit_usd escaped raw: 'junk' raised InvalidOperation
+            # (an ArithmeticError, NOT ValueError) past the clean
+            # handling into the retry path, burning attempts to
+            # dead-letter, and 'Infinity' became an unbounded
+            # claim.budget_limit. Both now degrade to the same
+            # ValueError arm as a missing/unconfigured budget row,
+            # but a corrupt row is NOT missing: it raises
+            # BudgetExceeded below, which the outer handlers block
+            # deterministically -- never a silent retry loop and
+            # never spending against an invented ceiling.
             try:
                 stored_limit = self.store.spend_state(claim.job_id)["limit_usd"]
+            except SpendError as exc:
+                # A corrupt stored limit already refused by the store
+                # (#1726's SpendError is a ValueError, but the plain
+                # ValueError below is the missing-row signal -- keep
+                # them apart): fail closed deterministically instead
+                # of re-asserting against the corrupt row forever.
+                raise BudgetExceeded(
+                    "stored budget limit is corrupt"
+                ) from exc
             except ValueError:
                 stored_limit = None
             if stored_limit is None:
                 self.store.set_review_budget(claim.job_id, self.budget_usd)
                 claim = replace(claim, budget_limit=self.budget_usd)
             else:
-                claim = replace(claim, budget_limit=Decimal(stored_limit))
+                try:
+                    stored_budget = _validate_stored_limit(stored_limit)
+                except ValueError as exc:
+                    raise BudgetExceeded(
+                        "stored budget limit is corrupt"
+                    ) from exc
+                claim = replace(claim, budget_limit=stored_budget)
             try:
                 prior = self.store.get_review_result(claim.job_id)
             except KeyError:

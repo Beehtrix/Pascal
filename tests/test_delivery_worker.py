@@ -1239,6 +1239,52 @@ def test_worker_resumes_under_changed_env_budget_without_conflict(
     assert store.spend_state(job.job_id)["limit_usd"] == "0.50"
 
 
+@pytest.mark.parametrize("corrupt", ["junk", "Infinity", "-Infinity", "NaN"])
+def test_corrupt_stored_limit_fails_closed_not_raw_or_infinite(tmp_path, corrupt):
+    """#1727: Decimal(stored_limit) sat OUTSIDE the spend_state
+    ValueError guard, so a corrupt stored limit escaped raw --
+    'junk' raised InvalidOperation (not a ValueError) into the
+    retry path burning attempts, and 'Infinity' became an
+    unbounded claim.budget_limit. A corrupt limit must now take
+    the clean deterministic block path (no retry_later loop, no
+    review run, no rawInvalidOperation escaping run_once)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    store.set_review_budget(job.job_id, "0.50")
+    conn = sqlite3.connect(tmp_path / "delivery.sqlite3")
+    conn.execute(
+        "UPDATE review_budgets SET limit_usd = ? WHERE job_id = ?",
+        (corrupt, job.job_id),
+    )
+    conn.commit()
+    conn.close()
+
+    reviews = []
+
+    def fake_review(*args, **kwargs):
+        reviews.append(1)
+        return []
+
+    import delivery.worker as worker_mod
+
+    orig = worker_mod.review_pr
+    worker_mod.review_pr = fake_review
+    try:
+        worker = DeliveryWorker(
+            store, cast(GitHubApp, FakeGitHub()), _settings(),
+            budget_usd="0.50", max_completion_tokens=100,
+        )
+        result = worker.run_once(worker_id="test", now=1000.0)
+    finally:
+        worker_mod.review_pr = orig
+
+    # Deterministic block (SpendSettlementConflict via the re-assert,
+    # caught by the budget-refusal handlers), never the generic
+    # retry_later arm, and the billed review never ran.
+    assert result is not None and result["status"] == "blocked"
+    assert reviews == []
+
+
 @pytest.mark.parametrize("raw,expected", [
     ("true", True), (" TRUE ", True), ("1", True), ("yes", True),
     ("false", False), ("0", False), ("no", False), ("", False),
