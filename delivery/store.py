@@ -457,7 +457,7 @@ def _money_text(value: Decimal) -> str:
 
 
 def _finite_money_text(text) -> Decimal:
-    """Parse stored money TEXT for spend sums/comparisons (#1713).
+    """Parse stored money TEXT for spend sums/comparisons (#1713) and limit reads (#1726).
 
     Canonical amounts are _money_text output (finite, non-negative).
     Decimal() parses 'Infinity'/'NaN'/'-Infinity' cleanly, so a
@@ -1196,7 +1196,11 @@ class DeliveryStore:
             if prior is not None:
                 if prior[1] != "open":
                     raise SpendSettlementConflict("shared spend cap is closed")
-                if Decimal(prior[0]) != limit:
+                # Corrupt non-finite stored limits refuse as
+                # SpendError (#1726), not a misleading immutability
+                # conflict: Decimal('Infinity') != limit is True and
+                # NaN != limit is True, so bare Decimal masqueraded.
+                if _finite_money_text(prior[0]) != limit:
                     raise SpendSettlementConflict("shared spend cap is immutable")
                 conn.commit()
                 return False
@@ -1382,7 +1386,10 @@ class DeliveryStore:
                 (job_id,),
             ).fetchone()
             if prior:
-                if Decimal(prior[0]) != limit:
+                # Same #1726 arm as register_spend_cap: a corrupt
+                # non-finite stored limit is a SpendError, never an
+                # immutability conflict (NaN/Infinity != any limit).
+                if _finite_money_text(prior[0]) != limit:
                     raise SpendSettlementConflict("review budget is immutable")
                 prior_experiment_id = prior[1]
                 if (
@@ -1872,6 +1879,13 @@ class DeliveryStore:
             ),
             Decimal("0"),
         )
+        # Validate the stored limit before returning it verbatim
+        # (#1726): spend_cap_state already refuses a corrupt cap[0]
+        # via _finite_money_text, but spend_state never parsed its
+        # limit, handing the worker 'Infinity' as an unbounded
+        # per-RPC budget. SpendError is a ValueError, so the
+        # worker's spend_state guard catches it (fail-closed).
+        _finite_money_text(budget[0])
         return {
             "limit_usd": budget[0],
             "charged_usd": _money_text(charged),

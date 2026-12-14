@@ -2457,3 +2457,54 @@ def test_non_finite_money_text_never_poisons_spend_sums_or_gates(tmp_path, poiso
     clean.settle_attempt(cjob.job_id, "attempt-1", "0.20", details={})
     assert clean.spend_state(cjob.job_id)["charged_usd"] == "0.20"
     assert clean.reserve_attempt(cjob.job_id, "attempt-2", "0.10") is True
+
+
+@pytest.mark.parametrize("poison", ["Infinity", "NaN", "-Infinity"])
+def test_non_finite_stored_limits_refuse_cleanly_not_as_conflicts(tmp_path, poison):
+    """#1726: _finite_money_text (#1713) guarded the spend sums but
+    missed every LIMIT read. A corrupt non-finite stored limit
+    (a) masqueraded as an immutability conflict on
+    register_spend_cap/set_review_budget replay (Infinity/NaN != any
+    limit is True), wedging reclaim, and (b) via spend_state handed
+    the worker 'Infinity' verbatim as an unbounded per-RPC budget.
+    Every limit read now routes through _finite_money_text and
+    refuses with SpendError (a ValueError) instead."""
+    from delivery.store import SpendError
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.register_spend_cap("cap1", "5")
+    store.set_review_budget(job.job_id, "5")
+
+    def _poison(table, key_column, key):
+        conn = sqlite3.connect(store.path)
+        conn.execute(
+            f"UPDATE {table} SET limit_usd = ? WHERE {key_column} = ?",
+            (poison, key),
+        )
+        conn.commit()
+        conn.close()
+
+    _poison("spend_caps", "cap_id", "cap1")
+    with pytest.raises(SpendError) as cap_exc:
+        store.register_spend_cap("cap1", "5")
+    assert not isinstance(cap_exc.value, SpendSettlementConflict)
+    with pytest.raises(SpendError):
+        store.spend_cap_state("cap1")
+
+    _poison("review_budgets", "job_id", job.job_id)
+    with pytest.raises(SpendError) as budget_exc:
+        store.set_review_budget(job.job_id, "5")
+    assert not isinstance(budget_exc.value, SpendSettlementConflict)
+    with pytest.raises(SpendError):
+        store.spend_state(job.job_id)
+
+    # Finite control: an intact stored limit still replays and reads.
+    clean = DeliveryStore(tmp_path / "clean.sqlite3")
+    cjob = _enqueue(clean)
+    clean.register_spend_cap("cap1", "5")
+    assert clean.register_spend_cap("cap1", "5") is False
+    clean.set_review_budget(cjob.job_id, "5")
+    assert clean.set_review_budget(cjob.job_id, "5") is False
+    assert clean.spend_state(cjob.job_id)["limit_usd"] == "5"
+    assert clean.spend_cap_state("cap1")["limit_usd"] == "5"
