@@ -1,5 +1,5 @@
 """TDD for engine.gate: the precision rules."""
-from engine.gate import apply_gate, changed_right_lines, filter_added_line_comments, passes_gate
+from engine.gate import apply_gate, changed_right_lines, dedupe, filter_added_line_comments, passes_gate
 from engine.schema import Comment
 
 
@@ -423,3 +423,12 @@ def test_changed_right_lines_huge_hunk_start_fails_closed():
         "@@@ -1,1 -1,1 +" + "9" * 5000 + " @@@\n++x\n") == set()
     # Control: a normal header still parses.
     assert changed_right_lines("@@ -1,1 +1 @@\n+x\n") == {1}
+
+
+def test_dedupe_keeps_a_blocker_near_a_more_confident_minor():
+    """#1229: the nearer, more confident finding must not hide the blocker."""
+    minor = Comment("db.py", 10, "minor", "maintainability", "Unclear variable name", "b", 0.95)
+    blocker = Comment("db.py", 12, "blocker", "security", "SQL injection from request parameter", "b", 0.9)
+
+    assert dedupe([minor, blocker]) == [blocker]
+    assert apply_gate([minor, blocker], 0.7, False) == [blocker]
