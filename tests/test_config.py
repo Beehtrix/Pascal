@@ -111,8 +111,9 @@ def _clear_route_env(monkeypatch):
         "REVIEW_TIMEOUT_S",
         "REVIEW_BATCH_WAIT_S",
         "REVIEW_REPO_CONTEXT",
-        "NOUS_API_KEY",
+                "NOUS_API_KEY",
         "NVIDIA_API_KEY",
+        "CROWLLM_API_KEY",
         # #835: a present LOCAL_API_KEY builds a local route and
         # silently un-refuses the refusal tests; REVIEW_LOCAL_BASE_URL
         # similarly steers the local-auto default test.
@@ -236,21 +237,18 @@ def test_default_chain_is_the_keyed_hermes_routes_in_order(tmp_path, monkeypatch
     """No pin: every keyed Hermes route, config order, first is primary."""
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    monkeypatch.setenv("CROWLLM_API_KEY", "crow")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or")
     s = Settings.from_env()
     assert [(r.provider, r.model) for r in s.routes] == [
-        # the OpenRouter route group — one chain position, mirror = first candidate
+        # the OpenRouter route — Muse Ember only (ERNIE commented out)
         ("openrouter", "meta/muse-ember-1.1:free"),
-        # the NVIDIA route — single model
-        ("nvidia", "z-ai/glm-5.3-flash"),
+        # the CrowLLM fallback — after OpenRouter, before local
+        ("crowllm", "muse-ember-1-1:free"),
     ]
-    assert s.routes[0].models == (
-        "meta/muse-ember-1.1:free",
-        "baidu/ernie-5.5-flash-preview:free",
-    )
-    # the unkeyed nous/experiential routes are skipped, not invented
-    assert all(r.provider not in ("nous", "experiential") for r in s.routes)
+    assert s.routes[0].models == ("meta/muse-ember-1.1:free",)
+    # the commented-out nvidia route and unkeyed nous route are skipped
+    assert all(r.provider not in ("nvidia", "nous", "experiential") for r in s.routes)
     assert (s.model, s.base_url, s.api_key) == (
         "meta/muse-ember-1.1:free",
         "https://openrouter.ai/api/v1",
@@ -290,9 +288,9 @@ def test_review_model_pin_selects_in_set_route(tmp_path, monkeypatch):
     # is promoted, never collapsed to the single pinned member
     assert s.base_url == "https://openrouter.ai/api/v1"
     assert s.routes[0].model == "meta/muse-ember-1.1:free"
-    assert len(s.routes[0].models) == 2
-    # Two keyed routes in the config: OpenRouter group + NVIDIA
-    assert len(s.routes) == 2
+    assert len(s.routes[0].models) == 1
+    # One keyed route in the config: OpenRouter (NVIDIA commented out)
+    assert len(s.routes) == 1
 
 
 def test_repo_context_is_opt_in(tmp_path, monkeypatch):
@@ -718,12 +716,12 @@ def test_install_dir_dotenv_anchors_load(tmp_path, monkeypatch):
 
 def test_local_route_trails_cloud_chain_as_last_fallback(tmp_path, monkeypatch):
     """With LOCAL_API_KEY set, the local route is appended AFTER the
-    keyed cloud chain (OpenRouter -> NVIDIA -> local), reached only
+    keyed cloud chain (OpenRouter -> CrowLLM -> local), reached only
     when the cloud routes fail; the cloud primary is unchanged."""
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-    monkeypatch.setenv("NVIDIA_API_KEY", "nv-key")
+    monkeypatch.setenv("CROWLLM_API_KEY", "crow-key")
     monkeypatch.setenv("LOCAL_API_KEY", "local-key")
     monkeypatch.setenv("REVIEW_LOCAL_BASE_URL", "http://localhost:3001/v1")
 
@@ -736,9 +734,11 @@ def test_local_route_trails_cloud_chain_as_last_fallback(tmp_path, monkeypatch):
     assert s.routes[-1].model == "auto"
     assert s.base_url != s.routes[-1].base_url
 
-    # Cloud routes ahead of local are the keyed ones, unchanged order.
-    assert "nvidia" in providers
-    assert providers.index("nvidia") < providers.index("local")
+    # Cloud routes ahead of local are the keyed ones, unchanged order:
+    # CrowLLM trails OpenRouter and precedes local.
+    assert "crowllm" in providers
+    assert providers.index("openrouter") < providers.index("crowllm") < providers.index("local")
+    assert "nvidia" not in providers
 
 
 def test_local_fallback_opt_out_removes_trailing_local_route(tmp_path, monkeypatch):
@@ -917,15 +917,15 @@ def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OPENROUTER_API_KEY", "or")
-    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    monkeypatch.setenv("CROWLLM_API_KEY", "crow")
 
-    clean = Settings.from_env(model="z-ai/glm-5.3-flash")
-    monkeypatch.setenv("REVIEW_MODEL", "  z-ai/glm-5.3-flash  ")
+    clean = Settings.from_env(model="muse-ember-1-1:free")
+    monkeypatch.setenv("REVIEW_MODEL", "  muse-ember-1-1:free  ")
     padded = Settings.from_env()
     assert [(r.provider, r.model) for r in padded.routes] == [
         (r.provider, r.model) for r in clean.routes
     ]
-    assert padded.model == "z-ai/glm-5.3-flash"
+    assert padded.model == "muse-ember-1-1:free"
 
     monkeypatch.setenv("REVIEW_MODEL", "  ")
     s = Settings.from_env()

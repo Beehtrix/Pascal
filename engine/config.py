@@ -148,17 +148,23 @@ ROUTES: list[RouteSpec] = [
         "https://openrouter.ai/api/v1",
         [
             "meta/muse-ember-1.1:free",
-            "baidu/ernie-5.5-flash-preview:free",
+            # "baidu/ernie-5.5-flash-preview:free",
         ],
         "OPENROUTER_API_KEY",
         (),  # all OpenRouter providers eligible; blended-rate cap picks the cheapest
     ),
     RouteSpec(
-        "nvidia",
-        "https://integrate.api.nvidia.com/v1",
-        "z-ai/glm-5.3-flash",
-        "NVIDIA_API_KEY",
+        "crowllm",
+        "https://crowllm.com/v1",
+        "muse-ember-1-1:free",
+        "CROWLLM_API_KEY",
     ),
+    # RouteSpec(
+    #     "nvidia",
+    #     "https://integrate.api.nvidia.com/v1",
+    #     "z-ai/glm-5.3-flash",
+    #     "NVIDIA_API_KEY",
+    # ),
     # RouteSpec(
     #     "openrouter",
     #     "https://openrouter.ai/api/v1",
@@ -178,7 +184,7 @@ ROUTES: list[RouteSpec] = [
 # Local fallback route: an operator-hosted OpenAI-compatible endpoint
 # (Ollama/vLLM/llama.cpp/a local gateway). When LOCAL_API_KEY is set, the
 # local route is appended AFTER every cloud route in the chain, so a run
-# falls back to it only when OpenRouter/NVIDIA (and any other keyed route)
+# falls back to it only when OpenRouter/CrowLLM (and any other keyed route)
 # fail — it never shadows a working cloud route. Override the endpoint
 # with REVIEW_LOCAL_BASE_URL and the model with REVIEW_MODEL (default
 # "auto", which such gateways commonly accept as "route me").
