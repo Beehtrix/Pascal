@@ -21,7 +21,7 @@ from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
 from engine.gate import file_path_key, path_skipped
-from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv
+from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv, log_file
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
@@ -1882,12 +1882,28 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
+        except ValueError:
+            # A PR that is no longer the queued open head (closed, merged,
+            # drafted, or the head moved) can never accept this POST: it is
+            # a permanent condition, not a transient API failure. Retrying
+            # only burns every attempt until the job dead-letters and posts
+            # a misleading "attempts exhausted" status on a dead PR. Mirror
+            # the identical guard at the head of _review.
+            self.store.block_review_result(
+                claim.job_id, marker, "PR head changed or no longer open"
+            )
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed or no longer open",
+            }
+        try:
             remote_reviews = self.github.list_reviews(
                 claim.repo, claim.number, claim.installation_id
             )
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 — retry read-only reconciliation after lease expiry
+        except Exception as exc:  # noqa: BLE001 — a read-only fetch can retry safely
             logger.warning("review post preflight deferred (%s)", type(exc).__name__)
             return {"job_id": claim.job_id, "status": "retry_later"}
         # A missing/non-str stored head_sha can never equal the
@@ -2126,7 +2142,7 @@ def main() -> int:
     args = parser.parse_args()
     if not _poll_seconds_plausible(args.poll_seconds):
         parser.error("--poll-seconds must be finite, positive, and <= 3600")
-    configure_logging()  # without this every worker INFO log is dropped (#386)
+    configure_logging(log_to=log_file("worker"))  # without this every worker INFO log is dropped (#386)
     load_dotenv()
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):

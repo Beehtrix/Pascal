@@ -441,6 +441,67 @@ def test_uncertain_post_without_remote_marker_is_blocked_not_retried(
     assert len(review_calls) == 1
 
 
+def test_merged_pr_after_the_review_blocks_instead_of_retrying_forever(
+    tmp_path, monkeypatch
+):
+    """A PR merged after the review was generated can never accept the POST
+    review — permanently. Retrying it burns every attempt and then
+    dead-letters, posting "attempts exhausted" on a dead PR (#1711's shape:
+    settled spend, merged PR, retry_later on every pass). Terminal now."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class MergeOnSecondPassGitHub(FakeGitHub):
+        # PR open while the review runs, merged before the post preflight.
+        open = True
+
+        def get_pull_request(self, repo, number, installation_id):
+            pull = super().get_pull_request(repo, number, installation_id)
+            pull["state"] = "open" if self.open else "closed"
+            return pull
+
+    github = MergeOnSecondPassGitHub()
+    review_calls = []
+
+    def fake_review(*args, **kwargs):
+        review_calls.append(1)
+        return _fake_review(store)(*args, **kwargs)
+
+    monkeypatch.setattr("delivery.worker.review_pr", fake_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "post_uncertain"
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    github.open = False  # the PR merged while the outcome was unresolved
+    second = worker.run_once(worker_id="second", now=now + 11)
+
+    assert second == {
+        "job_id": job.job_id,
+        "status": "blocked",
+        "reason": "PR head changed or no longer open",
+    }
+    assert store.get_review_result(job.job_id)["state"] == "blocked"
+    assert sorted(store.get_review_result(job.job_id).keys() & {"reason"}) == [
+        "reason"
+    ]
+    # Terminal: the queue scanner never claims it again, and no work is
+    # repeated — the settled model call stays spent.
+    assert store.claim_next(worker_id="third", now=now + 22) is None
+    assert github.create_count == 1  # the original uncertain POST, no retry
+    assert review_calls == [1]
+
+
 def test_successful_live_post_records_remote_review_id(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
