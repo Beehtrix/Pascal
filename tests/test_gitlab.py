@@ -800,3 +800,36 @@ def test_create_status_rejects_unhashable_state_with_value_error():
     ):
         client.create_status("g/p", "a" * 40, 1, state, "d")
         assert seen[-1]["state"] == mapped
+
+
+def test_create_review_rejects_non_dict_inline_comments():
+    """Regression #1332 (GitLab twin): a non-dict inline comment
+    escaped as a raw AttributeError inside the pre-post validation
+    loop — the one shape the "validate every comment before posting
+    anything" promise did not cover. Must refuse with the loop's
+    named ValueError before the marker note, posting nothing."""
+    seen = []
+
+    def note(request):
+        seen.append("note")
+        return {"id": 77}
+
+    def discussion(request):
+        seen.append("discussion")
+        return {"id": "disc-1"}
+
+    client = _client([
+        ("merge_requests/7/discussions", discussion),
+        ("merge_requests/7/notes", note),
+        ("merge_requests/7", MR),
+    ])
+    valid = {"path": "src/a.py", "line": 3, "body": "look here", "side": "RIGHT"}
+    for bad_comments in ([123], [None], ["x"], [[1]], [valid, 123], [valid, None]):
+        with pytest.raises(
+            ValueError, match="inline comment is invalid for GitLab discussion"
+        ):
+            client.create_review(
+                "g/p", 7, 1, commit_id="a" * 40, body="summary <!-- marker -->",
+                comments=bad_comments,
+            )
+    assert seen == []  # nothing posted: no marker note, no discussions

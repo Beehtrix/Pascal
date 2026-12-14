@@ -512,6 +512,12 @@ class GitHubApp:
         if not comments and event != "APPROVE":
             raise ValueError("a COMMENT review requires at least one inline comment")
         for comment in comments:
+            # A non-dict entry is the one malformed shape every other
+            # field refuses with the named ValueError below — without
+            # this guard the .get() escapes as a raw AttributeError
+            # (#1332). Refuse before any access, so nothing is posted.
+            if not isinstance(comment, dict):
+                raise ValueError("inline comment must be an object")
             path = comment.get("path")
             line = comment.get("line")
             if (
