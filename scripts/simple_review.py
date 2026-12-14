@@ -41,7 +41,10 @@ def _serialize_comments(comments: list[Comment]) -> str:
 def main(argv: list[str] | None = None) -> int:
     # Explicit [] means "no args" (usage error), not "read sys.argv" (#62).
     argv = sys.argv[1:] if argv is None else argv
-    if not argv:
+    # Exactly one argument (#1723): anything after the PR path -- a
+    # --help, a typo'd flag, a stray second path -- must be a usage
+    # error, never a billed review run as if it were not there.
+    if len(argv) != 1:
         print("Usage: python -m scripts.simple_review <pr_jsonl>", file=sys.stderr)
         return 2
     pr_path = Path(argv[0])
