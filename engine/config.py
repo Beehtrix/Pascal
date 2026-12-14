@@ -13,6 +13,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 
 def _parse_category_thresholds() -> dict | None:
@@ -200,6 +201,28 @@ DEFAULT_LOCAL_BASE_URL = "http://localhost:8080/v1"
 # lowered/stripped value so typos fail toward the documented behavior.
 _LOCAL_FALLBACK_DISABLED = frozenset({"0", "false", "off", "no"})
 
+
+def _validate_base_url(value: str, env_name: str) -> str:
+    """One named refusal for a non-empty operator base URL (#1334).
+
+    ``value`` arrives stripped and is already known non-empty by the
+    caller (the empty/whitespace local case takes the default). Require
+    an ``http``/``https`` scheme and a netloc via ``urlsplit`` — the
+    OpenAI client's endpoints are HTTP APIs, so anything else
+    (scheme-less garbage, ``ftp://``, a bare host) would only fail
+    per-RPC downstream instead of once at startup. Whitespace inside the
+    value is refused too: ``urlsplit`` tolerates it in the netloc but
+    the SDK does not.
+    """
+    parts = urlsplit(value)
+    if (parts.scheme not in ("http", "https") or not parts.netloc
+            or any(c.isspace() for c in value)):
+        raise ValueError(
+            f"{env_name} must be an http(s) URL with a host, got {value!r}"
+        )
+    return value
+
+
 # Cost guardrail: a route whose known cheapest blended rate exceeds this is
 # refused instead of billed. Units are $ per million tokens (the display unit
 # on OpenRouter's pricing pages), blended 50/50 prompt/completion; converted
@@ -285,10 +308,11 @@ def _local_route(model: str | None = None) -> Route | None:
     api_key = os.environ.get("LOCAL_API_KEY", "").strip()
     if not api_key:
         return None
-    base_url = (
-        os.environ.get("REVIEW_LOCAL_BASE_URL", "").strip()
-        or DEFAULT_LOCAL_BASE_URL
-    )
+    base_url = os.environ.get("REVIEW_LOCAL_BASE_URL", "").strip()
+    if base_url:
+        _validate_base_url(base_url, "REVIEW_LOCAL_BASE_URL")
+    else:
+        base_url = DEFAULT_LOCAL_BASE_URL
     return Route(
         provider="local",
         base_url=base_url,
@@ -352,6 +376,7 @@ def _resolve_routes(
     keyed = _keyed_routes()
 
     if base_url:
+        _validate_base_url(base_url, "REVIEW_BASE_URL")
         # Explicit single-route override; the key may come from REVIEW_API_KEY
         # or fall back to the per-route env var already resolved.
         key = (api_key or "").strip()

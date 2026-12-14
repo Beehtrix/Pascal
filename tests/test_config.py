@@ -1019,3 +1019,70 @@ def test_kilo_model_pin_selects_kilo_without_a_key(tmp_path, monkeypatch):
     s = Settings.from_env(model="muse-ember-1.1:free")
     assert s.routes[0].provider == "kilo"
     assert s.api_key == ""
+
+
+# ── operator base-URL validation (#1334) ─────────────────────────────
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "notaurl",
+        "ftp://x/v1",
+        "http://",
+        "https://",
+        "//example.com/v1",
+        "example.com/v1",
+        "http://exa mple.com/v1",
+        "ws://example.com/v1",
+    ],
+)
+def test_review_base_url_garbage_is_refused_at_startup(tmp_path, monkeypatch, bad_url):
+    """#1334: a scheme-less/wrong-scheme/hostless REVIEW_BASE_URL must
+    refuse at Settings construction naming the variable, instead of
+    building a live explicit route that fails per-RPC downstream."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", bad_url)
+    monkeypatch.setenv("REVIEW_API_KEY", "k")
+    with pytest.raises(ValueError, match=r"REVIEW_BASE_URL must be an http\(s\) URL"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    ["not-a-url", "ftp://x/v1", "http://", "example.com:8080/v1"],
+)
+def test_review_local_base_url_garbage_is_refused_at_startup(
+    tmp_path, monkeypatch, bad_url
+):
+    """#1334: the same for REVIEW_LOCAL_BASE_URL — the Docker/host-model
+    knob previously accepted any non-empty string verbatim into the
+    local route (empty/whitespace still takes the default)."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    monkeypatch.setenv("REVIEW_LOCAL_BASE_URL", bad_url)
+    with pytest.raises(
+        ValueError, match=r"REVIEW_LOCAL_BASE_URL must be an http\(s\) URL"
+    ):
+        Settings.from_env()
+
+
+def test_operator_base_url_valid_forms_still_resolve(tmp_path, monkeypatch):
+    """Guard: well-formed http(s) operator URLs (host.docker.internal,
+    localhost with port, IPv6 loopback) keep resolving; whitespace-only
+    REVIEW_LOCAL_BASE_URL still falls back to the default."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", "http://host.docker.internal:8080/v1")
+    monkeypatch.setenv("REVIEW_API_KEY", "k")
+    s = Settings.from_env(model="m")
+    assert s.base_url == "http://host.docker.internal:8080/v1"
+
+    monkeypatch.delenv("REVIEW_BASE_URL", raising=False)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    monkeypatch.setenv("REVIEW_LOCAL_BASE_URL", "  ")
+    monkeypatch.setenv("REVIEW_MODEL", "auto")
+    s = Settings.from_env()
+    assert s.routes[0].provider == "local"
+    assert s.base_url == config.DEFAULT_LOCAL_BASE_URL
