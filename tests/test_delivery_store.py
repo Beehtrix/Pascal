@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import json
 import sqlite3
+import sys
 
 import pytest
 
@@ -1987,6 +1988,46 @@ def test_save_review_result_wraps_serialization_errors_as_value_error(tmp_path):
         store.get_review_result(job.job_id)
     # Control: a well-formed result still saves.
     assert store.save_review_result(job.job_id, "marker-856-ok", {"ok": True})
+
+
+def test_store_json_helpers_huge_int_uses_documented_message(tmp_path):
+    """Regression #1475: a >int-max-str-digits int (value or key)
+    raised CPython's raw 4300-digit ValueError from _dumps_json /
+    _normalize_detail_keys instead of the documented
+    ValueError("value is not JSON serializable") both helpers
+    promise (#856). The huge int is built from the live digit
+    limit so the test is robust if that limit ever changes.
+    The digit-limit ValueError is chained (from exc), so the
+    exposed message is the documented one; tuple-key and
+    non-finite-float rejection behaviour is unchanged."""
+    huge = 10 ** (sys.get_int_max_str_digits() + 1)
+    documented = "value is not JSON serializable"
+    with pytest.raises(ValueError, match=documented):
+        _store_module._dumps_json({"x": huge})
+    with pytest.raises(ValueError, match=documented):
+        _store_module._dumps_json({huge: "v"})
+    with pytest.raises(ValueError, match=documented):
+        _store_module._normalize_detail_keys({huge: "v"})
+    with pytest.raises(ValueError, match=documented):
+        _store_module._normalize_detail_keys({"m": {huge: "v"}})
+    # Controls: tuple keys previously rejected with the documented
+    # message stay rejected; a big-but-representable int still dumps.
+    with pytest.raises(ValueError, match=documented):
+        _store_module._dumps_json({(1, 2): 3})
+    assert _store_module._dumps_json({"x": 10**100}) == (
+        '{"x":1' + "0" * 100 + "}"
+    )
+    # Store-level: a settle carrying a huge-int detail surfaces
+    # the documented message and leaves the reservation intact.
+    store = DeliveryStore(tmp_path / "huge.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "attempt-1475", "0.40") is True
+    with pytest.raises(ValueError, match=documented):
+        store.settle_attempt(
+            job.job_id, "attempt-1475", "0.20", details={"n": huge}
+        )
+    assert store.spend_attempts(job.job_id)[0]["state"] == "reserved"
 
 
 def test_settle_attempt_int_key_details_replay_idempotently(tmp_path):
