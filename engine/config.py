@@ -629,6 +629,7 @@ class Settings:
         max_blended_rate: float | None = None,
         batch_wait_s: float | None = None,
         dotenv_install_dir: bool = False,
+        default_prompt_version: str = "v6",
     ) -> "Settings":
         load_dotenv(install_dir=dotenv_install_dir)
         routes = _resolve_routes(
@@ -680,7 +681,7 @@ class Settings:
             verify_exec_cmd=(
                 os.environ.get("REVIEW_VERIFY_EXEC_CMD", "").strip() or None
             ),
-            prompt_version=os.environ.get("REVIEW_PROMPT_VERSION") or "v6",
+            prompt_version=os.environ.get("REVIEW_PROMPT_VERSION") or default_prompt_version,
             pass_mode=os.environ.get("REVIEW_PASS_MODE") or "single",
             expert_categories=_parse_expert_categories(),
             category_thresholds=_parse_category_thresholds(),
