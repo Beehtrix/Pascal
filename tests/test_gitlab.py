@@ -268,6 +268,20 @@ def test_search_code_maps_blob_hits():
     assert "scope=blobs" in request.full_url
 
 
+def test_search_code_caps_hits_to_requested_page():
+    """Regression #1676 (GitLab twin): per_page=10 enforced on the
+    way in; overlong path capped like the snippet."""
+    client = _client([("/search", [
+        {"path": f"src/{i}.py", "data": "x"} for i in range(25)
+    ])])
+    hits = client.search_code("g/p", "helper", 1)
+    assert len(hits) == 10
+    assert hits[0]["path"] == "src/0.py" and hits[-1]["path"] == "src/9.py"
+    client = _client([("/search", [{"path": "p" * 600, "data": "y" * 600}])])
+    hits = client.search_code("g/p", "helper", 1)
+    assert len(hits[0]["path"]) == 500 and len(hits[0]["snippet"]) == 500
+
+
 def test_get_issue_maps_opened_state():
     client = _client([("/issues/3", {
         "iid": 3, "title": "Bug", "description": "details", "state": "opened",

@@ -648,6 +648,26 @@ def test_search_code_skips_hits_without_usable_path(tmp_path, monkeypatch):
     ]
 
 
+def test_search_code_caps_hits_to_requested_page(tmp_path, monkeypatch):
+    """Regression #1676: per_page=10 requested must be enforced on
+    the way in — a 25-item response returns at most 10 hits, and an
+    overlong path is capped like the snippet."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"items": [
+        {"path": f"src/{i}.py", "text_matches": [{"fragment": "x"}]}
+        for i in range(25)
+    ]})
+    hits = app.search_code("owner/sibling", "sym", 3)
+    assert len(hits) == 10
+    assert hits[0]["path"] == "src/0.py" and hits[-1]["path"] == "src/9.py"
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"items": [
+        {"path": "p" * 600, "text_matches": [{"fragment": "x" * 600}]}
+    ]})
+    hits = app.search_code("owner/sibling", "sym", 3)
+    assert len(hits[0]["path"]) == 500 and len(hits[0]["snippet"]) == 500
+
+
 def test_search_code_maps_items_and_fragments(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)

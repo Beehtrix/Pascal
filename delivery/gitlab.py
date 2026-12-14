@@ -496,12 +496,16 @@ class GitLabClient:
             raise ValueError("GitLab returned an invalid search response")
         return [
             {
-                "path": entry.get("path") if isinstance(entry.get("path"), str) else "",
+                "path": (
+                    entry.get("path")[:500]
+                    if isinstance(entry.get("path"), str)
+                    else ""
+                ),
                 "snippet": (
                     entry["data"][:500] if isinstance(entry.get("data"), str) else ""
                 ),
             }
-            for entry in results
+            for entry in results[:10]  # #1676: enforce per_page=10 on the way in
             if isinstance(entry, dict)
         ]
 
