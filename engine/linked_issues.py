@@ -56,7 +56,9 @@ _NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORE
 # (`{3,}/~{3,}` backreference): a ```` block documenting a ``` fence
 # must not close at the inner ```, and ~~~ fences count too.
 _FENCED_BLOCK_RE = re.compile(
-    r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?^[ \t]{0,3}\1[`~]*[ \t]*\r?$", re.DOTALL
+    r"(?m)^[ \t]{0,3}(`{3,})[^`\n]*\n.*?^[ \t]{0,3}\1[`~]*[ \t]*\r?$"
+    r"|^[ \t]{0,3}(~{3,})[^\n]*\n.*?^[ \t]{0,3}\2[`~]*[ \t]*\r?$",
+    re.DOTALL,
 )
 _FENCE_OPENER_RE = re.compile(r"(?m)^[ \t]{0,3}(?:`{3,}|~{3,})")
 # Indented block: blank-line-preceded (or start-of-text) run of
@@ -78,32 +80,55 @@ _FENCE_RUN_RE = re.compile(r"`{3,}|~{3,}")
 _BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
 
 
-def _first_unterminated_fence(text: str) -> int:
-    """Index of the first fence run that opens an unterminated fence, or -1.
+def _blank_unterminated_fences(text: str) -> str:
+    """Blank unterminated fence tails before the inline-span pass.
 
-    Closed inline triple-backtick spans (```code``` followed by prose)
-    are skipped; a run with no same-length closing run before a blank
-    line/EOF is unterminated. Line-anchored tilde runs have no inline
-    form, so any remaining one is unterminated.
+    A valid fence opener (line-anchored, <=3 spaces indent, and for
+    backtick fences an info string without backticks) with no closing
+    fence runs to end-of-text in Markdown, so everything from it is
+    blanked. Any other unterminated run (mid-line, >3-space indent,
+    backticks in the info string) is not a fence: only its own
+    paragraph is blanked, so a stray run can never swallow a real
+    reference in a later paragraph. Closed inline ``` spans and
+    closed fences are skipped (other passes strip them).
     """
+    deletions: list[tuple[int, int]] = []
     pos = 0
     while True:
         m = _FENCE_RUN_RE.search(text, pos)
         if m is None:
-            return -1
+            break
         run = m.group(0)
-        if run[0] == "~":
-            line_start = text.rfind("\n", 0, m.start()) + 1
-            if text[line_start:m.start()].strip(" \t") == "":
-                return m.start()
-            pos = m.end()
-            continue
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        prefix = text[line_start:m.start()]
+        line_end = text.find("\n", m.end())
+        if line_end == -1:
+            line_end = len(text)
+        info = text[m.end():line_end]
+        valid_opener = (
+            re.fullmatch(r" {0,3}", prefix) is not None
+            and not (run[0] == "`" and "`" in info)
+        )
         blank = _BLANK_LINE_RE.search(text, m.end())
         limit = blank.start() if blank else len(text)
         closing = re.search(re.escape(run), text[m.end():limit])
-        if closing is None:
-            return m.start()
-        pos = m.end() + closing.end()
+        if closing is not None:
+            pos = m.end() + closing.end()
+            continue
+        if valid_opener:
+            deletions.append((m.start(), len(text)))
+            break
+        deletions.append((m.start(), limit))
+        pos = limit
+    if not deletions:
+        return text
+    pieces = []
+    prev = 0
+    for start, end in deletions:
+        pieces.append(text[prev:start])
+        prev = end
+    pieces.append(text[prev:])
+    return "".join(pieces)
 
 
 def _strip_code_constructs(text: str) -> str:
@@ -117,16 +142,16 @@ def _strip_code_constructs(text: str) -> str:
     """
     try:
         text = _FENCED_BLOCK_RE.sub(" ", text)
-        # An unterminated fence runs to end-of-text in Markdown: cut the
-        # tail at the first unterminated fence run BEFORE the inline
-        # pass (which would mangle stray ``` into single-backtick spans
-        # and leak their contents). Closed inline ``` spans are not
-        # fences — the helper skips them, preserving following prose.
-        cut = _first_unterminated_fence(text)
-        if cut != -1:
-            text = text[:cut]
-        text = _INLINE_SPAN_RE.sub(" ", text)
+        # Unterminated fences run to end-of-text: blank them before the
+        # inline pass (which would mangle stray ``` into single-backtick
+        # spans and leak their contents). Non-opener runs only blank
+        # their own paragraph (see helper).
+        text = _blank_unterminated_fences(text)
+        # Indented blocks BEFORE inline spans (documented order):
+        # stripping a leading span first could push a 1-3-space prose
+        # line to 4 spaces and misread it as an indented code block.
         text = _INDENTED_BLOCK_RE.sub(" ", text)
+        text = _INLINE_SPAN_RE.sub(" ", text)
     except Exception:  # noqa: BLE001 — best-effort sanitize, scan raw on failure
         return text
     return text
