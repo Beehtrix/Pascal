@@ -8,6 +8,7 @@ import logging
 import os
 import socket
 import stat
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +58,23 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._request_slots.release()
+
+    def handle_error(self, request, client_address):
+        # #1666: a watchdog-killed partial request line makes stdlib
+        # send_error() raise BrokenPipeError on the shut-down socket;
+        # the default handler prints a full traceback per slow-drip
+        # connection (unbounded log flood). Connection/timeout errors
+        # are expected peer-gone noise — log one line, no traceback.
+        exc_type = sys.exc_info()[0]
+        if exc_type is not None and issubclass(
+            exc_type, (ConnectionError, TimeoutError)
+        ):
+            logger.warning(
+                "request handler ended early for %s (%s)",
+                client_address, exc_type.__name__,
+            )
+            return
+        super().handle_error(request, client_address)
 
 
 class _DeliveryHTTPServerV6(_DeliveryHTTPServer):
