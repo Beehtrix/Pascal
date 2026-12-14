@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from engine.config import Settings
+from engine.prompt import PROMPT_VERSION
 from engine.schema import Comment
 from scripts import review as cli
 
@@ -1061,3 +1062,15 @@ def test_apply_suggestions_surfaces_non_enametoolong_oserror(tmp_path, monkeypat
     with pytest.raises(OSError):
         cli.apply_suggestions(comments, tmp_path, allowed_paths={"a.py"})
     assert (tmp_path / "a.py").read_text() == "old line\n"
+
+
+@pytest.mark.parametrize("override,expected", [(None, PROMPT_VERSION), ("", PROMPT_VERSION), ("v6", "v6")])
+def test_cli_uses_the_worker_prompt_unless_overridden(monkeypatch, override, expected):
+    monkeypatch.setattr("engine.config.load_dotenv", lambda *a, **k: None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    if override is None:
+        monkeypatch.delenv("REVIEW_PROMPT_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("REVIEW_PROMPT_VERSION", override)
+
+    assert cli._cli_settings().prompt_version == expected
