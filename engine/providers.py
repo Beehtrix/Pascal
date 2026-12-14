@@ -695,10 +695,23 @@ def estimate_prompt_tokens(messages: list[dict]) -> int:
     smaller divisor overestimates. Overestimating only moves the pin to
     a roomier provider; it never strands a request on a too-small one.
     """
+    if not isinstance(messages, list):
+        raise UnpriceableRoute("estimate_prompt_tokens requires a list of messages")
     chars = 0
     for m in messages:
+        if not isinstance(m, dict):
+            raise UnpriceableRoute("estimate_prompt_tokens requires chat messages")
         content = m.get("content") or ""
-        chars += len(content) if isinstance(content, str) else len(json.dumps(content))
+        if isinstance(content, str):
+            chars += len(content)
+            continue
+        try:
+            chars += len(json.dumps(content))
+        except (TypeError, ValueError, RecursionError) as exc:
+            # #1286: a set or bytes is not JSON, and deeply nested content
+            # hits the recursion limit. Refuse with the type the callers
+            # already handle (#1044, #1243) instead of a raw TypeError.
+            raise UnpriceableRoute("message content is not safely serializable") from exc
     return chars // _CHARS_PER_TOKEN
 
 

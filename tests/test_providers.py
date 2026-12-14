@@ -1880,3 +1880,27 @@ def test_inline_spend_facts_strip_model_names():
         response, "https://openrouter.ai/api/v1")
     assert facts["selected_model"] == "m/x-dated"
     assert facts["served_models"] == ["m/x-dated", "other/m"]
+
+
+def _deep_content(depth=20000):
+    node = []
+    for _ in range(depth):
+        node = [node]
+    return node
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"content": {"a": {1, 2}}}],
+        [{"content": b"bytes"}],
+        [None],
+        "string-is-messages",
+        None,
+        [{"content": _deep_content()}],
+    ],
+)
+def test_estimate_prompt_tokens_refuses_content_it_cannot_serialize(messages):
+    """#1286: the third json.dumps-on-messages site refuses, it does not crash."""
+    with pytest.raises(providers.UnpriceableRoute):
+        providers.estimate_prompt_tokens(messages)
