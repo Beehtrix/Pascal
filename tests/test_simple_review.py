@@ -16,6 +16,22 @@ def test_main_empty_list_is_usage_error_regardless_of_sys_argv(monkeypatch, caps
     assert "Usage:" in capsys.readouterr().err
 
 
+def test_main_extra_args_are_usage_error_and_never_review(tmp_path, monkeypatch, capsys):
+    """#1723: arguments after the PR path were silently ignored and
+    the billed review ran anyway. Any extra arg is the same usage
+    error (exit 2) as empty argv, and review_pr is never called."""
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+
+    calls = []
+    monkeypatch.setattr(simple_review, "review_pr", lambda *a, **k: calls.append(1) or [])
+
+    for extra in (["--bogus"], ["--help"], ["extra"], ["--bogus", "more"]):
+        assert simple_review.main([str(pr_file), *extra]) == 2
+        assert "Usage:" in capsys.readouterr().err
+    assert calls == []
+
+
 def test_main_settings_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     """Regression #93: settings load failure exits 1, no traceback."""
     pr_file = tmp_path / "pr.jsonl"
