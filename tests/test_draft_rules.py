@@ -173,3 +173,15 @@ def test_drafted_rule_applies_to_the_file_it_was_drafted_from(path):
     })
 
     assert parse_rule_file("draft.md", text).applies_to(path)
+
+
+def test_reads_the_ledger_named_in_dotenv(tmp_path, monkeypatch, capsys):
+    """scripts.draft_rules must read .env like the worker does (#1232)."""
+    from scripts import draft_rules as draft_mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("REVIEW_DELIVERY_DB", raising=False)
+    (tmp_path / ".env").write_text("REVIEW_DELIVERY_DB=dotenv-ledger.sqlite3\n", encoding="utf-8")
+
+    assert draft_mod.main([]) == 1
+    assert "dotenv-ledger.sqlite3" in capsys.readouterr().err
