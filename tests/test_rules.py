@@ -599,3 +599,34 @@ def test_rules_for_files_tolerates_malformed_file_containers():
         for r in rules_for_files(rules, [{"filename": "", "path": "main.py"}])
     ] == ["a.md", "c.md"]
     assert rules_for_files(rules, [{"filename": "x.txt"}])[0].source == "c.md"
+
+
+def test_rule_validation_refuses_unscoped_and_poisoned_fields():
+    """Regression #1328: Rule is the boundary type every consumer
+    trusts. A bare-string paths must refuse loudly instead of
+    iterating per-character into one glob per char (silently
+    unscoped rule); non-string source/text/globs and an off-set
+    severity must refuse at construction, not flow into payloads."""
+    import pytest as _pytest
+
+    from engine.rules import Rule as _Rule
+
+    with _pytest.raises(TypeError):
+        _Rule(source="s", text="t", paths="*.py")  # bare string
+    with _pytest.raises(TypeError):
+        _Rule(source="s", text="t", paths=123)  # non-iterable
+    with _pytest.raises(TypeError):
+        _Rule(source="s", text="t", paths=(123,))  # non-string glob
+    with _pytest.raises(TypeError):
+        _Rule(source=123, text="t")
+    with _pytest.raises(TypeError):
+        _Rule(source="s", text=None)
+    with _pytest.raises(ValueError):
+        _Rule(source="s", text="t", severity="bogus\ninjected")
+    with _pytest.raises(ValueError):
+        _Rule(source="s", text="t", severity=123)
+    # Valid constructions untouched: tuple paths + in-set severity.
+    ok = _Rule(source="s", text="t", paths=("*.py",), severity="major")
+    assert ok.applies_to("x.py") and not ok.applies_to("x.rs")
+    assert "severity" not in _Rule(source="s", text="t").as_payload()
+    assert _Rule(source="s", text="t", severity="nit").as_payload()["severity"] == "nit"

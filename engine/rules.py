@@ -85,6 +85,36 @@ class Rule:
     _required_suffix: str = field(default="", init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        # Boundary validation (#1328): Rule is the type every consumer
+        # trusts (rules_for_files bucketing, _matches_normcased,
+        # as_payload). Refuse loudly here instead of letting a bare-
+        # string `paths` iterate per-character into one glob per char
+        # (silently unscoped rule), non-string globs die raw in
+        # os.path.normcase, and non-string source/text or an off-set
+        # severity flow unchecked into the prompt payload.
+        if not isinstance(self.source, str):
+            raise TypeError(f"Rule.source must be str, got {type(self.source).__name__}")
+        if not isinstance(self.text, str):
+            raise TypeError(f"Rule.text must be str, got {type(self.text).__name__}")
+        if isinstance(self.paths, str):
+            raise TypeError(
+                "Rule.paths must be a tuple of globs, not a bare string "
+                "(iterate-per-character would silently un-scope the rule)"
+            )
+        if not isinstance(self.paths, tuple):
+            raise TypeError(
+                f"Rule.paths must be a tuple, got {type(self.paths).__name__}"
+            )
+        for glob in self.paths:
+            if not isinstance(glob, str):
+                raise TypeError(
+                    f"Rule.paths entries must be str, got {type(glob).__name__}"
+                )
+        if self.severity is not None and self.severity not in _SEVERITIES:
+            raise ValueError(
+                f"Rule.severity must be one of {sorted(_SEVERITIES)} or None, "
+                f"got {self.severity!r}"
+            )
         # One combined regex per rule (#749): at the documented caps
         # (53 rules x 100 globs x 3000 files) per-glob fnmatch spent
         # ~8.5s per review matching. fnmatch.translate already emits
