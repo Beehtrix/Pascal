@@ -868,3 +868,25 @@ def test_create_review_rejects_non_dict_inline_comments():
                 comments=bad_comments,
             )
     assert seen == []  # nothing posted: no marker note, no discussions
+
+
+def test_get_pull_request_draft_precedence_honors_work_in_progress():
+    """Regression #1672: draft=False + work_in_progress=True must
+    normalize to draft=True (webhook twin at :654 semantics).
+    dict.get's default only fires when the key is absent, so the
+    old bool(mr.get('draft', ...)) ignored work_in_progress."""
+    cases = [
+        ({"draft": True}, True),
+        ({"work_in_progress": True}, True),
+        ({"draft": False, "work_in_progress": True}, True),
+        ({"draft": True, "work_in_progress": False}, True),
+        ({}, False),
+        ({"draft": False, "work_in_progress": False}, False),
+        ({"draft": "false", "work_in_progress": False}, False),
+    ]
+    for extra, expected in cases:
+        mr = {k: v for k, v in MR.items() if k not in ("draft", "work_in_progress")}
+        mr.update(extra)
+        client = _client([("/merge_requests/7", mr)])
+        pr = client.get_pull_request("group/sub/proj", 7, 99)
+        assert pr["draft"] is expected, (extra, pr["draft"])
