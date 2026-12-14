@@ -1503,6 +1503,40 @@ def test_worker_reaction_poll_skips_non_scalar_comment_fields(tmp_path, monkeypa
     assert rows == [(100, "negative", 1), (100, "positive", 2)]
 
 
+def test_reactions_on_another_recent_pr_are_recorded(tmp_path, monkeypatch):
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    other = store.enqueue_review(
+        delivery_id="other-delivery", payload_sha256="d" * 64,
+        repo="owner/repo", number=16, head_sha="d" * 40,
+        installation_id=3, prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed")
+    assert claim is not None and claim.job_id == other.job_id
+    store.save_review_result(claim.job_id, "other-marker", {"comments": [_STORED_FINDING]}, state="ready")
+    store.mark_review_posted(claim.job_id, "other-marker", 41)
+    store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
+
+    class OtherPrGitHub(ConversationalGitHub):
+        def list_review_comments(self, repo, number, installation_id):
+            if number != 16:  # PR 16 was merged: it gets no later job
+                return []
+            return [{"id": 99, "path": "src/a.py", "line": 1,
+                     "body": _STORED_FINDING["body"], "reactions": {"-1": 3}}]
+
+    _job(store)  # PR 17
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, OtherPrGitHub()), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    worker.run_once(worker_id="test", now=time.time())
+
+    with sqlite3.connect(tmp_path / "delivery.sqlite3") as conn:
+        rows = conn.execute("SELECT number, reaction_count FROM comment_feedback "
+                            "WHERE sentiment = 'negative'").fetchall()
+    assert rows == [(16, 3)]
+
+
 class LinkedIssueGitHub(FakeGitHub):
     def __init__(self, *, body="Closes #42", issue=None, fail=False):
         super().__init__()

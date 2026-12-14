@@ -74,6 +74,10 @@ _HEARTBEAT_REFRESH_S = 30.0
 
 
 _MAX_POLL_SECONDS = 3600.0
+# Most recent posted-review PRs whose reactions are polled on each
+# job start, so a reaction on a merged PR's last review is not lost
+# when there is no later job for that PR (#1236).
+_FEEDBACK_PRS = 5
 
 
 def _poll_seconds_plausible(poll_seconds: int | float) -> bool:
@@ -874,20 +878,31 @@ class DeliveryWorker:
         """Record 👍/👎 counts on Pascal's latest findings (best-effort).
 
         GitHub sends no reaction webhooks, so counts are polled from the
-        review-comments API when a later job for the same PR starts and
-        upserted with the finding's identity — aggregated per finding,
-        this becomes the prompt memory window (#18).
+        review-comments API when a job in the repo starts — for the
+        claimed PR and the repo's most recently posted PRs (#1236) —
+        and upserted with the finding's identity; aggregated per
+        finding, this becomes the prompt memory window (#18).
         """
         list_comments = getattr(self.github, "list_review_comments", None)
         if list_comments is None:
             return
         try:
-            stored = self.store.latest_review_comments(claim.repo, claim.number)
+            recent = self.store.recent_posted_numbers(claim.repo, limit=_FEEDBACK_PRS)
+        except Exception:  # noqa: BLE001 — feedback polling is best-effort
+            recent = []
+        for number in dict.fromkeys([claim.number, *recent]):
+            self._poll_pr_feedback(claim, list_comments, number)
+
+    def _poll_pr_feedback(self, claim: JobClaim, list_comments, number: int) -> None:
+        try:
+            stored = self.store.latest_review_comments(claim.repo, number)
+            if not stored:
+                return
             remote = list_comments(
-                claim.repo, claim.number, claim.installation_id
+                claim.repo, number, claim.installation_id
             )
         except Exception:  # noqa: BLE001 — feedback polling is best-effort
-            logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, claim.number)
+            logger.debug("reaction feedback poll skipped for %s#%s", claim.repo, number)
             return
         wanted = {}
         for comment in stored:
@@ -923,7 +938,7 @@ class DeliveryWorker:
                     try:
                         self.store.record_feedback(
                             repo=claim.repo,
-                            number=claim.number,
+                            number=number,
                             comment_id=comment_id,
                             sentiment=sentiment,
                             reaction_count=count,

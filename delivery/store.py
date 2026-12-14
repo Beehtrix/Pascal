@@ -2399,6 +2399,25 @@ class DeliveryStore:
             return []
         return [c for c in comments if isinstance(c, dict)]
 
+    def recent_posted_numbers(self, repo: str, *, limit: int) -> list[int]:
+        """PR numbers of the repo's newest posted reviews (#1236)."""
+        self._validate_command(repo)
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 0 < limit <= _SQLITE_INT64_MAX
+        ):
+            raise ValueError("limit must be a positive integer")
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT j.number FROM review_results r "
+                "JOIN review_jobs j ON j.job_id = r.job_id "
+                "WHERE j.repo = ? AND r.state = 'posted' "
+                "GROUP BY j.number ORDER BY MAX(r.created_at) DESC LIMIT ?",
+                (repo, limit),
+            ).fetchall()
+        return [row[0] for row in rows]
+
     def previous_review_result(
         self, repo: str, number: int, *, exclude_head_sha: str
     ) -> dict | None:
