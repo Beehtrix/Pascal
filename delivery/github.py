@@ -77,10 +77,13 @@ def _stripped_copy(exc: BaseException) -> BaseException:
 
     copy.copy reconstructs exceptions via type(*args) for types
     without __copy__, which can itself raise for e.g. HTTPError /
-    JSONDecodeError — fall back to object.__new__ reconstruction,
-    then to RuntimeError(str(exc)). Never raises: the leader's own
-    failure propagation must not be masked by the sharing machinery.
-    The last-resort str(exc) is itself guarded (#1715): an exception
+    JSONDecodeError — fall back to type(exc).__new__ reconstruction
+    (object.__new__(type(exc)) is unsafe for exception types and
+    always raised, degrading every copy-failure fallback to a bare
+    RuntimeError that dropped .code/.msg — #1714), then to
+    RuntimeError(str(exc)). Never raises: the leader's own failure
+    propagation must not be masked by the sharing machinery. The
+    last-resort str(exc) is itself guarded (#1715): an exception
     with a broken __str__ must not let RuntimeError(str(exc)) raise
     and replace the leader's real error (skipping the failure record,
     reviving the #1663 herd) — fall back to the type name, and if
@@ -90,7 +93,7 @@ def _stripped_copy(exc: BaseException) -> BaseException:
         clone = copy.copy(exc)
     except Exception:
         try:
-            clone = object.__new__(type(exc))
+            clone = type(exc).__new__(type(exc))
             clone.args = exc.args
             clone.__dict__.update(getattr(exc, "__dict__", {}))
         except Exception:
