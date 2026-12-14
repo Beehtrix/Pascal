@@ -382,6 +382,35 @@ def test_app_api_paginates_files_and_posts_one_review(tmp_path, monkeypatch):
     assert payload["comments"][0]["side"] == "RIGHT"
 
 
+def test_list_pull_files_projects_platform_contract(tmp_path, monkeypatch):
+    """Regression #1685: list_pull_files must emit exactly
+    {"filename", "patch"} like compare_pull_files and GitLab, not
+    raw GitHub records; non-str filename/patch normalize to ""."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    record = {
+        "filename": "a.py", "patch": "@@ -1 +1 @@\n-a\n+b",
+        "additions": 1, "deletions": 1, "changes": 2, "status": "modified",
+        "sha": "x", "blob_url": "u", "raw_url": "u", "contents_url": "u",
+        "previous_filename": "b.py",
+    }
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [dict(record)])
+    out = app.list_pull_files("owner/repo", 17, 3)
+    assert out == [{"filename": "a.py", "patch": record["patch"]}]
+    # Malformed filename/patch normalize instead of passing through.
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: [
+        {"filename": 42, "patch": None, "additions": 0, "deletions": 0}
+    ])
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": "", "patch": ""}
+    ]
+    # compare twin shares the projection (control).
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: {"files": [dict(record)]})
+    assert app.compare_pull_files(
+        "owner/repo", 17, 3, "a" * 40, "b" * 40
+    ) == [{"filename": "a.py", "patch": record["patch"]}]
+
+
 def test_list_pull_files_rejects_omitted_patch_with_changes(tmp_path, monkeypatch):
     """Regression #968: missing/None patch with additions+deletions>0
     must fail closed, not pass through raw into a false-clean review;

@@ -202,6 +202,22 @@ class GitHubApp:
         return "/repos/" + "/".join(quote(part, safe="") for part in parts)
 
     @staticmethod
+    def _project_file(f: dict, patch) -> dict:
+        """Project one raw GitHub file record to the platform contract.
+
+        Both list_pull_files and compare_pull_files emit exactly
+        {"filename", "patch"} (#1685): a non-str/empty filename
+        becomes "" (downstream drops it as unusable via
+        file_path_key rather than mis-anchoring), a non-str patch
+        becomes "".
+        """
+        filename = f.get("filename")
+        return {
+            "filename": filename if isinstance(filename, str) and filename else "",
+            "patch": patch if isinstance(patch, str) else "",
+        }
+
+    @staticmethod
     def _validate_pr_number(number: int) -> None:
         if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
             raise ValueError("PR number must be a positive integer")
@@ -270,21 +286,19 @@ class GitHubApp:
             # their withheld patch cannot make the diff incomplete (#186).
             for f in result:
                 patch = f.get("patch")
-                if isinstance(patch, str):
-                    continue
-                def _count(key, _f=f):
-                    v = _f.get(key)
-                    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
-                if _count("additions") + _count("deletions") > 0 and not path_skipped(
-                    f, skip_globs
-                ):
-                    raise ValueError(
-                        "GitHub omitted patch for a changed text file "
-                        f"({f.get('filename')!r}): additions/deletions > 0 "
-                        "with no patch — refusing to review an incomplete diff"
-                    )
-                f["patch"] = ""
-            files.extend(result)
+                if not isinstance(patch, str):
+                    def _count(key, _f=f):
+                        v = _f.get(key)
+                        return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+                    if _count("additions") + _count("deletions") > 0 and not path_skipped(
+                        f, skip_globs
+                    ):
+                        raise ValueError(
+                            "GitHub omitted patch for a changed text file "
+                            f"({f.get('filename')!r}): additions/deletions > 0 "
+                            "with no patch — refusing to review an incomplete diff"
+                        )
+                files.append(self._project_file(f, patch))
             if len(result) < 100:
                 return files
         raise ValueError("pull request exceeds the supported 3000-file page bound")
@@ -335,10 +349,7 @@ class GitHubApp:
                         f"({f.get('filename')!r}): additions/deletions > 0 "
                         "with no patch — refusing to review an incomplete compare"
                     )
-            files.append({
-                "filename": f.get("filename") if isinstance(f.get("filename"), str) else "",
-                "patch": patch if isinstance(patch, str) else "",
-            })
+            files.append(self._project_file(f, patch))
         return files
 
     def get_file_contents(
