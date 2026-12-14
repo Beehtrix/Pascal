@@ -134,9 +134,9 @@ def test_timeout_env_override(tmp_path, monkeypatch):
     raise it without a code change."""
     monkeypatch.chdir(tmp_path)  # isolate from the project .env
     for var in ("REVIEW_MODEL", "REVIEW_BASE_URL", "REVIEW_API_KEY",
-                "NOUS_API_KEY", "OPENROUTER_API_KEY"):
+                "NOUS_API_KEY", "OPENROUTER_API_KEY", "CROWLLM_API_KEY"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    monkeypatch.setenv("CROWLLM_API_KEY", "crow")
     monkeypatch.setenv("REVIEW_TIMEOUT_S", "2400")
     assert Settings.from_env().timeout_s == 2400.0
     monkeypatch.delenv("REVIEW_TIMEOUT_S")

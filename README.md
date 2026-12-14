@@ -56,7 +56,8 @@ REVIEW_MODEL=auto          # or pin a specific model id
 
 # Remote providers (pick one or more)
 OPENROUTER_API_KEY=sk-or-...
-NVIDIA_API_KEY=...
+CROWLLM_API_KEY=...
+# NVIDIA_API_KEY=...  (route commented out)
 NOUS_API_KEY=...
 ```
 
@@ -239,8 +240,9 @@ added line carry a GitHub `suggestion` block you can apply in one click.
 Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` defines a provider endpoint, model(s), and the environment variable that must be set for the route to be active. A route without its key is **skipped entirely** (never invented, never billed). The local route is not in `ROUTES`: it is built on demand from `LOCAL_API_KEY` + `REVIEW_LOCAL_BASE_URL` (default `http://localhost:8080/v1`), because an operator-hosted endpoint (Ollama/vLLM/llama.cpp) names its own models, which are deliberately outside the Hermes set.
 
 ```python
-RouteSpec("openrouter","https://openrouter.ai/api/v1", [...], "OPENROUTER_API_KEY"),
-RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash", "NVIDIA_API_KEY"),
+RouteSpec("openrouter","https://openrouter.ai/api/v1", ["meta/muse-ember-1.1:free"], "OPENROUTER_API_KEY"),  # ERNIE commented out
+RouteSpec("crowllm",   "https://crowllm.com/v1", "muse-ember-1-1:free", "CROWLLM_API_KEY"),  # fallback after OpenRouter, before local
+# RouteSpec("nvidia", "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash", "NVIDIA_API_KEY"),
 # local: LOCAL_API_KEY + REVIEW_LOCAL_BASE_URL, REVIEW_MODEL names the served model (or "auto")
 ```
 
@@ -262,7 +264,8 @@ RouteSpec("nvidia",    "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flas
 | `REVIEW_ALLOW_NITS` | false | Allow nit-picking comments |
 | `REVIEW_REPO_CONTEXT` | false | Fetch surrounding source of changed files (contents API, head SHA) as prompt context |
 | `OPENROUTER_API_KEY` | — | Key for the OpenRouter route (primary in the chain) |
-| `NVIDIA_API_KEY` | — | Key for the NVIDIA route (`z-ai/glm-5.3-flash`) |
+| `CROWLLM_API_KEY` | — | Key for the CrowLLM route (`muse-ember-1-1:free`, fallback after OpenRouter, before local) |
+| `NVIDIA_API_KEY` | — | Key for the NVIDIA route (`z-ai/glm-5.3-flash`) — route commented out in `engine/config.py:ROUTES` |
 | `LOCAL_API_KEY` | — | Any non-empty string enabling the local route (see Local Model Setup) |
 | `REVIEW_LOCAL_BASE_URL` | http://localhost:8080/v1 | Local route endpoint (Ollama/vLLM/llama.cpp) |
 | `REVIEW_VERIFY` | false | Adversarial verification pass over findings (separate model call per review) |
