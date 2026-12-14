@@ -456,6 +456,28 @@ def _money_text(value: Decimal) -> str:
     return format(value, "f")
 
 
+def _finite_money_text(text) -> Decimal:
+    """Parse stored money TEXT for spend sums/comparisons (#1713).
+
+    Canonical amounts are _money_text output (finite, non-negative).
+    Decimal() parses 'Infinity'/'NaN'/'-Infinity' cleanly, so a
+    legacy/hand-edited/corrupt row in those spellings must not poison
+    the sums: a -Infinity settled charge made reserve_attempt's
+    budget gate pass forever, Infinity/NaN charged text broke
+    spend_state, and NaN raised a raw InvalidOperation. Mirror the
+    review_metrics guard (#992) and refuse with SpendError instead.
+    """
+    if not isinstance(text, str) or text != text.strip() or "_" in text:
+        raise SpendError("stored spend amount is not canonical money text")
+    try:
+        amount = Decimal(text)
+    except InvalidOperation as exc:
+        raise SpendError("stored spend amount is not canonical money text") from exc
+    if not amount.is_finite() or amount < 0:
+        raise SpendError("stored spend amount is not finite and non-negative")
+    return amount
+
+
 def _validate_request_fingerprint(value: str) -> str:
     if (
         not isinstance(value, str)
@@ -1528,13 +1550,13 @@ class DeliveryStore:
                 )
             used = sum(
                 (
-                    Decimal(actual)
+                    _finite_money_text(actual)
                     for state, _, actual, _ in rows
                     if state == "settled" and actual is not None
                 ),
                 Decimal("0"),
             )
-            limit = Decimal(budget[0])
+            limit = _finite_money_text(budget[0])
             if used + amount > limit:
                 raise BudgetExceeded(
                     "attempt reservation exceeds remaining review budget"
@@ -1557,13 +1579,15 @@ class DeliveryStore:
                     raise BudgetExceeded("shared spend cap has a settled overrun")
                 cap_used = sum(
                     (
-                        Decimal(reserved if state == "reserved" else actual)
+                        _finite_money_text(
+                            reserved if state == "reserved" else actual
+                        )
                         for state, reserved, actual in cap_rows
                         if state in {"reserved", "settled"}
                     ),
                     Decimal("0"),
                 )
-                if cap_used + amount > Decimal(cap[1]):
+                if cap_used + amount > _finite_money_text(cap[1]):
                     raise BudgetExceeded(
                         "attempt reservation exceeds remaining shared spend cap"
                     )
@@ -1632,16 +1656,17 @@ class DeliveryStore:
                 raise
             if row[2] in {"settled", "breach"}:
                 if (
-                    Decimal(row[1]) == actual
+                    _finite_money_text(row[1]) == actual
                     and row[3] == details_json
-                    and row[2] == ("breach" if actual > Decimal(row[0]) else "settled")
+                    and row[2]
+                    == ("breach" if actual > _finite_money_text(row[0]) else "settled")
                 ):
                     conn.commit()
                     return False
                 raise SpendSettlementConflict("attempt already settled differently")
             if row[2] != "reserved":
                 raise SpendSettlementConflict("attempt is not awaiting settlement")
-            overrun = actual > Decimal(row[0])
+            overrun = actual > _finite_money_text(row[0])
             conn.execute(
                 "UPDATE spend_attempts SET actual_usd = ?, state = ?, details_json = ?, "
                 "settled_at = ? WHERE job_id = ? AND attempt_id = ? AND state = 'reserved'",
@@ -1833,14 +1858,18 @@ class DeliveryStore:
             conn.close()
         charged = sum(
             (
-                Decimal(actual)
+                _finite_money_text(actual)
                 for state, _, actual in rows
                 if state in {"settled", "breach"} and actual is not None
             ),
             Decimal("0"),
         )
         reserved = sum(
-            (Decimal(amount) for state, amount, _ in rows if state == "reserved"),
+            (
+                _finite_money_text(amount)
+                for state, amount, _ in rows
+                if state == "reserved"
+            ),
             Decimal("0"),
         )
         return {
@@ -1871,17 +1900,21 @@ class DeliveryStore:
             conn.close()
         charged = sum(
             (
-                Decimal(actual)
+                _finite_money_text(actual)
                 for state, _, actual in rows
                 if state in {"settled", "breach"} and actual is not None
             ),
             Decimal("0"),
         )
         reserved = sum(
-            (Decimal(amount) for state, amount, _ in rows if state == "reserved"),
+            (
+                _finite_money_text(amount)
+                for state, amount, _ in rows
+                if state == "reserved"
+            ),
             Decimal("0"),
         )
-        limit = Decimal(cap[0])
+        limit = _finite_money_text(cap[0])
         return {
             "limit_usd": cap[0],
             "charged_usd": _money_text(charged),
