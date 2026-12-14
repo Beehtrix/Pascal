@@ -103,13 +103,22 @@ def _dumps_json(obj) -> str:
     bare json.dumps leaks TypeError (mixed int/str keys on sort,
     Decimal/set/object values) and RecursionError (deep
     nesting). Map those onto the documented ValueError;
-    circular references already raise ValueError natively."""
+    circular references already raise ValueError natively.
+    A >int-max-str-digits int (value or key) raises CPython's raw
+    digit-limit ValueError instead (#1475); map that message
+    onto the documented one too, chained so the cause survives
+    in __cause__ for debugging.
+    """
     try:
         return json.dumps(
             obj, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
     except (TypeError, RecursionError) as exc:
         raise ValueError("value is not JSON serializable") from exc
+    except ValueError as exc:
+        if "int_max_str_digits" in str(exc) or "Exceeds the limit" in str(exc):
+            raise ValueError("value is not JSON serializable") from exc
+        raise
 
 
 def _normalize_detail_keys(details: dict) -> dict:
@@ -143,7 +152,14 @@ def _normalize_detail_keys(details: dict) -> dict:
         if key is None:
             return "null"
         if isinstance(key, int):
-            return str(key)
+            try:
+                return str(key)
+            except ValueError as exc:
+                # >int-max-str-digits key: same documented-message
+                # mapping as _dumps_json (#1475), chained.
+                if "int_max_str_digits" in str(exc) or "Exceeds the limit" in str(exc):
+                    raise ValueError("value is not JSON serializable") from exc
+                raise
         if isinstance(key, float):
             # allow_nan=False like _dumps_json: non-finite float
             # keys (NaN/Inf) raise the documented ValueError here
