@@ -188,9 +188,15 @@ def passes_gate(
 
 
 def dedupe(comments: Iterable[Comment]) -> list[Comment]:
-    """Same file + line within ±3, or identical title: keep the most confident."""
+    """Same file + line within ±3, or identical title: keep the most severe, then the most confident.
+
+    Severity leads (#1229): a minor remark two lines above a blocker is a
+    different problem, and keeping the more confident one alone hid the
+    blocker from the reader. ``Comment.sort_key`` is that order (severity,
+    then confidence, then location).
+    """
     kept: list[Comment] = []
-    for c in sorted(comments, key=lambda c: -c.confidence):
+    for c in sorted(comments, key=lambda c: c.sort_key()):
         # Identical-title clause (#866): empty titles never clash —
         # "" == "" is not a shared title. (Cross-file identical real
         # titles are #154's surface, untouched here.)
