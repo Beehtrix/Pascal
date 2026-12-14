@@ -305,9 +305,14 @@ def _finding_dict(comment: Comment) -> dict:
 
 def format_findings(comments: list[Comment], *, prompt_only: bool) -> str:
     if prompt_only:
+        # allow_nan=False (#1712): a directly-constructed Comment can
+        # carry non-finite confidence (to_comment guards the model
+        # path, but replace/rehydration bypass it) — bare NaN/Infinity
+        # literals are invalid JSON for every strict consumer. Raising
+        # loudly mirrors the store contract (_dumps_json).
         return json.dumps(
             [_finding_dict(c) for c in comments],
-            ensure_ascii=False, separators=(",", ":"),
+            ensure_ascii=False, separators=(",", ":"), allow_nan=False,
         )
     if not comments:
         return "No findings."
