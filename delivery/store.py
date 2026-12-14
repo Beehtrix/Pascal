@@ -495,6 +495,13 @@ class DeliveryStore:
                     conn.execute(
                         "ALTER TABLE spend_caps ADD COLUMN status TEXT NOT NULL DEFAULT 'open'"
                     )
+                # #1642: a legacy nullable status column can hold NULL
+                # rows (predate the column); backfill them to 'open' (the
+                # ALTER default's intent) instead of leaving the cap
+                # permanently wedged as closed/invalid.
+                conn.execute(
+                    "UPDATE spend_caps SET status = 'open' WHERE status IS NULL"
+                )
                 command_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")
                 }
