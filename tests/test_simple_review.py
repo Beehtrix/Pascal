@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from engine.prompt import PROMPT_VERSION
 from scripts import simple_review
 
 
@@ -143,3 +144,16 @@ def test_load_pr_still_accepts_object_after_blank_lines(tmp_path):
     pr_file.write_text("\n\n{\"title\": \"t\", \"files\": []}\n")
 
     assert simple_review._load_pr(pr_file) == {"title": "t", "files": []}
+
+
+@pytest.mark.parametrize("override,expected", [(None, PROMPT_VERSION), ("", PROMPT_VERSION), ("v6", "v6")])
+def test_simple_review_uses_the_worker_prompt_unless_overridden(monkeypatch, override, expected):
+    """Sibling of #1234's CLI test: simple_review must not silently run v6."""
+    monkeypatch.setattr("engine.config.load_dotenv", lambda *a, **k: None)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    if override is None:
+        monkeypatch.delenv("REVIEW_PROMPT_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("REVIEW_PROMPT_VERSION", override)
+
+    assert simple_review._settings().prompt_version == expected
