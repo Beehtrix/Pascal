@@ -1110,3 +1110,31 @@ def test_apply_suggestions_cap_counts_applied_not_considered():
         applied = cli.apply_suggestions(
             missing + [good], root, allowed_paths={"a.py", "missing.py"})
         assert [(a["path"], a["line"]) for a in applied] == [("a.py", 3)]
+
+
+def test_apply_suggestions_cap_selects_in_confidence_order():
+    """Review regression (#1244 follow-up): with >20 applicable
+    suggestions the cap must be spent in CONFIDENCE order, not in
+    alphabetical-file / descending-line order. 20 low-confidence
+    suggestions in a.py (lines 25..6) must not crowd out a
+    high-confidence suggestion in z.py."""
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td)
+        (root / "a.py").write_text("\n".join(f"a{i}" for i in range(1, 31)) + "\n")
+        (root / "z.py").write_text("z1\nz2\n")
+        lows = [
+            _comment(path="a.py", line=25 - i, title=f"low-{i}",
+                     suggestion=f"LOW{i}", confidence=0.1)
+            for i in range(20)
+        ]
+        high = _comment(path="z.py", line=1, title="high",
+                        suggestion="HIGH", confidence=0.99)
+        applied = cli.apply_suggestions(
+            lows + [high], root, allowed_paths={"a.py", "z.py"})
+        got = {(a["path"], a["line"]) for a in applied}
+        assert ("z.py", 1) in got
+        assert len(applied) == 20
+        assert (root / "z.py").read_text().splitlines()[0] == "HIGH"
