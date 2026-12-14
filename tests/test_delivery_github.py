@@ -1153,3 +1153,23 @@ def test_compare_pull_files_refuses_patchless_counted_files(tmp_path, monkeypatc
         {"filename": "c.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
         {"filename": "d.py", "patch": ""},
     ]
+
+
+def test_stripped_copy_never_raises_on_broken_str():
+    """Regression #1715: _stripped_copy promises never to raise, but
+    its last-resort branch was RuntimeError(str(exc)) — an exception
+    whose __str__ itself raises propagated out, masking the leader's
+    real error, skipping the failure record, and reviving the #1663
+    herd. The fallback must degrade to the type name / static message."""
+    class Evil(Exception):
+        def __copy__(self):
+            raise RuntimeError("copy boom")
+
+        def __str__(self):
+            raise RuntimeError("str boom")
+
+    clone = github._stripped_copy(Evil("x"))
+    assert isinstance(clone, RuntimeError)
+    assert clone.__traceback__ is None
+    assert clone.__context__ is None
+    assert clone.__cause__ is None
