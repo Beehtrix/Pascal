@@ -32,6 +32,44 @@ def test_main_extra_args_are_usage_error_and_never_review(tmp_path, monkeypatch,
     assert calls == []
 
 
+def test_serialize_comments_rejects_non_finite_confidence():
+    """#1725: non-finite confidence serialized to bare NaN/Infinity
+    (invalid strict JSON) -- the #1712 allow_nan=False fix missed
+    this sibling runner. Raises loudly; finite output unchanged."""
+    from engine.schema import Comment
+
+    def comment(confidence):
+        return Comment(path="a.py", line=1, severity="major",
+                       category="correctness", title="t", body="b",
+                       confidence=confidence)
+
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError):
+            simple_review._serialize_comments([comment(bad)])
+    finite = simple_review._serialize_comments([comment(0.5)])
+    assert json.loads(finite)[0]["confidence"] == 0.5
+
+
+def test_main_non_finite_confidence_is_clean_error(tmp_path, monkeypatch, capsys):
+    """#1725: the print of serialized comments sat outside any try,
+    so a non-finite confidence tracebacks after the billed review.
+    It now exits 1 with the clean error line and no traceback."""
+    from engine.schema import Comment
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+    bad = Comment(path="a.py", line=1, severity="major", category="correctness",
+                  title="t", body="b", confidence=float("inf"))
+    monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
+    monkeypatch.setattr(
+        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+    )
+    assert simple_review.main([str(pr_file)]) == 1
+    err = capsys.readouterr().err
+    assert "Error reviewing PR" in err
+    assert "Traceback" not in err
+
+
 def test_main_settings_failure_is_clean_error(tmp_path, monkeypatch, capsys):
     """Regression #93: settings load failure exits 1, no traceback."""
     pr_file = tmp_path / "pr.jsonl"
