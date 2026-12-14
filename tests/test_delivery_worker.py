@@ -3694,3 +3694,19 @@ def test_review_command_with_invalid_head_sha_is_consumed_not_poisoned(tmp_path)
         assert store.claim_next(worker_id="probe") is None, bad_sha  # no job
         # A second drain must not re-fail on the same command.
         assert worker.run_once(worker_id="test2", now=time.time()) is None
+
+
+@pytest.mark.parametrize("bad", [True, False, "5", None, 0, -1.0, float("inf")])
+def test_lease_seconds_rejects_a_bool_text_or_non_positive(tmp_path, bad):
+    """#1285: the sibling knobs reject bool and non-numbers; lease_seconds must too."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+
+    with pytest.raises(ValueError, match="lease_seconds must be a finite positive number"):
+        DeliveryWorker(
+            store,
+            cast(GitHubApp, FakeGitHub()),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
+            lease_seconds=bad,
+        )

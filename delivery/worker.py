@@ -414,8 +414,13 @@ class DeliveryWorker:
             raise ValueError("max_completion_tokens must be a positive integer")
         if not isinstance(dry_run, bool):
             raise ValueError("dry_run must be a boolean")
-        if not math.isfinite(lease_seconds) or lease_seconds <= 0:
-            raise ValueError("lease_seconds must be finite and positive")
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
+            raise ValueError("lease_seconds must be a finite positive number")
         if retention_days is not None and (
             isinstance(retention_days, bool)
             or not isinstance(retention_days, (int, float))
