@@ -1169,7 +1169,35 @@ def test_stripped_copy_never_raises_on_broken_str():
             raise RuntimeError("str boom")
 
     clone = github._stripped_copy(Evil("x"))
-    assert isinstance(clone, RuntimeError)
+    # The never-raises fallback may return a same-type reconstruction
+    # (type.__new__, #1714) or the guarded RuntimeError; either way it
+    # must not raise and must be traceback-stripped.
+    assert isinstance(clone, (Evil, RuntimeError))
     assert clone.__traceback__ is None
     assert clone.__context__ is None
     assert clone.__cause__ is None
+
+
+def test_stripped_copy_preserves_http_error_code_and_msg():
+    """Regression #1714: copy.copy rejects HTTPError, and the fallback
+    used object.__new__(type(exc)) — unsafe for exception types, so it
+    always fell through to RuntimeError(str(exc)), stripping the
+    .code/.msg every follower needs to classify the token failure
+    (retryable 5xx vs fatal 401). Reconstruct via type.__new__ so the
+    clone keeps its type and payload attributes."""
+    import io
+    import urllib.error
+
+    err = urllib.error.HTTPError(
+        "https://api.github.com/x", 401, "unauth",
+        hdrs={"X-Test": "1"}, fp=io.BytesIO(b"body"),
+    )
+    clone = github._stripped_copy(err)
+    assert isinstance(clone, urllib.error.HTTPError)
+    assert clone.code == 401
+    assert clone.msg == "unauth"
+    assert clone.hdrs == {"X-Test": "1"}
+    assert clone.__traceback__ is None
+    assert clone.__context__ is None
+    assert clone.__cause__ is None
+    assert clone is not err
