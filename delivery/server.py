@@ -416,7 +416,8 @@ tr:hover td{background:rgba(34,211,238,.05)}
         details.className = 'job is-' + job.state;
         details.appendChild(el('summary',
           job.repo + '#' + job.number + ' [' + job.state + '] ' +
-          (job.head_sha || '').slice(0, 7) + ' — ' + job.comments_count + ' comment(s)'));
+          (job.head_sha || '').slice(0, 7) + ' — ' + job.comments_count + ' comment(s)' +
+          (job.verify_failed ? ' — verify_failed' : '')));
         if (job.comments_count === 0) {
           details.appendChild(el('p', 'No comments.'));
         }

@@ -2848,9 +2848,15 @@ class DeliveryStore:
         for row in rows:
             comments: list[dict] = []
             comments_count = 0
+            verify_failed = False
             if row[10]:
                 result = _loads_result_json(row[10])
                 raw = result.get("comments") if isinstance(result, dict) else None
+                # #1677: surface the worker-recorded verify_failed flag
+                # so a silently broken verifier is visible in the
+                # operator UI instead of stripped at presentation.
+                if isinstance(result, dict):
+                    verify_failed = bool(result.get("verify_failed"))
                 if isinstance(raw, list):
                     parsed = [c for c in raw if isinstance(c, dict)]
                     total = len(parsed)
@@ -2868,6 +2874,7 @@ class DeliveryStore:
                 "updated_at": _json_number(row[9]),
                 "comments_count": comments_count if row[10] else 0,
                 "comments": comments, "result_state": row[11],
+                "verify_failed": verify_failed,
             })
         return jobs
 
