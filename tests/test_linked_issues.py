@@ -197,6 +197,20 @@ def test_fetch_linked_issues_rejects_bytes_containers():
     assert [e["number"] for e in out] == [1, 2]
 
 
+def test_fetch_linked_issues_rejects_bool_float_response_numbers():
+    """#1721: True == 1 and 1.0 == 1, so a loose != check accepts a
+    bool/float response number as the requested issue; only a real
+    int equal to the requested number passes."""
+    github = FakeIssueGitHub({
+        1: {"number": True, "title": "bool", "body": "b"},
+        2: {"number": 2.0, "title": "float", "body": "b"},
+        3: {"number": "3", "title": "str", "body": "b"},
+        4: {"number": 4, "title": "int", "body": "b"},
+    })
+    fetched = fetch_linked_issues(github, "o/r", [1, 2, 3, 4], 1)
+    assert fetched == [{"number": 4, "title": "int", "body": "b"}]
+
+
 def test_parse_linked_issue_numbers_huge_ref_never_raises():
     """Regression #1238: a >4300-digit reference raised ValueError
     from int() (Python's int-string limit), escaping the worker's
