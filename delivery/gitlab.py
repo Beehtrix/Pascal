@@ -146,7 +146,7 @@ class GitLabClient:
             "title": mr.get("title") if isinstance(mr.get("title"), str) else "",
             "body": mr.get("description") if isinstance(mr.get("description"), str) else "",
             "state": {"opened": "open"}.get(state, state),
-            "draft": bool(mr.get("draft", mr.get("work_in_progress", False))),
+            "draft": mr.get("draft") is True or mr.get("work_in_progress") is True,
             "head": {"sha": diff_refs.get("head_sha") or mr.get("sha") or ""},
             "base": {
                 "sha": diff_refs.get("base_sha") or "",
