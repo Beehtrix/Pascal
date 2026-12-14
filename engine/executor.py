@@ -49,18 +49,29 @@ class ExecutionResult:
     stderr_tail: str
     timed_out: bool
     error: str | None = None
+    capture_incomplete: bool = False
 
     def evidence_text(self) -> str:
         if self.error:
             return f"check command could not run: {self.error}"
         if self.timed_out:
             parts = ["check command timed out"]
+            if self.capture_incomplete:
+                parts.append(
+                    "capture incomplete: readers had to be forced off "
+                    "pipes still held by a descendant"
+                )
             if self.stdout_tail:
                 parts.append(f"stdout (tail before timeout):\n{self.stdout_tail}")
             if self.stderr_tail:
                 parts.append(f"stderr (tail before timeout):\n{self.stderr_tail}")
             return "\n".join(parts)
         parts = [f"check command exit {self.returncode}"]
+        if self.capture_incomplete:
+            parts.append(
+                "capture incomplete: a descendant held the output "
+                "pipes after the check exited; tails may omit its output"
+            )
         if self.stdout_tail:
             parts.append(f"stdout (tail):\n{self.stdout_tail}")
         if self.stderr_tail:
@@ -168,9 +179,25 @@ def run_check(argv: list[str], *, workspace: Path,
         pass
     for reader in readers:
         reader.join(timeout=5)
+    # A setsid descendant that escaped the kill can keep the pipes
+    # open after the group is dead, leaving the readers blocked in
+    # read() past this return (#1329). Close the parent-side ends
+    # (safe now: the group is dead, and the only remaining writers
+    # are escapees we cannot kill anyway) so the readers unblock
+    # with ValueError — already swallowed in _drain_stream — then
+    # re-join briefly and flag the capture as incomplete instead of
+    # silently dropping the escapee's output.
+    capture_incomplete = any(reader.is_alive() for reader in readers)
+    if capture_incomplete:
+        for stream in (proc.stdout, proc.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+        for reader in readers:
+            reader.join(timeout=2)
     if timed_out:
         return ExecutionResult(
-            tuple(argv), None, sink.get("out", ""), sink.get("err", ""), True
+            tuple(argv), None, sink.get("out", ""), sink.get("err", ""), True,
+            capture_incomplete=capture_incomplete,
         )
     return ExecutionResult(
         tuple(argv),
@@ -178,6 +205,7 @@ def run_check(argv: list[str], *, workspace: Path,
         sink.get("out", ""),
         sink.get("err", ""),
         False,
+        capture_incomplete=capture_incomplete,
     )
 
 
