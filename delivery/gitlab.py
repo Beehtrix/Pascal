@@ -176,10 +176,18 @@ class GitLabClient:
             if isinstance(patch, str):
                 # GitLab diffs include ---/+++ file headers; the protocol
                 # (and the gate's patch parser) expects GitHub-shaped
-                # patches starting at the first hunk header.
+                # patches starting at the first hunk header. Combined
+                # (diff --cc) headers start with @@@ and never matched
+                # "@@ ", dropping the whole change to an empty patch
+                # reviewed as clean (#1473); the gate already reads
+                # @@@ hunks, so carry them through unchanged.
                 lines = patch.splitlines(keepends=True)
                 first_hunk = next(
-                    (i for i, line in enumerate(lines) if line.startswith("@@ ")),
+                    (
+                        i
+                        for i, line in enumerate(lines)
+                        if line.startswith(("@@ ", "@@@ "))
+                    ),
                     None,
                 )
                 patch = "".join(lines[first_hunk:]) if first_hunk is not None else ""

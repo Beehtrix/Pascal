@@ -158,6 +158,26 @@ def test_list_pull_files_maps_diffs():
     ]
 
 
+def test_list_pull_files_keeps_combined_diff_hunks():
+    """Regression #1473: a combined (diff --cc / @@@) GitLab diff
+    must map to its hunks, not an empty patch reviewed as clean.
+    The gate's changed_right_lines already reads @@@ headers, so
+    the adapter patch must carry them through unchanged."""
+    from engine.gate import changed_right_lines
+
+    combined = (
+        "diff --cc a.py\nindex 1,2..3\n--- a/a.py\n+++ b/a.py\n"
+        "@@@ -1,1 -1,1 +1,1 @@@\n++x\n +y\n"
+    )
+    client = _client([("/diffs", [
+        {"new_path": "a.py", "old_path": "a.py", "diff": combined},
+    ])])
+    files = client.list_pull_files("g/p", 7, 1)
+    expected_patch = "@@@ -1,1 -1,1 +1,1 @@@\n++x\n +y\n"
+    assert files == [{"filename": "a.py", "patch": expected_patch}]
+    assert changed_right_lines(files[0]["patch"]) == {1}
+
+
 def test_list_pull_files_rejects_too_large_or_collapsed():
     """Regression #967: withheld diffs must fail closed, not map to ""."""
     for flags in ({"too_large": True}, {"collapsed": True}):
