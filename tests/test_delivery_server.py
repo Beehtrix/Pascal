@@ -815,6 +815,66 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
         server.server_close()
 
 
+def test_watchdog_killed_connection_logs_one_line_no_traceback(tmp_path, monkeypatch, capsys):
+    """Regression #1666: a watchdog-killed partial request line makes
+    stdlib send_error raise BrokenPipeError on the shut-down socket;
+    the server must log one line, not a full traceback per slow-drip
+    connection. Non-connection errors still delegate to super()."""
+    import logging
+    import socket as _socket
+    import time
+
+    import delivery.server as server_mod
+
+    monkeypatch.setattr(server_mod, "_HEADER_DEADLINE_S", 0.5)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET)
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = Capture(level=logging.WARNING)
+    logger = server_mod.logger
+    logger.addHandler(handler)
+    old_level = logger.level
+    logger.setLevel(logging.WARNING)
+    try:
+        with _socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(b"G")  # partial request line, hold open
+            sock.settimeout(3)
+            try:
+                while sock.recv(4096):
+                    pass
+            except OSError:
+                pass
+        time.sleep(0.3)
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        server.shutdown()
+        server.server_close()
+    messages = [r.getMessage() for r in records]
+    assert any(
+        "request handler ended early" in m and "BrokenPipeError" in m
+        for m in messages
+    ), messages
+    assert "Traceback" not in capsys.readouterr().err
+    # Delegation control: a non-connection error still traceback-logs.
+    store2 = DeliveryStore(tmp_path / "delivery2.sqlite3")
+    server2 = create_server(store=store2, secret=SECRET, port=0)
+    try:
+        try:
+            raise RuntimeError("boom-control")
+        except RuntimeError:
+            server2.handle_error(None, ("127.0.0.1", 1))
+        err = capsys.readouterr().err
+        assert "Traceback" in err and "boom-control" in err
+    finally:
+        server2.server_close()
+
+
 # ── IPv6 bind (#1333) ────────────────────────────────────────────────
 
 def test_create_server_binds_ipv6_loopback(tmp_path):
