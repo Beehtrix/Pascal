@@ -353,6 +353,71 @@ def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypa
     assert app._tokens[1][0] == "NEW-token"  # ...but must not regress the cache
 
 
+def test_installation_token_failure_is_shared_by_queued_followers(tmp_path, monkeypatch):
+    """Regression #1663: concurrent followers queued behind a failed
+    leader re-raise the failure instead of each serially re-minting;
+    a fresh call after the failure retries. Followers synchronize on
+    the _token_wait_hook, which fires AFTER each follower's generation
+    snapshot and just before it blocks on the per-installation lock —
+    deterministic, no sleep/barrier guessing (PR #1711 review)."""
+    import threading
+
+    path, _ = _key_file(tmp_path)
+    calls = []
+    started = threading.Event()
+    release = threading.Event()
+    queued = threading.Barrier(6)  # 5 followers + this thread
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(1)
+            started.set()
+            assert release.wait(timeout=10)
+            raise OSError("github down")
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    _leader = []
+    def _hook(_iid):
+        # Leader passes straight through; followers rendezvous here.
+        if threading.current_thread() is not _leader[0]:
+            queued.wait(timeout=10)
+    app._token_wait_hook = _hook
+    app._opener = FakeOpener()
+    errors = []
+    def call():
+        try:
+            app.installation_token(7)
+        except BaseException as exc:  # noqa: BLE001 - record every outcome
+            errors.append(exc)
+    leader = threading.Thread(target=call)
+    _leader.append(leader)
+    leader.start()
+    assert started.wait(timeout=5)
+    followers = [threading.Thread(target=call) for _ in range(5)]
+    for t in followers:
+        t.start()
+    queued.wait(timeout=10)  # all followers snapshotted + about to block
+    release.set()
+    leader.join(timeout=5)
+    for t in followers:
+        t.join(timeout=5)
+    assert len(errors) == 6
+    assert all(isinstance(e, OSError) for e in errors), errors
+    # Per-follower instances: no two followers share one exception object.
+    assert len({id(e) for e in errors}) == 6, errors
+    assert len(calls) == 1, calls
+    app._token_wait_hook = None
+    # A fresh call after the shared failure retries the fetch.
+    now = 1_800_000_000
+    monkeypatch.setattr(github.time, "time", lambda: now)
+    expires = datetime.fromtimestamp(now + 3600, tz=timezone.utc).isoformat()
+    class GoodOpener:
+        def open(self, request, timeout):
+            calls.append(1)
+            return _Response({"token": "tok-retry", "expires_at": expires})
+    app._opener = GoodOpener()
+    assert app.installation_token(7) == "tok-retry"
+    assert len(calls) == 2
+
+
 def test_app_api_paginates_files_and_posts_one_review(tmp_path, monkeypatch):
     path, _ = _key_file(tmp_path)
     files = [

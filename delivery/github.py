@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import re
 import threading
@@ -71,6 +72,31 @@ def _read_bounded(response, *, cap: int = MAX_RESPONSE_BYTES,
     return b"".join(chunks)
 
 
+def _stripped_copy(exc: BaseException) -> BaseException:
+    """Traceback/context/cause-stripped copy of `exc` (#1663).
+
+    copy.copy reconstructs exceptions via type(*args) for types
+    without __copy__, which can itself raise for e.g. HTTPError /
+    JSONDecodeError — fall back to object.__new__ reconstruction,
+    then to RuntimeError(str(exc)). Never raises: the leader's own
+    failure propagation must not be masked by the sharing machinery.
+    """
+    try:
+        clone = copy.copy(exc)
+    except Exception:
+        try:
+            clone = object.__new__(type(exc))
+            clone.args = exc.args
+            clone.__dict__.update(getattr(exc, "__dict__", {}))
+        except Exception:
+            return RuntimeError(str(exc))
+    clone.__traceback__ = None
+    clone.__context__ = None
+    clone.__cause__ = None
+    clone.__suppress_context__ = True
+    return clone
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Never forward an app JWT or installation token through a redirect."""
 
@@ -116,6 +142,13 @@ class GitHubApp:
         # double-checked token cache re-validates after acquisition,
         # so the worst case is one duplicate fetch.
         self._token_locks: dict[int, threading.Lock] = {}
+        self._token_failures: dict[int, tuple[int, BaseException]] = {}
+        self._token_generations: dict[int, int] = {}
+        # Test seam (None in production): invoked just before a caller
+        # blocks on its per-installation lock, i.e. AFTER its generation
+        # snapshot — lets tests synchronize deterministically on
+        # followers actually queued behind the leader (PR #1711 review).
+        self._token_wait_hook = None
 
     def _make_jwt(self) -> str:
         now = int(time.time())
@@ -142,58 +175,101 @@ class GitHubApp:
                 if len(self._token_locks) >= _MAX_TOKEN_LOCKS:
                     self._token_locks.clear()
                     self._tokens.clear()
+                    self._token_failures.clear()
+                    self._token_generations.clear()
                 install_lock = threading.Lock()
                 self._token_locks[installation_id] = install_lock
-        # Fetch under only this installation's lock: same-installation
-        # callers dedup onto one fetch, other installations proceed.
+            generation = self._token_generations.get(installation_id, 0)
+        if self._token_wait_hook is not None:
+            self._token_wait_hook(installation_id)
         with install_lock:
+            waited = False
             with self._lock:
                 cached = self._tokens.get(installation_id)
                 if cached and cached[1] > now + _TOKEN_SKEW_S:
                     return cached[0]
-            request = urllib.request.Request(
-                f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
-                data=json.dumps(
-                    {
-                        "permissions": {
-                            "contents": "read",
-                            "pull_requests": "write",
-                        }
-                    }
-                ).encode("utf-8"),
-                method="POST",
-                headers={
-                    "Accept": "application/vnd.github+json",
-                    "Authorization": f"Bearer {self._make_jwt()}",
-                    "Content-Type": "application/json",
-                    "X-GitHub-Api-Version": GITHUB_API_VERSION,
-                },
-            )
-            with self._opener.open(request, timeout=self._timeout_s) as response:
-                payload = json.loads(_read_bounded(response, timeout_s=self._timeout_s))
-            token = payload.get("token") if isinstance(payload, dict) else None
-            expires = payload.get("expires_at") if isinstance(payload, dict) else None
-            if not isinstance(token, str) or not token:
-                raise ValueError("GitHub returned no installation token")
-            if not isinstance(expires, str):
-                raise ValueError("GitHub returned no installation-token expiry")
+                failure = self._token_failures.get(installation_id)
+                if failure is not None and failure[0] == generation:
+                    waited = True
+                    shared_exc = failure[1]
+            if waited:
+                # Fresh stripped copy per follower: type/args/__dict__
+                # preserved (no __init__ via copy.copy), but traceback,
+                # context AND cause cleared — the leader's cause chain
+                # retains _fetch frames with the Authorization header,
+                # and one shared instance would race raise-state.
+                raise _stripped_copy(shared_exc)
             try:
-                expiry_dt = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-                if expiry_dt.tzinfo is None:
-                    raise ValueError("expiry has no timezone")
-                expiry = expiry_dt.timestamp()
-            except (ValueError, OverflowError) as exc:
-                raise ValueError("GitHub returned an invalid token expiry") from exc
-            if expiry <= now + _TOKEN_SKEW_S:
-                raise ValueError("GitHub returned a token that is already expiring")
-            with self._lock:
-                # #1664: store only if fresher — an evicted-generation
-                # holder completing late must not overwrite a fresher
-                # cached token with an earlier-expiring one.
-                existing = self._tokens.get(installation_id)
-                if existing is None or expiry > existing[1]:
-                    self._tokens[installation_id] = (token, expiry)
-            return token
+                return self._fetch_installation_token(installation_id, now)
+            except BaseException as exc:
+                with self._lock:
+                    # Store a STRIPPED copy (live traceback frames keep
+                    # _fetch locals incl. the Authorization header).
+                    # Stamp with the CURRENT generation under _lock and
+                    # bump it: using the leader's stale snapshot would
+                    # regress the counter a newer leader already bumped
+                    # and overwrite its failure record (PR #1711 review).
+                    current = self._token_generations.get(installation_id, 0)
+                    self._token_failures[installation_id] = (
+                        current, _stripped_copy(exc),
+                    )
+                    self._token_generations[installation_id] = current + 1
+                raise
+
+    def _fetch_installation_token(self, installation_id: int, now: float) -> str:
+        request = urllib.request.Request(
+            f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
+            data=json.dumps(
+                {
+                    "permissions": {
+                        "contents": "read",
+                        "pull_requests": "write",
+                    }
+                }
+            ).encode("utf-8"),
+            method="POST",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._make_jwt()}",
+                "Content-Type": "application/json",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            },
+        )
+        with self._opener.open(request, timeout=self._timeout_s) as response:
+            payload = json.loads(_read_bounded(response, timeout_s=self._timeout_s))
+        token = payload.get("token") if isinstance(payload, dict) else None
+        expires = payload.get("expires_at") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not token:
+            raise ValueError("GitHub returned no installation token")
+        if not isinstance(expires, str):
+            raise ValueError("GitHub returned no installation-token expiry")
+        try:
+            expiry_dt = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            if expiry_dt.tzinfo is None:
+                raise ValueError("expiry has no timezone")
+            expiry = expiry_dt.timestamp()
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("GitHub returned an invalid token expiry") from exc
+        if expiry <= now + _TOKEN_SKEW_S:
+            raise ValueError("GitHub returned a token that is already expiring")
+        with self._lock:
+            # Success clears any stale failure record for this
+            # installation (#1711 review): a delayed follower holding
+            # an old snapshot must fetch fresh, not match a record
+            # from before a later success. Bump the generation too so
+            # a delayed follower cannot match a LATER failure stamped
+            # with the same (pre-success) generation.
+            self._token_failures.pop(installation_id, None)
+            self._token_generations[installation_id] = (
+                self._token_generations.get(installation_id, 0) + 1
+            )
+            # #1664: store only if fresher — an evicted-generation
+            # holder completing late must not overwrite a fresher
+            # cached token with an earlier-expiring one.
+            existing = self._tokens.get(installation_id)
+            if existing is None or expiry > existing[1]:
+                self._tokens[installation_id] = (token, expiry)
+        return token
 
     @staticmethod
     def _repo_path(repo: str) -> str:
