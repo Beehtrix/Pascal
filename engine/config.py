@@ -638,6 +638,10 @@ class Settings:
         if len(deduped) < 2:
             raise ValueError("expert_categories must name at least two specialists")
         object.__setattr__(self, "expert_categories", deduped)
+        if self.reasoning is not None:
+            if not isinstance(self.reasoning, str) or not self.reasoning.strip():
+                raise ValueError("reasoning must be a non-empty string or None")
+            object.__setattr__(self, "reasoning", self.reasoning.strip())
         if self.verify_exec_cmd is not None and (
             not isinstance(self.verify_exec_cmd, str)
             or not self.verify_exec_cmd.strip()
@@ -698,7 +702,13 @@ class Settings:
                 if allow_nits is not None
                 else os.environ.get("REVIEW_ALLOW_NITS", "false").lower() == "true"
             ),
-            reasoning=reasoning or os.environ.get("REVIEW_REASONING") or None,
+            reasoning=(
+                reasoning.strip()
+                if isinstance(reasoning, str) and reasoning.strip()
+                else reasoning
+                if reasoning is not None
+                else (os.environ.get("REVIEW_REASONING", "").strip() or None)
+            ),
             timeout_s=(
                 timeout_s
                 if timeout_s is not None
