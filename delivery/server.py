@@ -756,10 +756,17 @@ def main() -> int:
     except Exception:  # noqa: BLE001 — dashboard degrades to no route info
         logger.warning("dashboard settings unavailable; routes will be empty")
         dashboard_settings = None
-    server = create_server(
-        store=store, secret=secret, host=host, port=port,
-        settings=dashboard_settings, platform=platform,
-    )
+    try:
+        server = create_server(
+            store=store, secret=secret, host=host, port=port,
+            settings=dashboard_settings, platform=platform,
+        )
+    except OSError as exc:
+        # Occupied port / unresolvable host (#1622): clean one-line
+        # exit naming the bind target, not a raw socket traceback.
+        raise SystemExit(
+            f"cannot bind webhook server at {host}:{port}: {exc}"
+        ) from exc
     logger.info("webhook server listening at http://%s:%s%s", host, port, WEBHOOK_PATH)
     try:
         server.serve_forever()

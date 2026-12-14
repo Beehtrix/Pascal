@@ -856,3 +856,27 @@ def test_create_server_ipv4_host_stays_ipv4(tmp_path):
         assert server.server_address[0] == "127.0.0.1"
     finally:
         server.server_close()
+
+
+def test_main_occupied_port_exits_cleanly_not_traceback(tmp_path, monkeypatch):
+    """Regression #1622: a second instance on an occupied port must
+    exit cleanly (SystemExit naming host:port), not traceback a raw
+    OSError from the socket bind. Monkeypatched create_server raises
+    the OSError the constructor bind would raise."""
+    import pytest
+
+    import delivery.server as server_module
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("GITHUB_WEBHOOK_PORT", "65341")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+
+    def occupied(**kwargs):
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(server_module, "create_server", occupied)
+    with pytest.raises(SystemExit) as excinfo:
+        server_module.main()
+    message = str(excinfo.value)
+    assert "127.0.0.1:65341" in message, message
+    assert "Address already in use" in message, message
