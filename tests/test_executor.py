@@ -165,8 +165,7 @@ def test_run_check_forces_readers_off_pipes_held_by_escaped_descendant(tmp_path)
         assert elapsed < 35
         time.sleep(0.5)
         leaked = [t for t in threading.enumerate()
-                  if t.name.startswith("Thread-") and t.is_alive()
-                  and t.name != threading.current_thread().name]
+                  if t.is_alive() and "_drain_stream" in t.name]
         assert leaked == []
     finally:
         # Clean up the escapee so CI does not leak a 30s sleeper.
