@@ -363,9 +363,24 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     path = finding.get("path") if isinstance(finding.get("path"), str) else "?"
     line = finding.get("line")
     body = finding.get("body") if isinstance(finding.get("body"), str) else ""
-    where = f"{path}:{line}" if isinstance(line, int) and not isinstance(line, bool) else path
+    # #1700: a stored finding can carry a huge-int line (legacy/imported
+    # result_json row) whose str() raises ValueError past the int digit
+    # limit — degrade to the bare path so the reply still posts and the
+    # command is consumed, instead of fail-and-retry forever. The same
+    # bound guards index/total defensively.
+    def _bounded_int(value) -> str | None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        if abs(value) >= 10**18:
+            return None
+        return str(value)
+
+    line_text = _bounded_int(line)
+    where = f"{path}:{line_text}" if line_text is not None else path
+    index_text = _bounded_int(index) or "?"
+    total_text = _bounded_int(total) or "?"
     return (
-        f"Finding #{index} of {total} at `{where}`:\n\n{body}\n\n"
+        f"Finding #{index_text} of {total_text} at `{where}`:\n\n{body}\n\n"
         "— Pascal (push a new commit to re-run the review on the updated head)"
     )
 

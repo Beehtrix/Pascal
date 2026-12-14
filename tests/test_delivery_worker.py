@@ -1323,6 +1323,65 @@ def _seed_stored_review(store, comments):
     store.finish(claim.job_id, claim.lease_token, now=time.time(), state="complete")
 
 
+def test_compose_explain_reply_degrades_huge_int_line():
+    """Regression #1700: a stored finding with a huge-int line (past
+    the int digit limit) must degrade to the bare path, not raise
+    ValueError from the f-string and poison-retry the command."""
+    from delivery.worker import compose_explain_reply
+
+    for bad_line in (10**5000, -(10**5000)):
+        reply = compose_explain_reply(
+            {"path": "src/a.py", "line": bad_line, "body": "b"}, 1, 1
+        )
+        assert "at `src/a.py`:" in reply
+        assert "Finding #1 of 1" in reply
+    # Controls: ordinary lines still render; huge index/total degrade.
+    reply = compose_explain_reply({"path": "src/a.py", "line": 7, "body": "b"}, 2, 3)
+    assert "Finding #2 of 3 at `src/a.py:7`:" in reply
+    reply = compose_explain_reply(
+        {"path": "src/a.py", "line": 1, "body": "b"}, 10**5000, 1
+    )
+    assert "Finding #? of 1" in reply
+
+
+def test_worker_explain_with_huge_int_line_posts_degraded_reply(tmp_path, monkeypatch):
+    """Regression #1700 (end to end): a poisoned stored finding must
+    not wedge the command in fail-and-retry. Seed the row directly
+    (the store writer refuses huge ints today; a legacy/imported row
+    written under a higher digit limit is the reachable shape), then
+    assert the command is consumed with a reply posted. Depending on
+    the process digit limit the row parses to a huge-int line (the
+    #1700 degrade in compose_explain_reply) or the tolerant reader
+    drops it (out-of-range reply) — either way it is consumed once."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_STORED_FINDING])
+    _old_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(10000)
+    try:
+        _payload = json.dumps(
+            {"comments": [{**_STORED_FINDING, "line": 10**5000}]},
+            sort_keys=True, separators=(",", ":"),
+        )
+    finally:
+        sys.set_int_max_str_digits(_old_limit)
+    conn = sqlite3.connect(tmp_path / "delivery.sqlite3")
+    conn.execute("UPDATE review_results SET result_json = ?", (_payload,))
+    conn.commit()
+    conn.close()
+    store.record_command(repo="owner/repo", number=17, installation_id=3,
+                         command="explain", argument="1", actor="alice")
+    github = ConversationalGitHub()
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100, dry_run=False,
+    )
+    assert worker.run_once(worker_id="test", now=time.time()) is None
+    assert len(github.issue_comments) == 1
+    body = github.issue_comments[0][2]
+    assert "at `src/a.py`:" in body or "couldn't find finding #1" in body
+    assert store.pending_commands() == []
+
+
 def test_worker_drains_explain_command_with_stored_finding_reply(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     _seed_stored_review(store, [_STORED_FINDING])
