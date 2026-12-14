@@ -1138,3 +1138,16 @@ def test_apply_suggestions_cap_selects_in_confidence_order():
         assert ("z.py", 1) in got
         assert len(applied) == 20
         assert (root / "z.py").read_text().splitlines()[0] == "HIGH"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_prompt_only_refuses_non_finite_confidence(bad):
+    """Regression #1712: --prompt-only emitted bare NaN/Infinity
+    literals (invalid JSON) for a directly-constructed Comment with
+    non-finite confidence. allow_nan=False must raise loudly instead
+    of serializing raw; finite output stays byte-identical."""
+    with pytest.raises(ValueError):
+        cli.format_findings([_comment(confidence=bad)], prompt_only=True)
+    finite = cli.format_findings([_comment(confidence=0.9)], prompt_only=True)
+    assert json.loads(finite)[0]["confidence"] == 0.9
+    assert "NaN" not in finite and "Infinity" not in finite
