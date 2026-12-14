@@ -620,6 +620,27 @@ def test_rules_for_files_tolerates_malformed_file_containers():
     assert rules_for_files(rules, [{"filename": "x.txt"}])[0].source == "c.md"
 
 
+def test_empty_path_is_not_a_path():
+    """Regression #1690: file_path_key returned "" for an empty path,
+    so a catch-all rule matched a pathless file and path_skipped
+    counted it skipped. Only a non-empty string path is usable."""
+    from engine.gate import file_path_key, path_skipped
+    from engine.rules import Rule
+
+    assert file_path_key({"path": ""}) is None
+    assert file_path_key({"filename": "", "path": ""}) is None
+    assert file_path_key({"filename": "", "path": "main.py"}) == "main.py"
+    assert file_path_key({"filename": 123, "path": "main.py"}) == "main.py"
+    assert path_skipped({"filename": "", "path": ""}, ("*",)) is False
+    assert rules_for_files(
+        [Rule("s", "t", paths=("*",))], [{"filename": "", "path": ""}]
+    ) == []
+    # Control: a real path still matches the catch-all.
+    assert rules_for_files(
+        [Rule("s", "t", paths=("*",))], [{"filename": "a.py"}]
+    ) != []
+
+
 def test_rule_validation_refuses_unscoped_and_poisoned_fields():
     """Regression #1328: Rule is the boundary type every consumer
     trusts. A bare-string paths must refuse loudly instead of
