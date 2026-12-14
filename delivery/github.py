@@ -80,6 +80,11 @@ def _stripped_copy(exc: BaseException) -> BaseException:
     JSONDecodeError — fall back to object.__new__ reconstruction,
     then to RuntimeError(str(exc)). Never raises: the leader's own
     failure propagation must not be masked by the sharing machinery.
+    The last-resort str(exc) is itself guarded (#1715): an exception
+    with a broken __str__ must not let RuntimeError(str(exc)) raise
+    and replace the leader's real error (skipping the failure record,
+    reviving the #1663 herd) — fall back to the type name, and if
+    even that is unavailable, a static message.
     """
     try:
         clone = copy.copy(exc)
@@ -89,7 +94,14 @@ def _stripped_copy(exc: BaseException) -> BaseException:
             clone.args = exc.args
             clone.__dict__.update(getattr(exc, "__dict__", {}))
         except Exception:
-            return RuntimeError(str(exc))
+            try:
+                message = str(exc)
+            except Exception:
+                try:
+                    message = type(exc).__name__
+                except Exception:
+                    message = "shared token fetch failure"
+            return RuntimeError(message)
     clone.__traceback__ = None
     clone.__context__ = None
     clone.__cause__ = None
