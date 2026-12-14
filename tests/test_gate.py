@@ -621,6 +621,11 @@ def test_filter_expert_agreement_drops_malformed_comments():
     assert filter_expert_agreement([_comment(line=None, expert_origin="x")]) == []
 
 
+def test_filter_expert_agreement_drops_malformed_comments_at_one_expert():
+    """min_experts=1 is a pass-through for well-formed comments only."""
+    assert filter_expert_agreement([_comment(line=None, expert_origin="x")], min_experts=1) == []
+
+
 @pytest.mark.parametrize("bad", [{"confidence": "x"}, {"line": None}, {"title": 123}])
 def test_sort_key_never_raises_on_a_malformed_field(bad):
     key = _comment(**bad).sort_key()

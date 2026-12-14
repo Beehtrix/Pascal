@@ -341,10 +341,10 @@ def filter_expert_agreement(
         raise ValueError("min_experts must be a positive integer")
     if min_experts < 1:
         raise ValueError("min_experts must be a positive integer")
+    comments = [c for c in comments if _well_formed(c)]
     if min_experts == 1:
         return list(comments)
 
-    comments = [c for c in comments if _well_formed(c)]
     attributed = [c for c in comments if c.expert_origin]
 
     by_path: dict[str, list[tuple[int, str]]] = {}

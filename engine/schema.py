@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 SEVERITIES = ("blocker", "major", "minor", "nit")
@@ -41,6 +42,7 @@ class Comment:
             self.confidence
             if isinstance(self.confidence, (int, float))
             and not isinstance(self.confidence, bool)
+            and math.isfinite(self.confidence)
             else 0.0
         )
         line = (
