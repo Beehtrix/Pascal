@@ -1,8 +1,12 @@
 """TDD for finding clusters + draft rule generation (issue #26)."""
 import time
 
+import pytest
+
 from delivery.store import DeliveryStore
+from engine.rules import parse_rule_file
 from scripts import draft_rules
+from scripts.draft_rules import draft_rule_text
 
 
 def _posted_result(store, *, delivery, head, comments, posted=True):
@@ -159,3 +163,13 @@ def test_draft_rules_cli_limit_truncation_is_reported(tmp_path, capsys):
 def test_draft_rules_cli_missing_db_is_clean_error(tmp_path, capsys):
     assert draft_rules.main(["--db", str(tmp_path / "nope.sqlite3")]) == 1
     assert "Error opening delivery ledger" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("path", ["app/users/[id]/page.tsx", "src/café.py", "a*b?.py"])
+def test_drafted_rule_applies_to_the_file_it_was_drafted_from(path):
+    text = draft_rule_text({
+        "repo": "owner/repo", "path": path, "title": "t", "severity": "major",
+        "occurrences": 3, "reviews": 3, "last_line": 1,
+    })
+
+    assert parse_rule_file("draft.md", text).applies_to(path)
