@@ -1493,6 +1493,32 @@ def test_recent_jobs_comments_limit_caps_list_but_keeps_true_count(tmp_path):
             raise AssertionError(f"comments_limit={bad!r} accepted")
 
 
+def test_recent_jobs_surfaces_verify_failed(tmp_path):
+    """Regression #1677: the worker persists verify_failed per result,
+    but recent_jobs stripped it, so the operator surface (/api/history
+    + dashboard) never showed a silently broken verifier."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
+        number=17, head_sha="a" * 40, installation_id=3, prompt_version="v15",
+    )
+    store.save_review_result(
+        job.job_id, "marker-1",
+        {"comments": [], "verify_failed": True}, state="dry_run",
+    )
+    assert store.recent_jobs(limit=1)[0]["verify_failed"] is True
+
+    job2 = store.enqueue_review(
+        delivery_id="d2", payload_sha256="b" * 64, repo="owner/repo",
+        number=18, head_sha="b" * 40, installation_id=3, prompt_version="v15",
+    )
+    store.save_review_result(
+        job2.job_id, "marker-2", {"comments": []}, state="dry_run",
+    )
+    rows = {r["number"]: r for r in store.recent_jobs(limit=2)}
+    assert rows[18]["verify_failed"] is False
+
+
 def test_recent_jobs_reads_non_finite_columns_as_none(tmp_path):
     """#1629 / #1644: REAL infinity in number/attempt_count/created_at/
     updated_at (9e999, or a huge digit string that overflows INTEGER

@@ -143,6 +143,9 @@ def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
         response, body = _get(server, "/")
         assert response.status == 200
         assert b"Pascal Dashboard" in body and b"backup-model" in body
+        # #1677: the dashboard history line must surface verify_failed
+        # (the JS reads job.verify_failed from /api/history rows).
+        assert b"verify_failed" in body
     finally:
         server.server_close()
 
