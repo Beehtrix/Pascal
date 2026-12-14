@@ -884,3 +884,40 @@ def test_create_review_rejects_non_dict_inline_comments(tmp_path, monkeypatch):
         "owner/repo", 17, 3, commit_id="a" * 40, body="b", comments=[valid],
     )
     assert len(calls) == 1
+
+
+def test_compare_pull_files_refuses_patchless_counted_files(tmp_path, monkeypatch):
+    """Regression #1331 (the #968 twin): compare_pull_files mapped a
+    patchless counted text file to \"\" — GitHub omits patches past its
+    diff-size limit on real changes, and \"\" makes follow-up scoping
+    skip the file (false-clean). Counted patchless entries must
+    refuse like list_pull_files; zero-count patchless entries
+    (binary/rename/mode-only) still map to \"\"."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    sha = "a" * 40
+
+    def fake(payload):
+        def _fake(method, api_path, installation_id, payload_arg=None):
+            assert method == "GET"
+            return {"files": payload}
+        return _fake
+
+    counted = {"filename": "a.py", "patch": None, "additions": 5, "deletions": 0}
+    for bad in (counted, {k: v for k, v in counted.items() if k != "patch"},
+                {**counted, "additions": 0, "deletions": 3}):
+        monkeypatch.setattr(app, "_api_json", fake([bad]))
+        with pytest.raises(ValueError, match="omitted patch"):
+            app.compare_pull_files("owner/repo", 17, 3, "b" * 40, sha)
+    # Zero-count patchless entries pass with patch normalized to "".
+    monkeypatch.setattr(app, "_api_json", fake([
+        {"filename": "b.bin", "patch": None, "additions": 0, "deletions": 0},
+        {"filename": "c.py", "patch": "@@ -1 +1 @@\n-x\n+y",
+         "additions": 1, "deletions": 1},
+        {"filename": "d.py", "patch": None, "additions": True, "deletions": 0},
+    ]))
+    assert app.compare_pull_files("owner/repo", 17, 3, "b" * 40, sha) == [
+        {"filename": "b.bin", "patch": ""},
+        {"filename": "c.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
+        {"filename": "d.py", "patch": ""},
+    ]

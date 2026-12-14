@@ -309,6 +309,25 @@ class GitHubApp:
             if not isinstance(f, dict):
                 raise ValueError("GitHub returned an invalid compare record")
             patch = f.get("patch")
+            if not isinstance(patch, str):
+                # #1331 (the #968 twin — list_pull_files failed closed,
+                # compare didn't): GitHub omits patch not only for
+                # binary/rename entries but past its per-response
+                # diff-size limit on real text changes, and mapping
+                # those to "" makes the prompt skip the file (a
+                # false-clean follow-up scope that can annotate
+                # findings as addressed). Refuse when the counted
+                # additions/deletions say a real change has no patch;
+                # legitimately patchless zero-count entries map to "".
+                def _count(key, _f=f):
+                    v = _f.get(key)
+                    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+                if _count("additions") + _count("deletions") > 0:
+                    raise ValueError(
+                        "GitHub omitted patch for a changed text file "
+                        f"({f.get('filename')!r}): additions/deletions > 0 "
+                        "with no patch — refusing to review an incomplete compare"
+                    )
             files.append({
                 "filename": f.get("filename") if isinstance(f.get("filename"), str) else "",
                 "patch": patch if isinstance(patch, str) else "",
