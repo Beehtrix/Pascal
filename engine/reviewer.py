@@ -255,32 +255,40 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
         except (json.JSONDecodeError, ValueError, RecursionError):  # #1240 deep/huge-int model output degrades to no-findings
             data = None
         if isinstance(data, dict):
+            # Walkthrough fields are computed from the parsed dict
+            # first (#1671): findings absent/non-list must not discard
+            # an already-parsed summary/effort/merge_risk/intent/proof
+            # — the identical envelope with findings=[] keeps them.
+            summary = data.get("summary")
+            extras: dict = {}
+            effort = data.get("effort")
+            if isinstance(effort, int) and not isinstance(effort, bool) \
+                    and 1 <= effort <= 5:
+                extras["effort"] = effort
+            risk = data.get("merge_risk")
+            if isinstance(risk, str) and risk.strip().lower() in (
+                "low", "medium", "high",
+            ):
+                extras["merge_risk"] = risk.strip().lower()
+            # Structured intent/proof (#659): same validation
+            # posture — strings only (bools are not str, so the
+            # isinstance check drops them), stripped, non-blank.
+            # Caps are applied again at storage in the worker.
+            for field in ("intent", "proof"):
+                value = data.get(field)
+                if isinstance(value, str) and value.strip():
+                    extras[field] = value.strip()
+            summary = summary if isinstance(summary, str) else ""
             raw = data.get("findings")
             if isinstance(raw, list):
-                summary = data.get("summary")
-                extras: dict = {}
-                effort = data.get("effort")
-                if isinstance(effort, int) and not isinstance(effort, bool) \
-                        and 1 <= effort <= 5:
-                    extras["effort"] = effort
-                risk = data.get("merge_risk")
-                if isinstance(risk, str) and risk.strip().lower() in (
-                    "low", "medium", "high",
-                ):
-                    extras["merge_risk"] = risk.strip().lower()
-                # Structured intent/proof (#659): same validation
-                # posture — strings only (bools are not str, so the
-                # isinstance check drops them), stripped, non-blank.
-                # Caps are applied again at storage in the worker.
-                for field in ("intent", "proof"):
-                    value = data.get(field)
-                    if isinstance(value, str) and value.strip():
-                        extras[field] = value.strip()
                 return (
-                    summary if isinstance(summary, str) else "",
+                    summary,
                     [d for d in raw if isinstance(d, dict)],
                     extras,
                 )
+            # Valid envelope, unusable findings shape: keep the
+            # walkthrough, fall back to the v8 parser for findings.
+            return summary, parse_findings_v8(text, pr), extras
     return "", parse_findings_v8(text, pr), {}
 
 
