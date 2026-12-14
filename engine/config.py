@@ -489,11 +489,24 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
     # like a missing file instead of raising IsADirectoryError (#451).
     if not p.is_file():
         return
+    # An existing-but-unreadable .env (chmod 000, ACL-denied, EIO)
+    # must not escape as a raw PermissionError/OSError: every caller
+    # invokes load_dotenv unguarded at startup, so one unreadable
+    # file would traceback every entrypoint (#1693). No-op with a
+    # warning, matching the missing-file/directory posture above;
+    # real vars still take precedence and unset keys fall through.
+    try:
+        text = p.read_text(encoding="utf-8-sig")
+    except OSError:
+        logging.getLogger(__name__).warning(
+            "could not read .env at %s; starting without it", p
+        )
+        return
     # utf-8-sig strips a leading BOM (#345) that plain utf-8 leaves on
     # the first key, where .strip() cannot remove it (U+FEFF is not
     # whitespace): a BOM'd first line was silently stored under a
     # "\ufeffKEY" name nothing reads. No-BOM files decode identically.
-    for raw in p.read_text(encoding="utf-8-sig").splitlines():
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue

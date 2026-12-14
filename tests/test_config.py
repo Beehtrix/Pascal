@@ -93,6 +93,24 @@ def test_load_dotenv_directory_path_is_noop(tmp_path, monkeypatch):
     load_dotenv(tmp_path)  # must not raise
 
 
+def test_load_dotenv_unreadable_file_is_noop_with_warning(tmp_path, monkeypatch, caplog):
+    """Regression #1693: an existing-but-unreadable .env (chmod 000)
+    must no-op with a warning like a missing file, not escape a raw
+    PermissionError/OSError that traceback-tops every entrypoint."""
+    import logging
+
+    target = tmp_path / "noaccess.env"
+    target.write_text("X1693=1\n")
+    target.chmod(0)
+    try:
+        with caplog.at_level(logging.WARNING, logger="engine.config"):
+            load_dotenv(target)  # must not raise
+    finally:
+        target.chmod(0o644)
+    assert "X1693" not in os.environ
+    assert "could not read .env" in caplog.text
+
+
 def test_load_dotenv_missing_file_is_noop(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REVIEW_BASE_URL", raising=False)
