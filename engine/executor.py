@@ -28,7 +28,6 @@ being run against anything outside the workspace.
 from __future__ import annotations
 
 import contextlib
-import math
 import os
 import shlex
 import signal
@@ -37,6 +36,8 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+
+from engine.schema import is_finite_number
 
 DEFAULT_TIMEOUT_S = 120.0
 MAX_OUTPUT_CHARS = 4000
@@ -129,16 +130,10 @@ def _usable_timeout(value: object) -> bool:
 
     `NaN` and `inf` reach `proc.wait` and never fire; a string raises `TypeError`
     from the deadline arithmetic and escapes the never-raises contract (#1284).
+    An int too large for a float (`10**400`) is refused by the same guard the
+    schema uses, because `math.isfinite` raises `OverflowError` on it.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    try:
-        number = float(value)
-    except OverflowError:
-        # An int too large for a float: `math.isfinite` would raise it, which
-        # escapes the never-raises contract (#1284).
-        return False
-    return math.isfinite(number) and number > 0
+    return is_finite_number(value) and value > 0
 
 
 def _describe(value: object) -> str:
