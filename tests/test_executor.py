@@ -355,6 +355,19 @@ def test_unusable_timeout_is_refused(tmp_path, timeout_s):
     )
 
 
+def test_run_check_refuses_a_timeout_too_nested_to_repr(tmp_path):
+    """repr() of a deeply nested value raises RecursionError; run_check must not."""
+    nested: list[object] = []
+    for _ in range(10000):
+        nested = [nested]
+    result = run_check(["true"], workspace=tmp_path, timeout_s=nested)  # type: ignore[arg-type]
+    assert result.returncode is None
+    assert result.timed_out is False
+    assert result.error == (
+        "timeout_s must be a finite number above zero, got <unrepresentable value>"
+    )
+
+
 def test_a_positive_timeout_still_runs(tmp_path):
     result = run_check(
         [sys.executable, "-c", "print('ok')"], workspace=tmp_path, timeout_s=30

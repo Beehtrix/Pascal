@@ -145,8 +145,10 @@ def _describe(value: object) -> str:
     """A short repr, so a huge int does not put 400 digits in the message."""
     try:
         text = repr(value)
-    except ValueError:
-        # repr() of an int past int_max_str_digits raises instead of printing.
+    except Exception:
+        # repr() raises instead of printing for an int past int_max_str_digits
+        # (ValueError) and for a deeply nested list or dict (RecursionError),
+        # and a diagnostic must never escape the never-raises contract.
         return "<unrepresentable value>"
     return text if len(text) <= 40 else text[:37] + "..."
 
