@@ -15,6 +15,7 @@ The ledger is opened read-only; a missing DB is a clean exit-1 error.
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -36,7 +37,9 @@ def _slug(cluster: dict) -> str:
 def draft_rule_text(cluster: dict) -> str:
     return (
         "---\n"
-        f"paths: [{json.dumps(cluster['path'])}]\n"
+        # Escaped: "[id]" in a path is a character class to the rule matcher.
+        # ensure_ascii=False: the frontmatter parser does not decode \uXXXX.
+        f"paths: [{json.dumps(glob.escape(cluster['path']), ensure_ascii=False)}]\n"
         f"severity: {cluster['severity']}\n"
         "---\n"
         f"Repeated finding in {cluster['repo']} reviews: "
