@@ -360,3 +360,13 @@ def test_a_positive_timeout_still_runs(tmp_path):
         [sys.executable, "-c", "print('ok')"], workspace=tmp_path, timeout_s=30
     )
     assert result.returncode == 0 and result.stdout_tail.strip() == "ok"
+
+
+def test_run_check_refuses_a_timeout_too_large_for_a_float(tmp_path):
+    """A huge int must be refused, not raise OverflowError out of run_check."""
+    for value in (10**400, 10**1000):
+        result = run_check(["true"], workspace=tmp_path, timeout_s=value)
+        assert result.returncode is None
+        assert result.timed_out is False
+        assert "finite number above zero" in result.error
+        assert len(result.error) < 200

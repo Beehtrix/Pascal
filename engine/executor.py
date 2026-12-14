@@ -130,12 +130,21 @@ def _usable_timeout(value: object) -> bool:
     `NaN` and `inf` reach `proc.wait` and never fire; a string raises `TypeError`
     from the deadline arithmetic and escapes the never-raises contract (#1284).
     """
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value > 0
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        # An int too large for a float: `math.isfinite` would raise it, which
+        # escapes the never-raises contract (#1284).
+        return False
+    return math.isfinite(number) and number > 0
+
+
+def _describe(value: object) -> str:
+    """A short repr, so a huge int does not put 400 digits in the message."""
+    text = repr(value)
+    return text if len(text) <= 40 else text[:37] + "..."
 
 
 def run_check(
@@ -173,7 +182,7 @@ def run_check(
             "",
             "",
             False,
-            f"timeout_s must be a finite number above zero, got {timeout_s!r}",
+            f"timeout_s must be a finite number above zero, got {_describe(timeout_s)}",
         )
     try:
         proc = subprocess.Popen(
