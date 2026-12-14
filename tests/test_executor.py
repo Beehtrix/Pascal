@@ -130,6 +130,54 @@ def test_run_check_success_kills_lingering_grandchildren(tmp_path):
     assert not marker.exists()
 
 
+def test_run_check_forces_readers_off_pipes_held_by_escaped_descendant(tmp_path):
+    """Regression #1329: a setsid descendant (new session, so the
+    process-group kill cannot reach it) inheriting stdout/stderr
+    keeps the pipes open after the child exits. run_check must not
+    return with the reader threads still blocked in read() holding
+    the pipe fds forever, and must flag the capture incomplete
+    instead of silently dropping output. The escapee writes its pid
+    to a marker so the test can clean it up."""
+    import subprocess
+    import threading
+    import time
+
+    marker = tmp_path / "escapee.pid"
+    script = (
+        "import subprocess, sys\n"
+        f"gc = subprocess.Popen([sys.executable, '-c', "
+        f"\"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(30)\"], "
+        "start_new_session=True)\n"
+        "print('child-done', flush=True)\n"
+    )
+    started = time.time()
+    result = run_check([sys.executable, "-c", script], workspace=tmp_path, timeout_s=20)
+    elapsed = time.time() - started
+    try:
+        assert result.returncode == 0
+        assert "child-done" in result.stdout_tail
+        assert result.capture_incomplete is True
+        assert "capture incomplete" in result.evidence_text()
+        # Bounded by the join/close/re-join ladder, not by the
+        # escapee's 30s life: run_check returned with readers dead
+        # (asserted below) while the escapee was still asleep.
+        assert marker.exists()
+        assert elapsed < 35
+        time.sleep(0.5)
+        leaked = [t for t in threading.enumerate()
+                  if t.name.startswith("Thread-") and t.is_alive()
+                  and t.name != threading.current_thread().name]
+        assert leaked == []
+    finally:
+        # Clean up the escapee so CI does not leak a 30s sleeper.
+        if marker.exists():
+            try:
+                pid = int(marker.read_text().strip())
+                subprocess.run(["kill", "-9", str(pid)], capture_output=True)
+            except (OSError, ValueError):
+                pass
+
+
 def test_run_check_stdin_is_devnull(tmp_path):
     """A stdin-reading check gets EOF immediately, not the worker's stdin."""
     result = run_check(
