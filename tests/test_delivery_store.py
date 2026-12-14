@@ -1493,6 +1493,44 @@ def test_recent_jobs_comments_limit_caps_list_but_keeps_true_count(tmp_path):
             raise AssertionError(f"comments_limit={bad!r} accepted")
 
 
+def test_recent_jobs_reads_non_finite_columns_as_none(tmp_path):
+    """#1629 / #1644: REAL infinity in number/attempt_count/created_at/
+    updated_at (9e999, or a huge digit string that overflows INTEGER
+    affinity) must not reach the response as literal Infinity — that is
+    invalid JSON and the dashboard's history load dies on r.json()."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = store.enqueue_review(
+        delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
+        number=17, head_sha="a" * 40, installation_id=3, prompt_version="v15",
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET number = ?, attempt_count = ?, "
+            "created_at = ?, updated_at = ? WHERE job_id = ?",
+            (9e999, 9e999, 9e999, 9e999, job.job_id),
+        )
+        conn.commit()
+
+    row = store.recent_jobs(limit=1)[0]
+    assert row["number"] is None
+    assert row["attempt_count"] is None
+    assert row["created_at"] is None
+    assert row["updated_at"] is None
+    # The response body the handler sends must stay strict JSON.
+    json.dumps(row, allow_nan=False)
+
+    # A normal job keeps its numbers.
+    store.enqueue_review(
+        delivery_id="d2", payload_sha256="b" * 64, repo="owner/repo",
+        number=23, head_sha="b" * 40, installation_id=3, prompt_version="v15",
+    )
+    good = [r for r in store.recent_jobs(limit=2) if r["job_id"] != job.job_id][0]
+    assert good["number"] == 23
+    assert isinstance(good["attempt_count"], int)
+    assert isinstance(good["created_at"], float)
+
+
 def test_block_review_result_rejects_wrong_marker(tmp_path):
     """#916: block_review_result requires the caller's marker to match
     the stored one — a wrong-marker call refuses and leaves the

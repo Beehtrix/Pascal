@@ -60,6 +60,21 @@ def _is_finite(value) -> bool:
     except OverflowError:
         return False
 
+
+def _json_number(value):
+    """A numeric column value that survives json.dumps (#1629, #1644).
+
+    SQLite stores REAL infinity in an INTEGER column whenever the value
+    cannot be converted (9e999, a 5000-digit TEXT number overflows the
+    INTEGER affinity) and its CHECK still passes. json.dumps then emits
+    literal ``Infinity``, which is invalid JSON: the dashboard's
+    ``r.json()`` throws and the whole history load dies. Non-finite or
+    non-numeric values read as None so the response stays valid JSON.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if _is_finite(value) else None
+
 def _loads_spend_details(raw) -> dict:
     """Tolerant parse of persisted spend_attempts.details_json (#1042).
 
@@ -2844,11 +2859,13 @@ class DeliveryStore:
                     )
                     comments_count = total
             jobs.append({
-                "job_id": row[0], "repo": row[1], "number": row[2],
+                "job_id": row[0], "repo": row[1],
+                "number": _json_number(row[2]),
                 "head_sha": row[3], "state": row[4],
                 "prompt_version": row[5], "pass_mode": row[6],
-                "attempt_count": row[7], "created_at": row[8],
-                "updated_at": row[9],
+                "attempt_count": _json_number(row[7]),
+                "created_at": _json_number(row[8]),
+                "updated_at": _json_number(row[9]),
                 "comments_count": comments_count if row[10] else 0,
                 "comments": comments, "result_state": row[11],
             })
