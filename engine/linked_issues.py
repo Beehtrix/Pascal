@@ -53,8 +53,19 @@ _NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORE
 # fenced blocks first (a fence inside a span cannot desynchronize the
 # span pass), then indented blocks, then inline spans.
 _FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
-_INDENTED_BLOCK_RE = re.compile(r"\n\n(?:[ \t]+[^\n]*\n?)+")
-_INLINE_SPAN_RE = re.compile(r"`[^`\n]*`")
+# Indented block: blank-line-preceded (or start-of-text) run of
+# lines indented 4+ spaces or a tab (Markdown indented-code rule;
+# 1-3-space prose/list continuations are NOT code), allowing blank
+# lines BETWEEN indented lines so a later indented paragraph
+# ('Example:\n\n    Closes #42\n\n    Fixes #43') is part of the
+# same block, not leaked prose (#1039 review).
+_INDENTED_BLOCK_RE = re.compile(
+    r"(?:\A|\n\n)(?:(?:    |\t)[^\n]*\n?|\n(?=(?:    |\t)))+"
+)
+# Inline code span: a backtick run closed by the SAME-length run,
+# possibly across lines — ``Closes #123`` (double-backtick) and
+# multi-line spans must not leak their contents as real references.
+_INLINE_SPAN_RE = re.compile(r"(`+).*?\1", re.DOTALL)
 
 
 def _strip_code_constructs(text: str) -> str:

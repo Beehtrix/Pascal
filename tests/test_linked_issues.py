@@ -208,3 +208,13 @@ def test_parse_linked_issue_numbers_ignores_code_spans_fences_and_indented_block
     # Pathological input degrades gracefully, never raises.
     assert parse_linked_issue_numbers("Closes #3 and ```\nFixes #9") == [3]
     assert parse_linked_issue_numbers("Closes #3 ` stray Fixes #9") == [3, 9]
+    # Review regressions (#1039): double-backtick and multiline spans,
+    # indented blocks with internal blank lines / at start-of-text,
+    # and 1-3-space prose that is NOT an indented code block.
+    assert parse_linked_issue_numbers("``Closes #123`` double") == []
+    assert parse_linked_issue_numbers("`Closes #123\nstill code Fixes #124` after") == []
+    assert parse_linked_issue_numbers(
+        "Example:\n\n    Closes #42\n\n    Fixes #43\n") == []
+    assert parse_linked_issue_numbers("    Closes #42\n\n    Fixes #43\n") == []
+    assert parse_linked_issue_numbers("Summary:\n\n  Closes #123") == [123]
+    assert parse_linked_issue_numbers("Intro:\n\n  - Closes #5") == [5]
