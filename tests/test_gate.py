@@ -1,13 +1,27 @@
 """TDD for engine.gate: the precision rules."""
 import pytest
 
-from engine.gate import apply_gate, changed_right_lines, dedupe, filter_added_line_comments, passes_gate
+from engine.gate import (
+    apply_gate,
+    changed_right_lines,
+    dedupe,
+    filter_added_line_comments,
+    filter_expert_agreement,
+    passes_gate,
+)
 from engine.schema import Comment
 
 
 def _c(**kw):
-    base = dict(path="a.py", line=10, severity="minor", category="correctness",
-                title="t", body="b", confidence=0.8)
+    base = dict(
+        path="a.py",
+        line=10,
+        severity="minor",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.8,
+    )
     base.update(kw)
     return Comment(**base)
 
@@ -20,12 +34,12 @@ def test_changed_right_lines_reads_combined_hunks():
     does not count. The new-side range is the last + triple."""
     patch = (
         "@@@ -1,2 -1,2 +1,5 @@@\n"
-        "  ctx\n"          # line 1: context (both parents) -> right 1
-        "++added\n"        # new vs both parents -> right line 2
-        "+ from_p2\n"      # new vs parent 1 (from parent 2) -> right line 3
-        " +already_p1\n"    # already in parent 1 -> right line 4, not added
-        "- removed\n"      # parent-1-only line: absent from result, no number
-        "++after\n"        # -> right line 5 (NOT 6: `- ` must not advance)
+        "  ctx\n"  # line 1: context (both parents) -> right 1
+        "++added\n"  # new vs both parents -> right line 2
+        "+ from_p2\n"  # new vs parent 1 (from parent 2) -> right line 3
+        " +already_p1\n"  # already in parent 1 -> right line 4, not added
+        "- removed\n"  # parent-1-only line: absent from result, no number
+        "++after\n"  # -> right line 5 (NOT 6: `- ` must not advance)
         "\\ No newline at end of file\n"
     )
     assert changed_right_lines(patch) == {2, 3, 5}
@@ -46,13 +60,10 @@ def test_changed_right_lines_rejects_three_parent_combined_hunks():
     patch = (
         "@@@ -1,1 -1,1 -1,1 +1,1 @@@\n"
         "  -gone_from_p3\n"  # absent from result: consumes no number
-        "+++added\n"          # would be mis-numbered as line 2 if read
+        "+++added\n"  # would be mis-numbered as line 2 if read
     )
     assert changed_right_lines(patch) == set()
-    patch4 = (
-        "@@@@ -1,1 -1,1 -1,1 +1,1 @@@@\n"
-        "+++added\n"
-    )
+    patch4 = "@@@@ -1,1 -1,1 -1,1 +1,1 @@@@\n+++added\n"
     assert changed_right_lines(patch4) == set()
 
 
@@ -61,21 +72,13 @@ def test_combined_hunk_tolerates_trailing_stripped_short_lines():
     into `""` and `"+ "` into `"+"` inside combined hunks; short
     prefixes are padded so accounting matches canonical patches."""
     # "" == "  " context: advances, no addition.
-    assert changed_right_lines(
-        "@@@ -1,2 -1,2 +1,3 @@@\n\n++added\n"
-    ) == {2}
+    assert changed_right_lines("@@@ -1,2 -1,2 +1,3 @@@\n\n++added\n") == {2}
     # "+" == "+ " (parent-2-only addition): adds and advances.
-    assert changed_right_lines(
-        "@@@ -1,1 -1,1 +1,2 @@@\n+\n++next\n"
-    ) == {1, 2}
+    assert changed_right_lines("@@@ -1,1 -1,1 +1,2 @@@\n+\n++next\n") == {1, 2}
     # "-" == "- " (parent-1-only removal): no add, no advance.
-    assert changed_right_lines(
-        "@@@ -1,2 -1,2 +1,2 @@@\n-\n++next\n"
-    ) == {1}
+    assert changed_right_lines("@@@ -1,2 -1,2 +1,2 @@@\n-\n++next\n") == {1}
     # Single space == "  " with second column stripped.
-    assert changed_right_lines(
-        "@@@ -1,2 -1,2 +1,3 @@@\n \n++added\n"
-    ) == {2}
+    assert changed_right_lines("@@@ -1,2 -1,2 +1,3 @@@\n \n++added\n") == {2}
 
 
 def test_plain_hunk_blank_line_without_space_advances():
@@ -110,8 +113,8 @@ def test_style_category_needs_high_confidence_even_when_not_nit():
 
 def test_dedupe_keeps_most_confident_on_same_line():
     a = _c(line=100, confidence=0.9, title="first")
-    b = _c(line=102, confidence=0.8, title="second")   # within ±3
-    c = _c(line=100, confidence=0.7, title="first")    # same title
+    b = _c(line=102, confidence=0.8, title="second")  # within ±3
+    c = _c(line=100, confidence=0.7, title="first")  # same title
     out = apply_gate([a, b, c], min_confidence=0.7, allow_nits=False)
     assert out == [a]
 
@@ -120,7 +123,7 @@ def test_dedupe_keeps_most_confident_when_emitted_last_on_same_line():
     """#750: the confidence sort must pin even when the most-confident
     duplicate is emitted last — without it, first-in-iteration wins."""
     lo = _c(line=100, confidence=0.7, title="first")
-    hi = _c(line=102, confidence=0.9, title="second")   # within ±3
+    hi = _c(line=102, confidence=0.9, title="second")  # within ±3
     out = apply_gate([lo, hi], min_confidence=0.7, allow_nits=False)
     assert out == [hi]
 
@@ -129,7 +132,7 @@ def test_dedupe_keeps_most_confident_when_emitted_last_on_same_title():
     """#750: identical-title duplicates also resolve to the most
     confident regardless of emission order (clash branch 2)."""
     lo = _c(line=100, confidence=0.7, title="Same Bug")
-    hi = _c(line=200, confidence=0.9, title="same bug")   # distant line
+    hi = _c(line=200, confidence=0.9, title="same bug")  # distant line
     out = apply_gate([lo, hi], min_confidence=0.7, allow_nits=False)
     assert out == [hi]
 
@@ -193,7 +196,7 @@ def test_expert_agreement_keeps_only_multi_expert_findings():
     from engine.gate import filter_expert_agreement
 
     a = _c(line=10, title="same bug", expert_origin="correctness")
-    b = _c(line=11, title="same bug", expert_origin="security")   # within ±3, same title
+    b = _c(line=11, title="same bug", expert_origin="security")  # within ±3, same title
     lone = _c(line=50, title="only one saw this", expert_origin="testing")
 
     out = filter_expert_agreement([a, b, lone], min_experts=2)
@@ -272,12 +275,14 @@ def test_expert_agreement_chain_does_not_carry_a_finding_over_threshold():
 
     a = _c(line=10, title="x", expert_origin="correctness")
     b = _c(line=500, title="x", expert_origin="correctness")  # title-agrees with a
-    c = _c(line=501, title="y", expert_origin="security")     # location-agrees with b
+    c = _c(line=501, title="y", expert_origin="security")  # location-agrees with b
 
     out = filter_expert_agreement([a, b, c], min_experts=2)
 
     assert a not in out
     assert out == [b]
+
+
 def test_apply_gate_max_comments_keeps_blockers_first():
     """The repo cap sheds noise before blockers: severity, then confidence."""
     import pytest
@@ -286,8 +291,9 @@ def test_apply_gate_max_comments_keeps_blockers_first():
     blocker = _c(severity="blocker", confidence=0.7, line=100, title="quiet blocker")
     major = _c(severity="major", confidence=0.8, line=200, title="major one")
 
-    out = apply_gate([minor, blocker, major], min_confidence=0.7,
-                     allow_nits=False, max_comments=2)
+    out = apply_gate(
+        [minor, blocker, major], min_confidence=0.7, allow_nits=False, max_comments=2
+    )
 
     assert out == [blocker, major]
     with pytest.raises(ValueError):
@@ -337,20 +343,24 @@ def test_non_string_filename_does_not_shadow_valid_path():
     patch = "@@ -0,0 +1 @@\n+x\n"
 
     kept, rejected = filter_added_line_comments(
-        [comment], [{"filename": 123, "path": "a.py", "patch": patch}])
+        [comment], [{"filename": 123, "path": "a.py", "patch": patch}]
+    )
     assert kept == [comment]
     assert rejected == []
 
     # String filename still wins; empty filename still falls through.
     kept, _ = filter_added_line_comments(
-        [comment], [{"filename": "a.py", "patch": patch}])
+        [comment], [{"filename": "a.py", "patch": patch}]
+    )
     assert kept == [comment]
     kept, _ = filter_added_line_comments(
-        [comment], [{"filename": "", "path": "a.py", "patch": patch}])
+        [comment], [{"filename": "", "path": "a.py", "patch": patch}]
+    )
     assert kept == [comment]
     # No usable string path at all -> still rejected, not a crash.
     kept, rejected = filter_added_line_comments(
-        [comment], [{"filename": 123, "path": 456, "patch": patch}])
+        [comment], [{"filename": 123, "path": 456, "patch": patch}]
+    )
     assert kept == []
     assert rejected and rejected[0]["reason"] == "file_not_changed"
 
@@ -454,16 +464,25 @@ def test_changed_right_lines_huge_hunk_start_fails_closed():
     over-long start is an unparseable header: skip the hunk,
     authorize nothing, never raise (plain and combined arms)."""
     assert changed_right_lines("@@ -1,1 +" + "9" * 5000 + " @@\n+x\n") == set()
-    assert changed_right_lines(
-        "@@@ -1,1 -1,1 +" + "9" * 5000 + " @@@\n++x\n") == set()
+    assert changed_right_lines("@@@ -1,1 -1,1 +" + "9" * 5000 + " @@@\n++x\n") == set()
     # Control: a normal header still parses.
     assert changed_right_lines("@@ -1,1 +1 @@\n+x\n") == {1}
 
 
 def test_dedupe_keeps_a_blocker_near_a_more_confident_minor():
     """#1229: the nearer, more confident finding must not hide the blocker."""
-    minor = Comment("db.py", 10, "minor", "maintainability", "Unclear variable name", "b", 0.95)
-    blocker = Comment("db.py", 12, "blocker", "security", "SQL injection from request parameter", "b", 0.9)
+    minor = Comment(
+        "db.py", 10, "minor", "maintainability", "Unclear variable name", "b", 0.95
+    )
+    blocker = Comment(
+        "db.py",
+        12,
+        "blocker",
+        "security",
+        "SQL injection from request parameter",
+        "b",
+        0.9,
+    )
 
     assert dedupe([minor, blocker]) == [blocker]
     assert apply_gate([minor, blocker], 0.7, False) == [blocker]
@@ -562,3 +581,52 @@ def test_nit_gate_applies_per_category_threshold():
     assert passes_gate(weak_nit, 0.7, True, {"correctness": 0.5}) is False
     # allow_nits=False still blocks regardless of thresholds.
     assert passes_gate(nit, 0.7, False, {"correctness": 0.9}) is False
+
+
+# ── #1294: a malformed Comment is dropped, never raised out of the gate ──
+
+
+def _comment(**fields):
+    base = dict(
+        path="a.py",
+        line=4,
+        severity="minor",
+        category="bug",
+        title="a title",
+        body="b",
+        confidence=0.9,
+    )
+    base.update(fields)
+    return Comment(**base)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"confidence": "x"},
+        {"confidence": float("nan")},
+        {"confidence": True},
+        {"line": None},
+        {"line": "1"},
+        {"title": 123},
+        {"path": 5},
+    ],
+)
+def test_dedupe_drops_a_comment_with_a_malformed_field(bad):
+    good = _comment()
+    assert dedupe([_comment(**bad), good]) == [good]
+
+
+def test_filter_expert_agreement_drops_malformed_comments():
+    assert filter_expert_agreement([_comment(line=None, expert_origin="x")]) == []
+
+
+@pytest.mark.parametrize("bad", [{"confidence": "x"}, {"line": None}, {"title": 123}])
+def test_sort_key_never_raises_on_a_malformed_field(bad):
+    key = _comment(**bad).sort_key()
+    assert len(key) == 4
+
+
+def test_apply_gate_survives_a_malformed_comment():
+    good = _comment()
+    assert apply_gate([_comment(confidence="x"), good], 0.5, True) == [good]

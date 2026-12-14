@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import bisect
 import fnmatch
+import math
 import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
@@ -75,9 +76,7 @@ _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 # (octopus) hunks would carry wider prefixes the two-column body
 # logic cannot read, so they fail closed (right_line=None skips
 # the hunk) instead of mis-numbering later additions.
-_COMBINED_HUNK = re.compile(
-    r"^@@@ -\d+(?:,\d+)? -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@@"
-)
+_COMBINED_HUNK = re.compile(r"^@@@ -\d+(?:,\d+)? -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@@")
 
 
 def _hunk_start(match) -> int | None:
@@ -89,6 +88,7 @@ def _hunk_start(match) -> int | None:
         return int(match.group(1))
     except ValueError:
         return None
+
 
 def changed_right_lines(patch: str | None) -> set[int]:
     """Return new-side added lines from a unified diff patch.
@@ -192,13 +192,34 @@ def filter_added_line_comments(
     return valid, rejected
 
 
+def _well_formed(comment: object) -> bool:
+    """True when every field the gate compares has the type it should.
+
+    ``Comment`` is a plain frozen dataclass, so a hand-built one, a
+    ``dataclasses.replace`` in experts mode, or a future producer can carry a
+    string confidence, a ``None`` line or a non-string title. The gate is the
+    last line of defense: such a comment is dropped as junk instead of raising
+    out of ``sort_key``, ``dedupe`` or ``agrees`` (#1294).
+    """
+    return (
+        isinstance(comment, Comment)
+        and isinstance(comment.path, str)
+        and isinstance(comment.title, str)
+        and isinstance(comment.line, int)
+        and not isinstance(comment.line, bool)
+        and isinstance(comment.confidence, (int, float))
+        and not isinstance(comment.confidence, bool)
+        and math.isfinite(comment.confidence)
+    )
+
+
 def passes_gate(
     comment: Comment,
     min_confidence: float,
     allow_nits: bool,
     category_thresholds: dict[str, float] | None = None,
 ) -> bool:
-    if comment.confidence < min_confidence:
+    if not _well_formed(comment) or comment.confidence < min_confidence:
         return False
     # Per-category confidence thresholds (e.g., style/formatting can
     # be lower) — applied BEFORE the nit branch below (#156): the nit
@@ -234,7 +255,9 @@ def dedupe(comments: Iterable[Comment]) -> list[Comment]:
     kept: list[Comment] = []
     kept_lines_by_path: dict[str, list[int]] = {}
     kept_titles: set[tuple[str, str]] = set()
-    for c in sorted(comments, key=lambda c: c.sort_key()):
+    for c in sorted(
+        (c for c in comments if _well_formed(c)), key=lambda c: c.sort_key()
+    ):
         # Identical-title clause (#866 + #154): empty titles never
         # clash ("" == "" is not a shared title), and the title must
         # be on the SAME file — mirroring filter_expert_agreement
@@ -280,14 +303,20 @@ def apply_gate(
     ):
         raise ValueError("max_comments must be a positive integer or None")
     gated = dedupe(
-        [c for c in comments if passes_gate(c, min_confidence, allow_nits, category_thresholds)]
+        [
+            c
+            for c in comments
+            if passes_gate(c, min_confidence, allow_nits, category_thresholds)
+        ]
     )
     if max_comments is not None and len(gated) > max_comments:
         gated = sorted(gated, key=lambda c: c.sort_key())[:max_comments]
     return gated
 
 
-def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> list[Comment]:
+def filter_expert_agreement(
+    comments: list[Comment], min_experts: int = 2
+) -> list[Comment]:
     """Require at least min_experts distinct experts to agree on a finding.
 
     Agreement = same file, and (line within ±3 or identical normalized
@@ -315,6 +344,7 @@ def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> li
     if min_experts == 1:
         return list(comments)
 
+    comments = [c for c in comments if _well_formed(c)]
     attributed = [c for c in comments if c.expert_origin]
 
     by_path: dict[str, list[tuple[int, str]]] = {}

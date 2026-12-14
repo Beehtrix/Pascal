@@ -1,4 +1,5 @@
 """The one type the whole spike passes around: a review comment."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -26,6 +27,26 @@ class Comment:
     suggestion: str = ""  # optional single-added-line replacement; emitted as a GitHub suggestion block
 
     def sort_key(self) -> tuple:
-        """Blockers first, then by confidence, then stable by location."""
-        rank = SEVERITIES.index(self.severity) if self.severity in SEVERITIES else len(SEVERITIES)
-        return (rank, -self.confidence, self.path, self.line)
+        """Blockers first, then by confidence, then stable by location.
+
+        A field of the wrong type sorts as its neutral value instead of raising:
+        a hand-built Comment must not take the whole gate down (#1294).
+        """
+        rank = (
+            SEVERITIES.index(self.severity)
+            if self.severity in SEVERITIES
+            else len(SEVERITIES)
+        )
+        confidence = (
+            self.confidence
+            if isinstance(self.confidence, (int, float))
+            and not isinstance(self.confidence, bool)
+            else 0.0
+        )
+        line = (
+            self.line
+            if isinstance(self.line, int) and not isinstance(self.line, bool)
+            else 0
+        )
+        path = self.path if isinstance(self.path, str) else ""
+        return (rank, -confidence, path, line)
