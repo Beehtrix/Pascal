@@ -9,7 +9,13 @@ from dataclasses import replace
 from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
-from .gate import apply_gate, file_path_key, filter_added_line_comments, filter_expert_agreement
+from .gate import (
+    apply_gate,
+    file_path_key,
+    filter_added_line_comments,
+    filter_expert_agreement,
+    is_well_formed,
+)
 from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_v16, build_messages_checklist
 from .schema import Comment
 from .executor import ephemeral_workspace, parse_check_command, run_check
@@ -159,7 +165,7 @@ def _review_files_batch(pr: dict, files: list[dict], settings: Settings, *, budg
 def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
     """Union of findings, deduped by (path, line) keeping highest confidence."""
     seen: dict[tuple[str, int], Comment] = {}
-    for c in comments:
+    for c in (c for c in comments if is_well_formed(c)):
         key = (c.path, c.line)
         existing = seen.get(key)
         if existing is None or c.confidence > existing.confidence:

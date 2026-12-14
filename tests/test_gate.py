@@ -623,7 +623,10 @@ def test_filter_expert_agreement_drops_malformed_comments():
 
 def test_filter_expert_agreement_drops_malformed_comments_at_one_expert():
     """min_experts=1 is a pass-through for well-formed comments only."""
-    assert filter_expert_agreement([_comment(line=None, expert_origin="x")], min_experts=1) == []
+    assert (
+        filter_expert_agreement([_comment(line=None, expert_origin="x")], min_experts=1)
+        == []
+    )
 
 
 @pytest.mark.parametrize("bad", [{"confidence": "x"}, {"line": None}, {"title": 123}])
@@ -635,3 +638,25 @@ def test_sort_key_never_raises_on_a_malformed_field(bad):
 def test_apply_gate_survives_a_malformed_comment():
     good = _comment()
     assert apply_gate([_comment(confidence="x"), good], 0.5, True) == [good]
+
+
+# --- a confidence too large for a float (#1294 follow-up) -------------------
+
+
+def test_a_huge_int_confidence_is_dropped_not_raised():
+    """math.isfinite raises OverflowError on 10**400, so the guard converts first."""
+    junk = Comment("db.py", 10, "minor", "security", "sql injection", "body", 10**400)
+    assert passes_gate(junk, 0.5, False) is False
+    assert dedupe([junk]) == []
+    assert apply_gate([junk], 0.5, False) == []
+    assert junk.sort_key()[1] == 0.0
+
+
+def test_reviewer_dedupe_drops_a_malformed_comment_before_comparing():
+    """The unguarded `c.confidence > existing.confidence` raised TypeError here."""
+    from engine.reviewer import _dedupe_comments
+
+    good = Comment("db.py", 10, "major", "security", "sql injection", "b", 0.9)
+    bad = Comment("db.py", 10, "major", "security", "sql injection", "b", "0.95")
+    huge = Comment("db.py", 12, "major", "security", "x", "b", 10**400)
+    assert _dedupe_comments([bad, good, huge]) == [good]

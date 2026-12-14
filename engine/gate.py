@@ -19,12 +19,11 @@ from __future__ import annotations
 
 import bisect
 import fnmatch
-import math
 import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
 
-from .schema import Comment
+from .schema import Comment, is_finite_number
 
 NIT_CATEGORIES = {"style"}
 
@@ -192,7 +191,7 @@ def filter_added_line_comments(
     return valid, rejected
 
 
-def _well_formed(comment: object) -> bool:
+def is_well_formed(comment: object) -> bool:
     """True when every field the gate compares has the type it should.
 
     ``Comment`` is a plain frozen dataclass, so a hand-built one, a
@@ -207,9 +206,7 @@ def _well_formed(comment: object) -> bool:
         and isinstance(comment.title, str)
         and isinstance(comment.line, int)
         and not isinstance(comment.line, bool)
-        and isinstance(comment.confidence, (int, float))
-        and not isinstance(comment.confidence, bool)
-        and math.isfinite(comment.confidence)
+        and is_finite_number(comment.confidence)
     )
 
 
@@ -219,7 +216,7 @@ def passes_gate(
     allow_nits: bool,
     category_thresholds: dict[str, float] | None = None,
 ) -> bool:
-    if not _well_formed(comment) or comment.confidence < min_confidence:
+    if not is_well_formed(comment) or comment.confidence < min_confidence:
         return False
     # Per-category confidence thresholds (e.g., style/formatting can
     # be lower) — applied BEFORE the nit branch below (#156): the nit
@@ -256,7 +253,7 @@ def dedupe(comments: Iterable[Comment]) -> list[Comment]:
     kept_lines_by_path: dict[str, list[int]] = {}
     kept_titles: set[tuple[str, str]] = set()
     for c in sorted(
-        (c for c in comments if _well_formed(c)), key=lambda c: c.sort_key()
+        (c for c in comments if is_well_formed(c)), key=lambda c: c.sort_key()
     ):
         # Identical-title clause (#866 + #154): empty titles never
         # clash ("" == "" is not a shared title), and the title must
@@ -341,7 +338,7 @@ def filter_expert_agreement(
         raise ValueError("min_experts must be a positive integer")
     if min_experts < 1:
         raise ValueError("min_experts must be a positive integer")
-    comments = [c for c in comments if _well_formed(c)]
+    comments = [c for c in comments if is_well_formed(c)]
     if min_experts == 1:
         return list(comments)
 

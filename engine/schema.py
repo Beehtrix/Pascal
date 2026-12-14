@@ -8,6 +8,21 @@ from dataclasses import dataclass
 SEVERITIES = ("blocker", "major", "minor", "nit")
 
 
+def is_finite_number(value: object) -> bool:
+    """True for a real, finite int or float; ``bool`` does not count.
+
+    ``math.isfinite`` raises ``OverflowError`` on an int too large for a float
+    (``10**400``), so the conversion sits inside the guard: a junk field must be
+    dropped, not raised on (#1294).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 @dataclass(frozen=True)
 class Comment:
     """A single finding the engine wants to post on a PR.
@@ -38,13 +53,7 @@ class Comment:
             if self.severity in SEVERITIES
             else len(SEVERITIES)
         )
-        confidence = (
-            self.confidence
-            if isinstance(self.confidence, (int, float))
-            and not isinstance(self.confidence, bool)
-            and math.isfinite(self.confidence)
-            else 0.0
-        )
+        confidence = self.confidence if is_finite_number(self.confidence) else 0.0
         line = (
             self.line
             if isinstance(self.line, int) and not isinstance(self.line, bool)
