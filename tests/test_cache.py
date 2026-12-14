@@ -228,3 +228,18 @@ def test_cache_key_unkeyable_messages_raise_typed():
         with pytest.raises(cache.UnkeyableMessages):
             cache.cache_key("m", "v1", None, msgs)
     assert cache.cache_key("m", "v1", None, [{"content": "hi"}])
+
+
+def test_cache_key_seed_has_no_field_boundary_collisions():
+    """#1301: the old "::"-joined seed let values containing "::"
+    shift a field boundary and collide with a different request,
+    and reasoning=None stringified to collide with "None"."""
+    msgs = [{"content": "hi"}]
+    assert cache.cache_key("a::v", "p", None, msgs) != cache.cache_key("a", "v::p", None, msgs)
+    assert cache.cache_key("m", "v", None, msgs) != cache.cache_key("m", "v", "None", msgs)
+    assert cache.cache_key("m", "v", None, msgs, route="r::pin=z") != cache.cache_key(
+        "m", "v", None, msgs, route="r", pin="z")
+    assert cache.cache_key("m", "v", None, msgs, route="r::p") != cache.cache_key(
+        "m", "v", None, msgs, pin="p")
+    # Defaults still hash identically whether omitted or explicit.
+    assert cache.cache_key("m", "v1", None, msgs, route="", pin="") == cache.cache_key("m", "v1", None, msgs)
