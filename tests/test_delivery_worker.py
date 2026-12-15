@@ -4157,3 +4157,50 @@ def test_webhook_job_on_draft_pr_stays_stale(tmp_path):
         assert type(exc).__name__ == "_StalePullRequest"
     else:
         raise AssertionError("draft webhook job must stay stale")
+
+
+def test_explicit_draft_review_upgrades_deduped_webhook_job(tmp_path):
+    """#1747 (Pascal review): dedup hit must upgrade allow_draft
+    0->1 when an explicit command re-enqueues the same head, and
+    requeue a draft-blocked job."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = store.enqueue_review(
+        delivery_id="d1", payload_sha256="0" * 64, repo="owner/repo",
+        number=17, head_sha="b" * 40, installation_id=3,
+        prompt_version="v-test",
+    )
+    # Simulate draft-blocked terminal state for the webhook job.
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked' WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    second = store.enqueue_review(
+        delivery_id="command:c1", payload_sha256="1" * 64,
+        repo="owner/repo", number=17, head_sha="b" * 40,
+        installation_id=3, prompt_version="v-test", allow_draft=True,
+    )
+    assert second.job_id == first.job_id and second.created is False
+    claim = store.claim_next(worker_id="probe")
+    assert claim is not None and claim.allow_draft is True
+
+
+def test_review_command_with_non_bool_draft_is_dropped(tmp_path):
+    """#1747 (Pascal review): draft=1 (int, == True) must be
+    rejected by identity, not equality — no doomed job enqueued."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_command(
+        repo="owner/repo", number=17, installation_id=3,
+        command="review", actor="alice",
+    )
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, _DraftGitHub(1)), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    worker._drain_commands(limit=5)
+    assert store.pending_commands() == []
+    assert store.claim_next(worker_id="probe") is None

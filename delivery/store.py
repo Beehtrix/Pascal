@@ -962,7 +962,8 @@ class DeliveryStore:
                 return EnqueueResult(prior[1], created=False, duplicate_delivery=True)
 
             row = conn.execute(
-                "SELECT job_id FROM review_jobs WHERE repo = ? AND number = ? "
+                "SELECT job_id, allow_draft, state FROM review_jobs "
+                "WHERE repo = ? AND number = ? "
                 "AND head_sha = ? AND prompt_version = ? AND pass_mode = ?",
                 (repo, number, head_sha, prompt_version, pass_mode),
             ).fetchone()
@@ -995,6 +996,26 @@ class DeliveryStore:
                     "WHERE job_id = ?",
                     (installation_id, now, job_id),
                 )
+                if allow_draft and not row[1]:
+                    # #1747 (Pascal review): an explicit @pascal review
+                    # on a draft whose head already has a queued
+                    # webhook job must upgrade that job's tag, else
+                    # _current_pr drops it as stale. A draft-blocked
+                    # job (blocked before any result) is requeued;
+                    # terminal/posted jobs stay untouched.
+                    conn.execute(
+                        "UPDATE review_jobs SET allow_draft = 1, updated_at = ? "
+                        "WHERE job_id = ?",
+                        (now, job_id),
+                    )
+                    if row[2] == "blocked":
+                        conn.execute(
+                            "UPDATE review_jobs SET state = 'queued', "
+                            "lease_owner = NULL, lease_token = NULL, "
+                            "lease_until = NULL, updated_at = ? "
+                            "WHERE job_id = ?",
+                            (now, job_id),
+                        )
             conn.execute(
                 "INSERT INTO webhook_deliveries VALUES (?, ?, ?, ?)",
                 (delivery_id, payload_sha256, job_id, now),

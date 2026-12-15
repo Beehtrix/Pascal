@@ -897,7 +897,7 @@ class DeliveryWorker:
             and isinstance(pull.get("number"), int)
             and pull.get("number") == command["number"]
             and pull.get("state") == "open"
-            and pull.get("draft") in (False, True)
+            and (pull.get("draft") is False or pull.get("draft") is True)
             and isinstance(head, dict)
             and isinstance(head.get("sha"), str)
             and _SHA_RE.fullmatch(head["sha"])
