@@ -422,11 +422,24 @@ def _rules_payload(rules: list | None) -> list[dict]:
     length, so a bare string cannot iterate per character into the
     payload. Text is checked before the paths list is built, so a
     discarded (empty-text) rule pays no expansion cost.
+
+    Entry-shape guard (#153): anything that is neither a dict nor a
+    working ``as_payload()`` (plain strings/ints/None, raising or
+    non-dict-returning doubles) is skipped instead of crashing the
+    prompt builder. Rule text is capped per-entry and in total
+    (MAX_RULE_TEXT_CHARS / MAX_RULES_TOTAL_CHARS, sequential fill
+    mirroring _contracts_payload) because pr["rules"] records and
+    directly-constructed Rule objects bypass the fetch-side 8k cap.
     """
-    if not rules:
+    # Container guard (#868 idiom, via _contracts_payload): a truthy
+    # non-iterable must degrade to [] like absent input, never raise.
+    if not isinstance(rules, (list, tuple)):
         return []
     payload = []
+    remaining = MAX_RULES_TOTAL_CHARS
     for rule in rules:
+        if remaining <= 0:
+            break
         if isinstance(rule, dict):
             text = str(rule.get("text") or "")
             if not text:
@@ -447,11 +460,25 @@ def _rules_payload(rules: list | None) -> list[dict]:
             if rule.get("severity"):
                 entry["severity"] = str(rule["severity"])
         else:
-            entry = rule.as_payload()
-        if entry["text"]:
-            payload.append(entry)
+            as_payload = getattr(rule, "as_payload", None)
+            if not callable(as_payload):
+                continue
+            try:
+                entry = as_payload()
+            except Exception:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            entry = dict(entry)
+            if not isinstance(entry.get("text"), str) or not entry["text"]:
+                continue
+        kept = entry["text"][: min(MAX_RULE_TEXT_CHARS, remaining)]
+        if not kept:
+            continue
+        remaining -= len(kept)
+        entry["text"] = kept
+        payload.append(entry)
     return payload
-
 
 def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
     """Linked-issue context (issue #19) as untrusted prompt data.
@@ -567,6 +594,15 @@ MAX_CONTRACT_SOURCE_CHARS = 500
 # engine.rules._MAX_PATH_GLOBS and keep each glob short.
 MAX_RULE_PATHS = 100
 MAX_RULE_PATH_CHARS = 500
+
+# Prompt-boundary text budgets for _rules_payload (#153): the fetch
+# side caps rule text at 8000 chars (engine.rules), but pr["rules"]
+# records and directly-constructed Rule objects bypass that, so the
+# boundary re-caps per-entry and in total — sequential fill mirroring
+# _contracts_payload (#145): earlier entries keep their text, later
+# entries truncate to the remaining budget and drop once spent.
+MAX_RULE_TEXT_CHARS = 8000
+MAX_RULES_TOTAL_CHARS = 24000
 
 
 def _contracts_payload(contracts: list | None) -> list[dict]:
