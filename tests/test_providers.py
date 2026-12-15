@@ -2195,3 +2195,31 @@ def test_estimate_prompt_tokens_refuses_content_it_cannot_serialize(messages):
     """#1286: the third json.dumps-on-messages site refuses, it does not crash."""
     with pytest.raises(providers.UnpriceableRoute):
         providers.estimate_prompt_tokens(messages)
+
+
+def test_catalog_cache_key_includes_api_key(monkeypatch):
+    """Regression #1652: a 401 degrades a catalog fetch to [] and caches
+    it for the TTL, so keying the catalog cache on (base_url, model)
+    alone let a bad credential poison a second route carrying the same
+    base+model with a good key inside one chat() call — the good key was
+    never issued a fetch and the budgeted chain failed closed.
+
+    The api_key is part of the cache key, so each credential gets its
+    own fetch."""
+    calls = []
+
+    def fake_fetch(base_url, model, api_key):
+        calls.append((model, api_key))
+        if api_key == "bad-key":
+            return []
+        return [_ep("Good", "0.0000001", "0.0000001")]
+
+    monkeypatch.setattr(providers, "fetch_endpoints", fake_fetch)
+    base = "https://openrouter.ai/api/v1"
+    assert providers._fetch_endpoints_cached(base, "model-x", "bad-key") == []
+    good = providers._fetch_endpoints_cached(base, "model-x", "good-key")
+    assert [ep["provider_name"] for ep in good] == ["Good"]
+    assert calls == [("model-x", "bad-key"), ("model-x", "good-key")]
+    # A repeat call for the good key is served warm, not refetched.
+    assert providers._fetch_endpoints_cached(base, "model-x", "good-key") == good
+    assert calls == [("model-x", "bad-key"), ("model-x", "good-key")]
