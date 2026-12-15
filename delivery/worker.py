@@ -1707,24 +1707,6 @@ class DeliveryWorker:
             )
             return []
 
-    @staticmethod
-    def _usable_file_path(file) -> str | None:
-        """Usable path for a repo-context candidate (#1078).
-
-        Same idiom as `engine.gate.file_path_key` (#1040): only a
-        non-empty string `filename` may shadow `path`; anything else
-        defers to a string `path`. Duplicated locally because the gate
-        helper lands in its own PR (#1080) — converging on one import
-        is a follow-up once that merges.
-        """
-        if not isinstance(file, dict):
-            return None
-        filename = file.get("filename")
-        if isinstance(filename, str) and filename:
-            return filename
-        path = file.get("path")
-        return path if isinstance(path, str) and path else None
-
     def _add_repo_context(self, claim: JobClaim, files: list[dict]) -> None:
         """Fetch surrounding file text at the queued head SHA for the prompt.
 
@@ -1750,7 +1732,7 @@ class DeliveryWorker:
                 isinstance(f, dict)
                 and isinstance(f.get("patch"), str)
                 and bool(f.get("patch"))
-                and self._usable_file_path(f) is not None
+                and file_path_key(f) is not None
             )
 
         candidates = sorted(
@@ -1762,7 +1744,7 @@ class DeliveryWorker:
             return
 
         def fetch(f: dict) -> str | None:
-            name = self._usable_file_path(f)
+            name = file_path_key(f)
             try:
                 text = self.github.get_file_contents(
                     claim.repo,
