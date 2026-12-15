@@ -38,8 +38,9 @@ MAX_CONTENT_BYTES = 65536
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
-def _read_bounded(response, *, cap: int = MAX_RESPONSE_BYTES,
-                  timeout_s: float | None = None) -> bytes:
+def _read_bounded(
+    response, *, cap: int = MAX_RESPONSE_BYTES, timeout_s: float | None = None
+) -> bytes:
     """Read at most `cap`+1 bytes; raise ValueError on overflow (#144).
 
     `response.read(n)` on a real HTTPResponse returns up to n bytes
@@ -226,7 +227,8 @@ class GitHubApp:
                     # and overwrite its failure record (PR #1711 review).
                     current = self._token_generations.get(installation_id, 0)
                     self._token_failures[installation_id] = (
-                        current, _stripped_copy(exc),
+                        current,
+                        _stripped_copy(exc),
                     )
                     self._token_generations[installation_id] = current + 1
                 raise
@@ -302,15 +304,19 @@ class GitHubApp:
         """Project one raw GitHub file record to the platform contract.
 
         Both list_pull_files and compare_pull_files emit exactly
-        {"filename", "patch"} (#1685): a non-str/empty filename
-        becomes "" (downstream drops it as unusable via
-        file_path_key rather than mis-anchoring), a non-str patch
-        becomes "".
+        {"filename", "patch"} (#1685) — plus, from list_pull_files
+        only, "patch_omitted": True on a counted file whose patch
+        GitHub withheld (#1218; the worker blocks on it): a
+        non-str/empty filename becomes "" (downstream drops it as
+        unusable via file_path_key rather than mis-anchoring), a
+        non-str patch becomes "".
         """
         filename = f.get("filename")
         return {
             "filename": filename if isinstance(filename, str) and filename else "",
-            "patch": patch if isinstance(patch, str) else "",
+            # A whitespace-only patch carries no hunks (#1382):
+            # normalize like a missing one so "" always means unusable.
+            "patch": patch if isinstance(patch, str) and patch.strip() else "",
         }
 
     @staticmethod
@@ -345,6 +351,105 @@ class GitHubApp:
             return None
         return json.loads(raw)
 
+    def _api_text(
+        self,
+        method: str,
+        path: str,
+        installation_id: int,
+        accept: str,
+    ) -> str:
+        """Bounded text twin of _api_json (the diff media type, #1840).
+
+        Same token, timeout, and 16 MiB read cap; strict UTF-8 decode
+        so an undecodable body fails the fetch (and the caller keeps
+        the withheld-patch marking) instead of smuggling replacement
+        characters into a reviewable patch."""
+        token = self.installation_token(installation_id)
+        request = urllib.request.Request(
+            f"{GITHUB_API}{path}",
+            method=method,
+            headers={
+                "Accept": accept,
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            },
+        )
+        with self._opener.open(request, timeout=self._timeout_s) as response:
+            raw = _read_bounded(response, timeout_s=self._timeout_s)
+        return raw.decode("utf-8")
+
+    def _fetch_pull_diff(self, repo: str, number: int, installation_id: int) -> str:
+        """The full unified PR diff via the diff media type (#1840):
+        GitHub serves patches the files API withheld past its
+        per-response diff-size limit here."""
+        self._validate_pr_number(number)
+        return self._api_text(
+            "GET",
+            f"{self._repo_path(repo)}/pulls/{number}",
+            installation_id,
+            accept="application/vnd.github.diff",
+        )
+
+    @staticmethod
+    def _diff_target_path(target: str, prefix: str) -> str:
+        """Path from a '+++ b/<path>' / '--- a/<path>' diff header.
+
+        Git C-quotes unusual paths ('"b/sp ace"'); only the plain
+        ASCII escapes are unwound here — a path this cannot reproduce
+        simply misses its files-API row and stays patch_omitted
+        (fail-closed in the worker). A trailing tab+timestamp after
+        the path is dropped."""
+        # Split at the first tab only (#1872, #352): git tab-terminates
+        # paths containing a space, and the filename's own
+        # leading/trailing spaces are significant -- .strip() would
+        # eat a trailing-space name so it never matches its
+        # files-API row. Drop exactly one trailing \r (CRLF line
+        # ending), mirroring scripts/review.py:_diff_target_path.
+        target = target.split("\t", 1)[0]
+        if target.endswith("\r"):
+            target = target[:-1]
+        if len(target) >= 2 and target.startswith('"') and target.endswith('"'):
+            target = target[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        if target.startswith(prefix):
+            target = target[len(prefix) :]
+        return target
+
+    @classmethod
+    def _split_diff_patches(cls, diff: str) -> dict[str, str]:
+        """Split a unified PR diff into per-file hunks keyed by path
+        (#1840), in the files-API patch shape (first '@@' hunk to the
+        next file's 'diff --git' header). Deletions key on the '---'
+        path ('+++' is /dev/null); renames key on the '+++' (new)
+        path, matching the files-API filename. Sections with no
+        hunks (binary/mode-only) yield no entry."""
+        patches: dict[str, str] = {}
+        path: str | None = None
+        fallback: str | None = None
+        hunks: list[str] = []
+
+        def flush() -> None:
+            key = path if path is not None else fallback
+            if key and hunks:
+                patches[key] = "\n".join(hunks)
+
+        for line in diff.splitlines():
+            if line.startswith("diff --git "):
+                flush()
+                path = fallback = None
+                hunks = []
+            elif line.startswith("+++ ") and not hunks:
+                target = cls._diff_target_path(line[4:], "b/")
+                if target != "/dev/null":
+                    path = target
+            elif line.startswith("--- ") and not hunks:
+                target = cls._diff_target_path(line[4:], "a/")
+                if target != "/dev/null":
+                    fallback = target
+            elif line.startswith("@@") or hunks:
+                hunks.append(line)
+        flush()
+        return patches
+
     def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
         """Fetch current PR metadata, including the current head SHA."""
         self._validate_pr_number(number)
@@ -355,9 +460,7 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid pull-request record")
         return result
 
-    def list_open_pull_requests(
-        self, repo: str, installation_id: int
-    ) -> list[dict]:
+    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
         """Fetch every open PR (#1772 reconciliation).
 
         Paginates like list_pull_files (100/page, 30-page bound) and
@@ -383,10 +486,15 @@ class GitHubApp:
             pulls.extend(result)
             if len(result) < 100:
                 return pulls
-        raise ValueError("open pull requests exceed the supported 3000-record page bound")
+        raise ValueError(
+            "open pull requests exceed the supported 3000-record page bound"
+        )
 
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int,
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
         skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
         """Fetch every changed file, failing rather than silently truncating."""
@@ -400,38 +508,67 @@ class GitHubApp:
                 not isinstance(f, dict) for f in result
             ):
                 raise ValueError("GitHub returned invalid pull-request files")
-            # #968: GitHub omits patch (None/missing) not only for
-            # binary files but past its per-response diff-size limit,
-            # while leaving accurate additions/deletions. Passing it
-            # through raw makes the prompt silently skip the file and
-            # the review can false-clean APPROVE despite a real change.
-            # Fail closed when a counted change has no patch; legit
-            # patchless entries (binary/rename/mode-only) have zero
-            # counts and pass, with patch normalized to "".
-            # Files the repo's skip_globs exclude are never reviewed, so
-            # their withheld patch cannot make the diff incomplete (#186).
+            # #968: GitHub omits patch (None/missing/empty) not only
+            # for binary files but past its per-response diff-size
+            # limit, while leaving accurate additions/deletions.
+            # Passing it through raw makes the prompt silently skip
+            # the file and the review can false-clean APPROVE despite
+            # a real change. Mark a counted patchless change
+            # patch_omitted (#1218: raising here burned every attempt
+            # as transient on a permanent state; the worker blocks
+            # deterministically naming the file); legit patchless
+            # entries (binary/rename/mode-only) have zero counts and
+            # pass unmarked, patch normalized to "". Files the repo's
+            # skip_globs exclude are never reviewed, so their withheld
+            # patch cannot make the diff incomplete (#186).
             for f in result:
                 patch = f.get("patch")
-                if not isinstance(patch, str):
+                projected = self._project_file(f, patch)
+                if not isinstance(patch, str) or not patch.strip():
+
                     def _count(key, _f=f):
                         v = _f.get(key)
-                        return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
-                    if _count("additions") + _count("deletions") > 0 and not path_skipped(
-                        f, skip_globs
-                    ):
-                        raise ValueError(
-                            "GitHub omitted patch for a changed text file "
-                            f"({f.get('filename')!r}): additions/deletions > 0 "
-                            "with no patch — refusing to review an incomplete diff"
+                        return (
+                            v
+                            if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                            else 0
                         )
-                files.append(self._project_file(f, patch))
+
+                    if _count("additions") + _count(
+                        "deletions"
+                    ) > 0 and not path_skipped(f, skip_globs):
+                        projected["patch_omitted"] = True
+                files.append(projected)
             if len(result) < 100:
-                return files
-        raise ValueError("pull request exceeds the supported 3000-file page bound")
+                break
+        else:
+            raise ValueError("pull request exceeds the supported 3000-file page bound")
+        # #1840: a withheld patch (above) is usually just GitHub's
+        # per-response diff-size limit, not an unreviewable file —
+        # the diff media type still serves the full patch. Fill
+        # omitted rows from one bounded fetch; on ANY failure keep
+        # the marking and let the worker block deterministically
+        # (fail-closed, never a silently incomplete review).
+        if any(f.get("patch_omitted") for f in files):
+            try:
+                patches = self._split_diff_patches(
+                    self._fetch_pull_diff(repo, number, installation_id)
+                )
+            except Exception:  # noqa: BLE001 — fallback only; marking stands
+                patches = {}
+            for f in files:
+                if f.get("patch_omitted") and f["filename"] in patches:
+                    f["patch"] = patches[f["filename"]]
+                    del f["patch_omitted"]
+        return files
 
     def compare_pull_files(
-        self, repo: str, number: int, installation_id: int,
-        prev_head_sha: str, head_sha: str,
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        prev_head_sha: str,
+        head_sha: str,
     ) -> list[dict]:
         """Changed files between two pinned heads (incremental diff, #634).
 
@@ -456,9 +593,11 @@ class GitHubApp:
             if not isinstance(f, dict):
                 raise ValueError("GitHub returned an invalid compare record")
             patch = f.get("patch")
-            if not isinstance(patch, str):
+            if not isinstance(patch, str) or not patch.strip():
                 # #1331 (the #968 twin — list_pull_files failed closed,
-                # compare didn't): GitHub omits patch not only for
+                # compare didn't; #1382: an empty/whitespace patch on a
+                # counted change is the same withheld diff): GitHub
+                # omits patch not only for
                 # binary/rename entries but past its per-response
                 # diff-size limit on real text changes, and mapping
                 # those to "" makes the prompt skip the file (a
@@ -468,7 +607,12 @@ class GitHubApp:
                 # legitimately patchless zero-count entries map to "".
                 def _count(key, _f=f):
                     v = _f.get(key)
-                    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+                    return (
+                        v
+                        if isinstance(v, int) and not isinstance(v, bool) and v > 0
+                        else 0
+                    )
+
                 if _count("additions") + _count("deletions") > 0:
                     raise ValueError(
                         "GitHub omitted patch for a changed text file "
@@ -501,13 +645,18 @@ class GitHubApp:
         result = self._api_json(
             "GET",
             f"{self._repo_path(repo)}/contents/{quote(path, safe='')}"
-            + "?" + urlencode({"ref": ref}),
+            + "?"
+            + urlencode({"ref": ref}),
             installation_id,
         )
         if not isinstance(result, dict) or result.get("type") != "file":
             return None
         size = result.get("size")
-        if isinstance(size, int) and not isinstance(size, bool) and size > MAX_CONTENT_BYTES:
+        if (
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and size > MAX_CONTENT_BYTES
+        ):
             return None
         if result.get("encoding") != "base64":
             return None
@@ -553,7 +702,8 @@ class GitHubApp:
         result = self._api_json(
             "GET",
             f"{self._repo_path(repo)}/contents/{quote(path, safe='')}"
-            + "?" + urlencode({"ref": ref}),
+            + "?"
+            + urlencode({"ref": ref}),
             installation_id,
         )
         if not isinstance(result, list):
@@ -568,6 +718,7 @@ class GitHubApp:
             and "/" not in entry["name"]
             and entry["name"] not in (".", "..")
         ]
+
     def get_issue(self, repo: str, number: int, installation_id: int) -> dict:
         """Fetch one issue (for linked-issue context, issue #19).
 
@@ -582,9 +733,7 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid issue record")
         return result
 
-    def search_code(
-        self, repo: str, query: str, installation_id: int
-    ) -> list[dict]:
+    def search_code(self, repo: str, query: str, installation_id: int) -> list[dict]:
         """Search code in a repo (GitHub code search API) for #30 context.
 
         Returns [{path, snippet}] from text_matches fragments, capped
@@ -629,10 +778,12 @@ class GitHubApp:
             if isinstance(matches, list) and matches and isinstance(matches[0], dict):
                 fragment = matches[0].get("fragment")
                 snippet = fragment if isinstance(fragment, str) else ""
-            hits.append({
-                "path": path[:500],
-                "snippet": snippet[:500],
-            })
+            hits.append(
+                {
+                    "path": path[:500],
+                    "snippet": snippet[:500],
+                }
+            )
         return hits
 
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
@@ -776,6 +927,7 @@ class GitHubApp:
             installation_id,
             payload,
         )
+
     def create_issue_comment(
         self, repo: str, number: int, installation_id: int, body: str
     ) -> int:
@@ -825,9 +977,7 @@ class GitHubApp:
             comments.extend(
                 {
                     **c,
-                    "body": c.get("body")
-                    if isinstance(c.get("body"), str)
-                    else "",
+                    "body": c.get("body") if isinstance(c.get("body"), str) else "",
                 }
                 for c in result
             )

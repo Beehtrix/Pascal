@@ -13,6 +13,7 @@ stored dedupe lets it queue normally.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -25,10 +26,13 @@ from engine.config import load_dotenv
 def redeliver_failed(app: GitHubApp) -> int:
     def call(path: str, method: str = "GET"):
         request = urllib.request.Request(
-            f"{GITHUB_API}{path}", method=method,
-            headers={"Accept": "application/vnd.github+json",
-                     "Authorization": f"Bearer {app._make_jwt()}",
-                     "X-GitHub-Api-Version": GITHUB_API_VERSION},
+            f"{GITHUB_API}{path}",
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {app._make_jwt()}",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            },
         )
         with app._opener.open(request, timeout=30) as response:
             body = response.read()
@@ -39,17 +43,29 @@ def redeliver_failed(app: GitHubApp) -> int:
     if not isinstance(deliveries, list):
         return 0
     # A redelivery keeps the guid: skip any guid that has succeeded once.
-    done = {d.get("guid") for d in deliveries
-            if isinstance(d, dict) and d.get("status") == "OK"}
-    failed = {d["guid"]: d["id"] for d in reversed(deliveries)
-              if isinstance(d, dict) and d.get("guid") not in done
-              and d.get("guid") and d.get("id") is not None}
+    done = {
+        d.get("guid")
+        for d in deliveries
+        if isinstance(d, dict) and d.get("status") == "OK"
+    }
+    failed = {
+        d["guid"]: d["id"]
+        for d in reversed(deliveries)
+        if isinstance(d, dict)
+        and d.get("guid") not in done
+        and d.get("guid")
+        and d.get("id") is not None
+    }
     for delivery_id in failed.values():
         call(f"/app/hook/deliveries/{delivery_id}/attempts", method="POST")
     return len(failed)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    # Unknown args (incl. typos like --dry-run) exit 2 and --help prints
+    # usage (exit 0) BEFORE any live redelivery POST (#1554).
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args([] if argv is None else argv)
     load_dotenv()
     app_id = os.environ.get("GITHUB_APP_ID", "")
     private_key_path = os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", "")
@@ -69,4 +85,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

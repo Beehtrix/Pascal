@@ -78,7 +78,7 @@ python -m delivery.worker --once   # process one job and exit
 ### 6. Deploy with Docker (one command)
 ```bash
 docker build -t pascal .
-docker run -d \
+docker run -d --restart unless-stopped \
   -e GITHUB_APP_ID=123456 \
   -e GITHUB_APP_PRIVATE_KEY_PATH=/app/private-key.pem \
   -e GITHUB_WEBHOOK_SECRET=your-webhook-secret \
@@ -237,12 +237,25 @@ the top of the review body) plus the findings. Findings that fix on a single
 added line carry a GitHub `suggestion` block you can apply in one click.
 ## Model Routing
 
-Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` defines a provider endpoint, model(s), and the environment variable that must be set for the route to be active. A route without its key is **skipped entirely** (never invented, never billed). The local route is not in `ROUTES`: it is built on demand from `LOCAL_API_KEY` + `REVIEW_LOCAL_BASE_URL` (default `http://localhost:8080/v1`), because an operator-hosted endpoint (Ollama/vLLM/llama.cpp) names its own models, which are deliberately outside the Hermes set.
+Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` defines a provider endpoint, model(s), and the environment variable that must be set for the route to be active. A keyed route without its key is **skipped entirely** (never invented, never billed); the keyless Kilo route (`""` key) is always in the chain, no key required. The local route is not in `ROUTES`: it is built on demand from `LOCAL_API_KEY` + `REVIEW_LOCAL_BASE_URL` (default `http://localhost:8080/v1`), because an operator-hosted endpoint (Ollama/vLLM/llama.cpp) names its own models, which are deliberately outside the Hermes set.
 
 ```python
-RouteSpec("openrouter","https://openrouter.ai/api/v1", ["meta/muse-ember-1.1:free"], "OPENROUTER_API_KEY"),  # ERNIE commented out
-RouteSpec("crowllm",   "https://crowllm.com/v1", "muse-ember-1-1:free", "CROWLLM_API_KEY"),  # fallback after OpenRouter, before local
-RouteSpec("kilo",      "https://ai-gateway.kilo.ai/api/v1", "muse-ember-1.1:free", ""),  # keyless fallback after CrowLLM, before local
+(
+    RouteSpec(
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        ["meta/muse-ember-1.1:free"],
+        "OPENROUTER_API_KEY",
+    ),
+)  # ERNIE commented out
+(
+    RouteSpec(
+        "crowllm", "https://crowllm.com/v1", "muse-ember-1-1:free", "CROWLLM_API_KEY"
+    ),
+)  # fallback after OpenRouter, before local
+(
+    RouteSpec("kilo", "https://ai-gateway.kilo.ai/api/v1", "muse-ember-1.1:free", ""),
+)  # keyless fallback after CrowLLM, before local
 # RouteSpec("nvidia", "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash", "NVIDIA_API_KEY"),
 # local: LOCAL_API_KEY + REVIEW_LOCAL_BASE_URL, REVIEW_MODEL names the served model (or "auto")
 ```
@@ -250,7 +263,7 @@ RouteSpec("kilo",      "https://ai-gateway.kilo.ai/api/v1", "muse-ember-1.1:free
 **Selection priority:**
 1. `REVIEW_BASE_URL` + `REVIEW_API_KEY` → explicit single route (experiment hatch); no `REVIEW_MODEL` → inherits the endpoint's ROUTES candidate (chain head off-table)
 2. `REVIEW_MODEL` → matches any model id inside a route, promotes that route; an id outside the Hermes set resolves to the local route when `LOCAL_API_KEY` is set (`REVIEW_MODEL=auto` selects it)
-3. Default → first keyed route in chain order (the local route alone when no Hermes key is set)
+3. Default → first keyed route in chain order off `ROUTES`, falling back to the keyless Kilo route — always in the chain, no key required — before the local route (the local route alone is never the default as shipped: with no keys set the chain is Kilo alone)
 
 **Cost guardrail:** `REVIEW_MAX_BLENDED_RATE` (default $0.30/Mtok) — routes whose worst (dearest) serveable row for a provider exceeds this refuse and fall through: a `provider.only` pin selects the upstream, not the row/quantization, so each provider is priced at its worst serveable row. Only enforced where a pricing catalog exists (OpenRouter).
 
@@ -311,6 +324,8 @@ A repository can override review behavior without touching the server env:
 min_confidence = 0.85        # 0..1 gate threshold (overrides REVIEW_MIN_CONFIDENCE)
 allow_nits = true
 skip_paths = ["generated/**", "*.lock"]   # changed files matching these globs are not reviewed
+                                            # (platforms withhold diffs for very large files: such a PR is
+                                            # blocked naming the file, unless the path is skipped here)
 skip_labels = ["skip-review"]              # PRs with this label are not reviewed...
 always_review_labels = ["must-review"]     # ...unless this label is also present (wins)
 max_comments = 10            # cap posted findings (blockers kept first)

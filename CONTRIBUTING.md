@@ -20,9 +20,9 @@ webhook server + worker.
 
 - Python 3.12+
 - Type hints on all public functions (checked by tests)
-- Ruff (`ruff check .`, config in `ruff.toml`)
-  runs in CI — keep it clean; there is no auto-formatter in CI, so format
-  added regions yourself (ruff/black locally)
+- Ruff (`ruff check .` and `ruff format --check .`, config in
+  `ruff.toml`) runs in CI — keep both clean; run
+  `ruff check --fix .` / `ruff format .` locally to fix findings
 - Prefer consolidation over duplication; reuse existing abstractions
 - Match the existing style of the file you're editing
 
@@ -86,4 +86,3 @@ See [SECURITY.md](SECURITY.md) for how to report potential vulnerabilities.
 By contributing, you agree that your contributions will be licensed under the
 MIT License (see [LICENSE](LICENSE)).
 
-Draft pull requests are not queued by Pascal webhooks. Mark the PR ready for review to queue it, or comment `@pascal review` on the draft to explicitly queue a review of that draft head (#1747).

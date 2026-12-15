@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from concurrent.futures import as_completed
@@ -52,15 +53,13 @@ _NUMBER_LIST_RE = re.compile(r"(?:[ \t]*#(\d+)[ \t]*(?:,|\band\b)?)+", re.IGNORE
 # real references out of the MAX_LINKED_ISSUES cap. Order matters:
 # fenced blocks first (a fence inside a span cannot desynchronize the
 # span pass), then indented blocks, then inline spans.
-# Line-anchored fence closed by a run of the SAME char/length
-# (`{3,}/~{3,}` backreference): a ```` block documenting a ``` fence
-# must not close at the inner ```, and ~~~ fences count too.
-_FENCED_BLOCK_RE = re.compile(
-    r"(?m)^[ \t]{0,3}(`{3,})[^`\n]*\n.*?^[ \t]{0,3}\1[`~]*[ \t]*\r?$"
-    r"|^[ \t]{0,3}(~{3,})[^\n]*\n.*?^[ \t]{0,3}\2[`~]*[ \t]*\r?$",
-    re.DOTALL,
-)
-_FENCE_OPENER_RE = re.compile(r"(?m)^[ \t]{0,3}(?:`{3,}|~{3,})")
+# Line-anchored fences are handled by the linear scanner below rather
+# than one DOTALL regex (#1792/#1824): the old pattern backtracked over
+# the `{3,}` opener run and re-scanned to end-of-text for every opener,
+# so a 65KB PR body made of `~` characters or repeated ``` openers cost
+# seconds of worker CPU per review. A fence is closed by a run of the
+# SAME char at least as long as its opener, so a ```` block documenting
+# a ``` fence must not close at the inner ```, and ~~~ fences count too.
 # Indented block: blank-line-preceded (or start-of-text) run of
 # lines indented 4+ spaces or a tab (Markdown indented-code rule;
 # 1-3-space prose/list continuations are NOT code), allowing blank
@@ -79,6 +78,174 @@ _INLINE_SPAN_RE = re.compile(r"(`+)(?:(?!\r?\n[ \t]*\r?\n).)*?\1", re.DOTALL)
 _FENCE_RUN_RE = re.compile(r"`{3,}|~{3,}")
 _BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
 
+_FENCE_CHARS = "`~ \t"
+
+
+def _line_starts(text: str) -> list[int]:
+    """Offsets of every line start (the index the scanners below use)."""
+    starts = [0]
+    pos = text.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
+    return starts
+
+
+def _line_end(starts: list[int], index: int, length: int) -> int:
+    """End offset of line `index`, excluding its newline."""
+    if index + 1 < len(starts):
+        return starts[index + 1] - 1
+    return length
+
+
+def _fence_opener(line: str) -> tuple[str, int] | None:
+    """(char, run length) when `line` opens a fence, else None.
+
+    At most three leading spaces/tabs, then >=3 backticks whose info
+    string holds no backtick, or >=3 tildes with any info string.
+    """
+    i = 0
+    while i < 3 and i < len(line) and line[i] in " \t":
+        i += 1
+    if i >= len(line) or line[i] not in "`~":
+        return None
+    char = line[i]
+    j = i
+    while j < len(line) and line[j] == char:
+        j += 1
+    if j - i < 3:
+        return None
+    if char == "`" and "`" in line[j:]:
+        return None
+    return char, j - i
+
+
+def _fence_closer(line: str, indent: str) -> tuple[str, int] | None:
+    """(char, run length) when `line` is a closing fence line, else None.
+
+    A closing fence line is <=3 `indent` characters, then a run of one
+    fence char, then nothing but fence chars, spaces, tabs and one
+    trailing CR.
+    """
+    if line.endswith("\r"):
+        line = line[:-1]
+    i = 0
+    while i < 3 and i < len(line) and line[i] in indent:
+        i += 1
+    if i >= len(line) or line[i] not in "`~":
+        return None
+    char = line[i]
+    j = i
+    while j < len(line) and line[j] == char:
+        j += 1
+    run = j - i
+    if run < 3:
+        return None
+    # After the run only more fence chars, then only spaces/tabs. Those
+    # extra chars do not lengthen the run the opener has to match.
+    while j < len(line) and line[j] in "`~":
+        j += 1
+    if any(c not in " \t" for c in line[j:]):
+        return None
+    return char, run
+
+
+class _CloserIndex:
+    """Closing-fence lines indexed for "next closer after line i" queries.
+
+    For each fence char and each run length the lines whose closing run
+    is at least that long are kept in ascending order, so a query is one
+    binary search instead of a rescan to end-of-text — the quadratic
+    term #1792/#1824 was about. Building the per-length lists costs the
+    sum of the closer runs, which is bounded by the text length.
+    """
+
+    def __init__(self, text: str, starts: list[int], indent: str) -> None:
+        length = len(text)
+        entries: dict[str, list[tuple[int, int]]] = {"`": [], "~": []}
+        longest = {"`": 0, "~": 0}
+        for index, start in enumerate(starts):
+            if start >= length:
+                continue
+            line = text[start : _line_end(starts, index, length)]
+            found = _fence_closer(line, indent)
+            if found is not None:
+                char, run = found
+                entries[char].append((index, run))
+                longest[char] = max(longest[char], run)
+        self._longest_after: dict[str, list[int]] = {}
+        for char in "`~":
+            # Longest closing run at or after each line. A tilde opener
+            # may back off to a shorter run than it typed, and the old
+            # regex backtracked from the longest run downwards — so it
+            # settled on the longest run that still had a closer.
+            suffix = [0] * (len(starts) + 1)
+            for index, run in reversed(entries[char]):
+                suffix[index] = run
+            for index in range(len(starts) - 1, -1, -1):
+                suffix[index] = max(suffix[index], suffix[index + 1])
+            self._longest_after[char] = suffix
+        self._lines: dict[str, list[list[int]]] = {}
+        for char in "`~":
+            by_run: list[list[int]] = [[] for _ in range(longest[char] + 1)]
+            for index, run in entries[char]:
+                for minimum in range(3, run + 1):
+                    by_run[minimum].append(index)
+            self._lines[char] = by_run
+
+    def longest_after(self, index: int, char: str) -> int:
+        """Longest closing run at or after line `index`."""
+        return self._longest_after[char][index]
+
+    def next_after(self, index: int, char: str, run: int) -> int | None:
+        """Line index of the first closer after `index` with run >= `run`."""
+        by_run = self._lines[char]
+        if run < 3 or run >= len(by_run):
+            return None
+        lines = by_run[run]
+        position = bisect_right(lines, index)
+        if position >= len(lines):
+            return None
+        return lines[position]
+
+
+def _blank_fenced_blocks(text: str) -> str:
+    """Replace closed line-anchored fenced blocks with a single space.
+
+    Linear equivalent of the old `_FENCED_BLOCK_RE.sub(" ", text)`:
+    opener lines are checked in order and a closed block's span is
+    blanked, resuming after the closing line. An opener without a
+    closing line is left in place for `_blank_unterminated_fences`.
+    """
+    length = len(text)
+    starts = _line_starts(text)
+    closers = _CloserIndex(text, starts, indent=" \t")
+    pieces: list[str] = []
+    previous = 0
+    index = 0
+    while index + 1 < len(starts):
+        start = starts[index]
+        opener = _fence_opener(text[start : _line_end(starts, index, length)])
+        if opener is not None:
+            # A backtick fence closes only on a run at least as long as
+            # its opener (a shorter run would leave backticks in the
+            # info string). A tilde opener may back off to a shorter run
+            # than it typed, up to the longest closing run that follows.
+            if opener[0] == "`":
+                need = opener[1]
+            else:
+                need = min(opener[1], closers.longest_after(index + 1, "~"))
+            closer = closers.next_after(index, opener[0], need)
+            if closer is not None:
+                pieces.append(text[previous:start])
+                pieces.append(" ")
+                previous = _line_end(starts, closer, length)
+                index = closer + 1
+                continue
+        index += 1
+    pieces.append(text[previous:])
+    return "".join(pieces)
+
 
 def _blank_unterminated_fences(text: str) -> str:
     """Blank unterminated fence tails before the inline-span pass.
@@ -91,7 +258,15 @@ def _blank_unterminated_fences(text: str) -> str:
     paragraph is blanked, so a stray run can never swallow a real
     reference in a later paragraph. Closed inline ``` spans and
     closed fences are skipped (other passes strip them).
+
+    Line starts, blank lines and closing fences are indexed once, so a
+    body of repeated ``` runs costs one scan instead of a scan to
+    end-of-text per run (#1824).
     """
+    length = len(text)
+    starts = _line_starts(text)
+    closers = _CloserIndex(text, starts, indent=" ")
+    blanks = [match.start() for match in _BLANK_LINE_RE.finditer(text)]
     deletions: list[tuple[int, int]] = []
     pos = 0
     while True:
@@ -99,36 +274,30 @@ def _blank_unterminated_fences(text: str) -> str:
         if m is None:
             break
         run = m.group(0)
-        line_start = text.rfind("\n", 0, m.start()) + 1
-        prefix = text[line_start:m.start()]
-        line_end = text.find("\n", m.end())
-        if line_end == -1:
-            line_end = len(text)
-        info = text[m.end():line_end]
-        valid_opener = (
-            re.fullmatch(r" {0,3}", prefix) is not None
-            and not (run[0] == "`" and "`" in info)
+        line_index = bisect_right(starts, m.start()) - 1
+        line_end = _line_end(starts, line_index, length)
+        prefix = text[starts[line_index] : m.start()]
+        info = text[m.end() : line_end]
+        valid_opener = re.fullmatch(r" {0,3}", prefix) is not None and not (
+            run[0] == "`" and "`" in info
         )
         # For a valid opener only a line-anchored closing fence counts
         # (same run, <=3 spaces, nothing else but spaces/CR on the
         # line); any same-run occurrence closes a non-opener inline
         # span. Search to EOF for valid openers (fences may contain
         # blank lines); non-openers stop at the paragraph end.
-        blank = _BLANK_LINE_RE.search(text, m.end())
+        blank_at = bisect_left(blanks, m.end())
+        limit = blanks[blank_at] if blank_at < len(blanks) else length
         if valid_opener:
-            closing_re = re.compile(
-                r"(?m)^ {0,3}" + re.escape(run) + r"[`~]*[ \t]*\r?$"
-            )
-            closing = closing_re.search(text, m.end())
+            closing = closers.next_after(line_index, run[0], len(run))
             if closing is not None:
-                pos = closing.end()
+                pos = _line_end(starts, closing, length)
                 continue
-            deletions.append((m.start(), len(text)))
+            deletions.append((m.start(), length))
             break
-        limit = blank.start() if blank else len(text)
-        closing = re.search(re.escape(run), text[m.end():limit])
-        if closing is not None:
-            pos = m.end() + closing.end()
+        closing_run = text.find(run, m.end(), limit)
+        if closing_run != -1:
+            pos = closing_run + len(run)
             continue
         deletions.append((m.start(), limit))
         pos = limit
@@ -153,7 +322,7 @@ def _strip_code_constructs(text: str) -> str:
     degrades to scanning the (partially) stripped text — never raises.
     """
     try:
-        text = _FENCED_BLOCK_RE.sub(" ", text)
+        text = _blank_fenced_blocks(text)
         # Indented blocks next (before unterminated-fence blanking, so
         # a fence run inside an indented block cannot swallow following
         # prose, and before inline spans, so a leading span cannot

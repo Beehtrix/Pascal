@@ -32,6 +32,29 @@ from dataclasses import dataclass, field, replace
 
 logger = logging.getLogger(__name__)
 
+
+def _log_fetch_failure(what: str, exc: BaseException) -> None:
+    """Classify a config/rules fetch failure for the log (#1674).
+
+    HTTP 404 means the file/dir is simply absent — normal, debug.
+    Everything else (401/403 auth, 5xx, transport, ValueError from a
+    misbehaving client) is a WARNING at production level so a token
+    that lost Contents:read is visible instead of silently degrading
+    to defaults. Only the HTTP status / exception TYPE is logged —
+    never the error body, which may echo response content.
+    """
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool) and code == 404:
+        logger.debug("repo %s skipped (404)", what)
+        return
+    if isinstance(code, int) and not isinstance(code, bool):
+        logger.warning("repo %s fetch failed (HTTP %s); using defaults", what, code)
+        return
+    logger.warning(
+        "repo %s fetch failed (%s); using defaults", what, type(exc).__name__
+    )
+
+
 CONFIG_PATH = ".pascal/review.toml"
 RULES_DIR = ".pascal/rules"
 AUTO_RULE_FILES = ("AGENTS.md", "CLAUDE.md", ".cursorrules")
@@ -93,7 +116,9 @@ class Rule:
         # os.path.normcase, and non-string source/text or an off-set
         # severity flow unchecked into the prompt payload.
         if not isinstance(self.source, str):
-            raise TypeError(f"Rule.source must be str, got {type(self.source).__name__}")
+            raise TypeError(
+                f"Rule.source must be str, got {type(self.source).__name__}"
+            )
         if not isinstance(self.text, str):
             raise TypeError(f"Rule.text must be str, got {type(self.text).__name__}")
         if isinstance(self.paths, str):
@@ -124,9 +149,11 @@ class Rule:
         # fnmatch's OS-case folding is preserved (#749 review).
         if self.paths:
             normcased = [os.path.normcase(g) for g in self.paths]
-            combined = "(?:" + "|".join(
-                fnmatch.translate(g).removesuffix("\\Z") for g in normcased
-            ) + ")\\Z"
+            combined = (
+                "(?:"
+                + "|".join(fnmatch.translate(g).removesuffix("\\Z") for g in normcased)
+                + ")\\Z"
+            )
             object.__setattr__(self, "_matcher", re.compile(combined))
             runs = [_glob_literal_runs(g) for g in normcased]
             object.__setattr__(
@@ -150,9 +177,7 @@ class Rule:
             self._required_prefix
         ):
             return False
-        if self._required_suffix and not normcased_path.endswith(
-            self._required_suffix
-        ):
+        if self._required_suffix and not normcased_path.endswith(self._required_suffix):
             return False
         return self._matcher.match(normcased_path) is not None
 
@@ -184,7 +209,7 @@ def parse_repo_config(text: str | None) -> RepoConfig:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
-        logger.debug("repo review.toml is not valid TOML; ignoring")
+        logger.warning("repo review.toml is not valid TOML; ignoring")
         return RepoConfig()
     if not isinstance(data, dict):
         return RepoConfig()
@@ -284,7 +309,11 @@ def _clean_context_files(value: object) -> tuple[str, ...]:
         stripped = raw.strip()
         if not stripped:
             continue
-        path = stripped[len("@file:"):].strip() if stripped.startswith("@file:") else stripped
+        path = (
+            stripped[len("@file:") :].strip()
+            if stripped.startswith("@file:")
+            else stripped
+        )
         if (
             not path
             or path.startswith("/")
@@ -332,7 +361,7 @@ def parse_rule_file(source: str, text: str) -> Rule:
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
         if end is not None:
             fm = lines[1:end]
-            body = "\n".join(lines[end + 1:])
+            body = "\n".join(lines[end + 1 :])
             current_key: str | None = None
             collected: list[str] = []
             for line in fm:
@@ -539,16 +568,19 @@ def fetch_repo_config(github, repo: str, ref: str | None, installation_id: int):
     missing/invalid ref or any fetch failure yields defaults.
     """
     if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
+        logger.debug("repo config skipped (invalid ref)")
         return RepoConfig()
     try:
         text = github.get_file_contents(repo, CONFIG_PATH, ref, installation_id)
-    except Exception:  # noqa: BLE001 — config is best-effort
-        logger.debug("repo config skipped")
+    except Exception as exc:  # noqa: BLE001 — config is best-effort
+        _log_fetch_failure("config", exc)
         return RepoConfig()
     return parse_repo_config(text if isinstance(text, str) and text else None)
 
 
-def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, config=None):
+def fetch_repo_rules(
+    github, repo: str, ref: str | None, installation_id: int, config=None
+):
     """Fetch (config, rules, contracts) at a pinned ref; best-effort.
 
     ``github`` is duck-typed like ``GitHubApp`` (``get_file_contents`` /
@@ -560,13 +592,14 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, c
     fetch_repo_config (#652) to avoid a second review.toml read.
     """
     if not isinstance(ref, str) or not _REF_RE.fullmatch(ref):
+        logger.debug("repo config/rules skipped (invalid ref)")
         return RepoConfig(), [], []
 
     def fetch(path: str) -> str | None:
         try:
             text = github.get_file_contents(repo, path, ref, installation_id)
-        except Exception:  # noqa: BLE001 — config/rules are best-effort
-            logger.debug("repo file %s skipped", path)
+        except Exception as exc:  # noqa: BLE001 — config/rules are best-effort
+            _log_fetch_failure(f"file {path}", exc)
             return None
         return text if isinstance(text, str) and text else None
 
@@ -595,8 +628,8 @@ def fetch_repo_rules(github, repo: str, ref: str | None, installation_id: int, c
         rule_names = sorted(
             n for n in names if isinstance(n, str) and n.endswith(".md")
         )[:_MAX_RULE_FILES]
-    except Exception:  # noqa: BLE001 — no rules dir is the common case
-        logger.debug("repo rules directory skipped")
+    except Exception as exc:  # noqa: BLE001 — no rules dir is the common case
+        _log_fetch_failure("rules directory", exc)
         rule_names = []
     for name in rule_names:
         add(f"{RULES_DIR}/{name}", fetch(f"{RULES_DIR}/{name}"))

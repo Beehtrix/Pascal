@@ -132,7 +132,9 @@ class ReviewBudget:
         try:
             amount = Decimal(str(maximum_charge))
         except (InvalidOperation, TypeError, ValueError) as exc:
-            raise ValueError("maximum_charge must be a finite non-negative amount") from exc
+            raise ValueError(
+                "maximum_charge must be a finite non-negative amount"
+            ) from exc
         if not amount.is_finite() or amount < 0:
             raise ValueError("maximum_charge must be a finite non-negative amount")
         if self.max_rpc_cost_usd is not None and amount > self.max_rpc_cost_usd:
@@ -162,9 +164,10 @@ class ReviewBudget:
                 self.job_id, attempt_id, actual_charge, details=details
             )
         except Exception as exc:
-            if (
-                type(exc).__name__ == "BudgetExceeded"
-                and "exceeded the reserved maximum" in str(exc)
+            if type(
+                exc
+            ).__name__ == "BudgetExceeded" and "exceeded the reserved maximum" in str(
+                exc
             ):
                 raise SpendBreachError(str(exc)) from exc
             raise
@@ -200,6 +203,13 @@ class ReviewBudget:
                     "review exceeded its reserved maximum", recoverable=False
                 )
             if attempt["state"] == "settled":
+                # #1838: an aged orphaned reservation settled at its
+                # bound by job resurrection is accounted money, never
+                # a reusable answer — and must not poison recovery
+                # for the resurrected incarnation forever. Only the
+                # resurrection settlement writes this marker.
+                if details.get("resurrection_superseded") is True:
+                    continue
                 content = details.get("response_content")
                 if details.get("attestation_valid") is True and isinstance(
                     content, str

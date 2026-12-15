@@ -162,9 +162,7 @@ def filter_added_line_comments(
                 # assignment kept only the last entry's hunks, so a
                 # finding on an earlier entry's added line was
                 # rejected line_not_added.
-                added_by_path.setdefault(path, set()).update(
-                    changed_right_lines(patch)
-                )
+                added_by_path.setdefault(path, set()).update(changed_right_lines(patch))
 
     valid = []
     rejected = []
@@ -369,11 +367,8 @@ def filter_expert_agreement(
             experts.update(by_title.get((c.path, t), ()))
         return experts
 
-    result = [
-        c for c in attributed if len(agreeing_experts(c)) >= min_experts
-    ]
+    result = [c for c in attributed if len(agreeing_experts(c)) >= min_experts]
     # Also keep comments without expert_origin (single-expert fallback)
     result.extend(c for c in comments if not c.expert_origin)
     # Dedupe result
     return dedupe(result)
-

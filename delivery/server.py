@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hmac
 import json
 import logging
@@ -71,7 +72,8 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
         ):
             logger.warning(
                 "request handler ended early for %s (%s)",
-                client_address, exc_type.__name__,
+                client_address,
+                exc_type.__name__,
             )
             return
         super().handle_error(request, client_address)
@@ -90,7 +92,9 @@ class _DeliveryHTTPServerV6(_DeliveryHTTPServer):
     address_family = socket.AF_INET6
 
 
-def _resolve_bind_address(host: str, port: int) -> tuple[type[_DeliveryHTTPServer], tuple]:
+def _resolve_bind_address(
+    host: str, port: int
+) -> tuple[type[_DeliveryHTTPServer], tuple]:
     """Resolve ``host`` to (server class, bind address) by family (#1333).
 
     ``getaddrinfo`` with ``SOCK_STREAM`` picks the family the host
@@ -153,37 +157,41 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     ):
         raise ValueError("model must be a single token without whitespace or quotes")
     path = Path(env_path)
-    raw_pieces = (
-        path.read_bytes().decode("utf-8").splitlines(keepends=True)
-        if path.exists()
-        else []
-    )
+    # Split ONLY on "\n" (#1873, #1814): the loader splits on "\n"
+    # alone, so exotic separators (\x0b/\x0c/\x85/U+2028...) are
+    # value content here too. A trailing "\r" is part of a CRLF
+    # terminator, preserved byte-for-byte.
+    raw_text = path.read_bytes().decode("utf-8") if path.exists() else ""
+    raw_pieces: list[str] = []
+    if raw_text:
+        parts = raw_text.split("\n")
+        raw_pieces = [part + "\n" for part in parts[:-1]]
+        if parts[-1]:
+            raw_pieces.append(parts[-1])
     out: list[str] = []
     replaced = False
     last_terminator = "\n"
     for piece in raw_pieces:
         if piece.endswith("\r\n"):
             content, terminator = piece[:-2], "\r\n"
-        elif piece and piece[-1] in "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029":
-            content, terminator = piece[:-1], piece[-1]
+        elif piece.endswith("\n"):
+            content, terminator = piece[:-1], "\n"
         else:
             content, terminator = piece, ""
         if terminator:
             last_terminator = terminator
         stripped = content.strip()
         if stripped.startswith("export "):
-            stripped = stripped[len("export "):].lstrip()
+            stripped = stripped[len("export ") :].lstrip()
         if stripped.startswith("REVIEW_MODEL="):
             out.append(f"REVIEW_MODEL={model}{terminator}")
             replaced = True
         else:
             out.append(piece)
     if not replaced:
-        if out and not out[-1].endswith(
-            ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
-        ):
+        if out and not out[-1].endswith("\n"):
             out[-1] += last_terminator
-        out.append(f"REVIEW_MODEL={model}{last_terminator}" if out[:-1] or raw_pieces else f"REVIEW_MODEL={model}\n")
+        out.append(f"REVIEW_MODEL={model}{last_terminator}")
     path.parent.mkdir(parents=True, exist_ok=True)
     # mkstemp creates 0600; preserve the existing file's mode so other
     # principals that read .env (e.g. the worker) keep working (#76 review).
@@ -222,12 +230,14 @@ def _dashboard_status(store: DeliveryStore, settings) -> dict:
     routes = []
     if settings is not None:
         for route in settings.routes:
-            routes.append({
-                "provider": route.provider,
-                "base_url": route.base_url,
-                "models": list(route.models),
-                "allowed_providers": list(route.allowed_providers),
-            })
+            routes.append(
+                {
+                    "provider": route.provider,
+                    "base_url": route.base_url,
+                    "models": list(route.models),
+                    "allowed_providers": list(route.allowed_providers),
+                }
+            )
     # "recent" stays as an empty list for payload-shape compatibility
     # (#1043): the dashboard renders History solely from /api/history,
     # and computing recent_jobs(limit=10) here ran the full scan+parse
@@ -553,9 +563,7 @@ def create_server(
                 # The dashboard asks operators to type the webhook secret:
                 # never frameable or sniffable (#387).
                 self.send_header("X-Frame-Options", "DENY")
-                self.send_header(
-                    "Content-Security-Policy", "frame-ancestors 'none'"
-                )
+                self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -644,9 +652,7 @@ def create_server(
             if settings is None:
                 self._send(503, {"status": "settings_unavailable"})
                 return
-            known_models = {
-                m for route in settings.routes for m in route.models
-            }
+            known_models = {m for route in settings.routes for m in route.models}
             if not isinstance(model, str) or model not in known_models:
                 self._send(400, {"status": "unknown_model"})
                 return
@@ -657,9 +663,7 @@ def create_server(
                 logger.exception("backup model env write failed")
                 self._send(500, {"status": "env_write_failed"})
                 return
-            self._send(
-                200, {"status": "ok", "model": model, "restart_required": True}
-            )
+            self._send(200, {"status": "ok", "model": model, "restart_required": True})
 
         def do_POST(self) -> None:
             if self.path == "/api/backup-model":
@@ -753,7 +757,13 @@ def create_server(
     return server_cls(bind_address, Handler)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    # --help prints usage (exit 0); any other flag is a usage error
+    # (exit 2) — configuration is via environment/.env only (#1857).
+    parser = argparse.ArgumentParser(
+        description=__doc__ + " Configuration is via environment/.env only."
+    )
+    parser.parse_args([] if argv is None else argv)
     load_dotenv()
     configure_logging(log_to=log_file("server"))
     secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
@@ -777,15 +787,17 @@ def main() -> int:
         dashboard_settings = None
     try:
         server = create_server(
-            store=store, secret=secret, host=host, port=port,
-            settings=dashboard_settings, platform=platform,
+            store=store,
+            secret=secret,
+            host=host,
+            port=port,
+            settings=dashboard_settings,
+            platform=platform,
         )
     except OSError as exc:
         # Occupied port / unresolvable host (#1622): clean one-line
         # exit naming the bind target, not a raw socket traceback.
-        raise SystemExit(
-            f"cannot bind webhook server at {host}:{port}: {exc}"
-        ) from exc
+        raise SystemExit(f"cannot bind webhook server at {host}:{port}: {exc}") from exc
     logger.info("webhook server listening at http://%s:%s%s", host, port, WEBHOOK_PATH)
     try:
         server.serve_forever()
@@ -797,4 +809,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

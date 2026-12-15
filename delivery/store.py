@@ -33,6 +33,13 @@ DEFAULT_MAX_ATTEMPTS = 5
 # 60s is ~12 missed ticks — a detectable stall without false positives
 # on a live-but-idle worker (#568).
 WORKER_HEARTBEAT_STALE_AFTER_S = 60.0
+# A reserved spend attempt older than this at job resurrection (#1838)
+# is settled at its reservation bound instead of blocking the
+# resurrected job forever: every provider send is hard-timeout-bounded
+# far below this, so an identity-less reservation this old cannot
+# still be in flight — but it may have been billed, so the bound
+# stays charged against the job's cap.
+RESURRECTION_ORPHAN_MIN_AGE_S = 3600.0
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -54,10 +61,11 @@ def _to_float(value) -> float:
 
 def _is_finite(value) -> bool:
     """math.isfinite that returns False instead of raising
-    OverflowError on huge ints (#608)."""
+    OverflowError on huge ints (#608) or TypeError on non-numeric
+    stored values (#1871: TEXT/BLOB created_at rows)."""
     try:
         return math.isfinite(value)
-    except OverflowError:
+    except (OverflowError, TypeError):
         return False
 
 
@@ -74,6 +82,7 @@ def _json_number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return value if _is_finite(value) else None
+
 
 def _loads_spend_details(raw) -> dict:
     """Tolerant parse of persisted spend_attempts.details_json (#1042).
@@ -111,6 +120,7 @@ def _loads_result_json(raw):
     except (TypeError, ValueError, RecursionError):
         return None
 
+
 def _dumps_json(obj) -> str:
     """Canonical JSON for persisted rows (#856).
 
@@ -125,9 +135,7 @@ def _dumps_json(obj) -> str:
     in __cause__ for debugging.
     """
     try:
-        return json.dumps(
-            obj, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, RecursionError) as exc:
         raise ValueError("value is not JSON serializable") from exc
     except ValueError as exc:
@@ -227,6 +235,8 @@ def _normalize_detail_keys(details: dict) -> dict:
         # could map it; surface the documented ValueError instead
         # of leaking the raw RecursionError (#856 review).
         raise ValueError("value is not JSON serializable") from exc
+
+
 # SQLite INTEGER is signed 64-bit; larger ints raise OverflowError
 # at bind time instead of the documented ValueError (#855).
 _SQLITE_INT64_MAX = 2**63 - 1
@@ -605,7 +615,8 @@ class DeliveryStore:
                         "ALTER TABLE pascal_commands ADD COLUMN claim_token TEXT"
                     )
                 feedback_columns = {
-                    row[1] for row in conn.execute("PRAGMA table_info(comment_feedback)")
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(comment_feedback)")
                 }
                 for column, ddl in (
                     ("finding_key", "TEXT NOT NULL DEFAULT ''"),
@@ -664,8 +675,9 @@ class DeliveryStore:
                     # (seq, name, unique, origin, partial)
                     if not _idx[2]:
                         continue
-                    _cols = [r[2] for r in conn.execute(
-                        f"PRAGMA index_info({_idx[1]!r})")]
+                    _cols = [
+                        r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
+                    ]
                     # index_info row: (seqno, cid, name); expression
                     # indexes yield name=None and never match _four.
                     if _cols == _four:
@@ -675,21 +687,24 @@ class DeliveryStore:
                     needs_rebuild = bool(
                         re.search(
                             r"UNIQUE\s*\(\s*repo,\s*number,\s*head_sha,\s*prompt_version\s*\)",
-                            table_sql, re.IGNORECASE,
+                            table_sql,
+                            re.IGNORECASE,
                         )
                     )
                 needs_pass_mode = "pass_mode" not in job_columns
+
                 # #969 convergence gate: after the pre-#89 migration a
                 # redundant uq_review_jobs_unique could persist forever
                 # beside the 5-col table constraint (fresh schema has
                 # no such standalone index). Detect table-constraint
                 # + standalone-duplicate and drop the duplicate here.
                 def _index_cols(name):
-                    return [r[2] for r in conn.execute(
-                        f"PRAGMA index_info({name!r})")]
+                    return [r[2] for r in conn.execute(f"PRAGMA index_info({name!r})")]
+
                 _five = ["repo", "number", "head_sha", "prompt_version", "pass_mode"]
                 _has_uq_dup = any(
-                    row[1] == "uq_review_jobs_unique" and row[3] == "c"
+                    row[1] == "uq_review_jobs_unique"
+                    and row[3] == "c"
                     and _index_cols(row[1]) == _five
                     for row in conn.execute("PRAGMA index_list(review_jobs)")
                 )
@@ -710,7 +725,12 @@ class DeliveryStore:
                 needs_unique_restore = (
                     "pass_mode" in job_columns and not _has_five_col_unique
                 )
-                if needs_pass_mode or needs_rebuild or needs_converge or needs_unique_restore:
+                if (
+                    needs_pass_mode
+                    or needs_rebuild
+                    or needs_converge
+                    or needs_unique_restore
+                ):
                     # Snapshot FK violations before migrating (#702):
                     # the post-rebuild check below must only fail on
                     # orphans the rebuild itself introduces, not on
@@ -718,8 +738,7 @@ class DeliveryStore:
                     # init forever. Inside the guard so already-
                     # migrated DBs pay no whole-DB scan per init.
                     fk_before = {
-                        tuple(row)
-                        for row in conn.execute("PRAGMA foreign_key_check")
+                        tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
                     }
                     if needs_converge:
                         conn.execute("DROP INDEX IF EXISTS uq_review_jobs_unique")
@@ -743,11 +762,21 @@ class DeliveryStore:
                         # explicitly instead of wedging every init with
                         # "table review_jobs_new has no column named ...".
                         new_columns = [
-                            "job_id", "repo", "number", "head_sha",
-                            "installation_id", "prompt_version", "pass_mode",
-                            "state", "created_at", "updated_at",
-                            "attempt_count", "lease_owner", "lease_token",
-                            "lease_until", "allow_draft",
+                            "job_id",
+                            "repo",
+                            "number",
+                            "head_sha",
+                            "installation_id",
+                            "prompt_version",
+                            "pass_mode",
+                            "state",
+                            "created_at",
+                            "updated_at",
+                            "attempt_count",
+                            "lease_owner",
+                            "lease_token",
+                            "lease_until",
+                            "allow_draft",
                         ]
                         columns = [
                             row[1]
@@ -776,11 +805,21 @@ class DeliveryStore:
                                 )
                             ]
                             if stale_columns != [
-                                "job_id", "repo", "number", "head_sha",
-                                "installation_id", "prompt_version", "pass_mode",
-                                "state", "created_at", "updated_at",
-                                "attempt_count", "lease_owner", "lease_token",
-                                "lease_until", "allow_draft",
+                                "job_id",
+                                "repo",
+                                "number",
+                                "head_sha",
+                                "installation_id",
+                                "prompt_version",
+                                "pass_mode",
+                                "state",
+                                "created_at",
+                                "updated_at",
+                                "attempt_count",
+                                "lease_owner",
+                                "lease_token",
+                                "lease_until",
+                                "allow_draft",
                             ]:
                                 logger.warning(
                                     "dropping stale review_jobs_new with "
@@ -816,7 +855,9 @@ class DeliveryStore:
                             f"SELECT {column_list} FROM review_jobs"
                         )
                         conn.execute("DROP TABLE review_jobs")
-                        conn.execute("ALTER TABLE review_jobs_new RENAME TO review_jobs")
+                        conn.execute(
+                            "ALTER TABLE review_jobs_new RENAME TO review_jobs"
+                        )
                         for index_sql in indexes:
                             # #969: review_jobs_new already carries
                             # the 5-col table UNIQUE; replaying a
@@ -835,12 +876,13 @@ class DeliveryStore:
                             "ON review_jobs(repo, number, head_sha, prompt_version, pass_mode)"
                         )
                     fk_after = {
-                        tuple(row)
-                        for row in conn.execute("PRAGMA foreign_key_check")
+                        tuple(row) for row in conn.execute("PRAGMA foreign_key_check")
                     }
                     introduced = fk_after - fk_before
                     if introduced:
-                        raise RuntimeError("foreign key check failed after review_jobs migration")
+                        raise RuntimeError(
+                            "foreign key check failed after review_jobs migration"
+                        )
                     if fk_before:
                         logger.warning(
                             "%d pre-existing foreign key violation(s) "
@@ -870,7 +912,7 @@ class DeliveryStore:
     def _ensure_writable(self):
         if self.read_only:
             raise ValueError("store is read-only")
-            
+
     @staticmethod
     def _validate(
         delivery_id: str,
@@ -932,8 +974,15 @@ class DeliveryStore:
         pass_mode: str = "single",
         allow_draft: bool = False,
         received_at: float | None = None,
+        explicit_retry: bool = False,
     ) -> EnqueueResult:
-        """Persist a webhook delivery and one job per PR head/prompt version."""
+        """Persist a webhook delivery and one job per PR head/prompt version.
+
+        ``explicit_retry`` (an explicit ``@pascal review`` command, never
+        a webhook or the reconcile sweep) additionally resurrects a
+        ``blocked`` job that has no stored result — see the dedupe
+        branch (#189).
+        """
         self._ensure_writable()
         if pass_mode not in KNOWN_PASS_MODES:
             raise ValueError(
@@ -942,6 +991,8 @@ class DeliveryStore:
             )
         if not isinstance(allow_draft, bool):
             raise ValueError("allow_draft must be a bool")
+        if not isinstance(explicit_retry, bool):
+            raise ValueError("explicit_retry must be a bool")
         self._validate(
             delivery_id,
             payload_sha256,
@@ -1010,20 +1061,112 @@ class DeliveryStore:
                     # on a draft whose head already has a queued
                     # webhook job must upgrade that job's tag, else
                     # _current_pr drops it as stale. A draft-blocked
-                    # job (blocked before any result) is requeued;
-                    # terminal/posted jobs stay untouched.
+                    # job (blocked before any result) is requeued by
+                    # the resurrection below; terminal/posted jobs
+                    # stay untouched.
                     conn.execute(
                         "UPDATE review_jobs SET allow_draft = 1, updated_at = ? "
                         "WHERE job_id = ?",
                         (now, job_id),
                     )
-                    if row[2] == "blocked":
+                # #189: a dead-lettered job (failed, attempts exhausted,
+                # no stored result) resurrects on any NEW delivery_id
+                # — this branch is unreachable for exact replays, which
+                # return above — reset to queued with a fresh attempt
+                # budget instead of leaving the head permanently
+                # unreviewable (live #1778: pre-#1796 adapter errors
+                # dead-lettered the head, after which reconcile and
+                # @pascal review deduped onto the failed row forever).
+                # A blocked job with no result (a deterministic
+                # pre-result refusal: withheld diff, unpriceable
+                # route) resurrects only on an explicit command
+                # (explicit_retry / the #1747 allow_draft opt-in) —
+                # webhook redeliveries and the sweep must not loop it.
+                # Jobs with a stored result stay untouched: results
+                # are immutable and _resume would only re-block them
+                # (#1798). The attempt_count reset also covers the
+                # #1747 draft requeue, which used to re-dead-letter
+                # at once with the count still at the cap (#1798).
+                has_result = (
+                    conn.execute(
+                        "SELECT 1 FROM review_results WHERE job_id = ?",
+                        (job_id,),
+                    ).fetchone()
+                    is not None
+                )
+                if not has_result and (
+                    row[2] == "failed"
+                    or (row[2] == "blocked" and (explicit_retry or allow_draft))
+                ):
+                    conn.execute(
+                        "UPDATE review_jobs SET state = 'queued', "
+                        "attempt_count = 0, lease_owner = NULL, "
+                        "lease_token = NULL, lease_until = NULL, "
+                        "updated_at = ? WHERE job_id = ?",
+                        (now, job_id),
+                    )
+                    # #1838: an orphaned reserved attempt (worker died
+                    # between the reservation and the response journal)
+                    # would re-block the resurrected job at its first
+                    # send — reserve_attempt refuses while a reserved
+                    # row stands and cached_response refuses on one
+                    # too. One far older than any provider send can
+                    # take, with no journalled response identity for
+                    # crash recovery to settle, is settled here at its
+                    # reservation bound: the money stays charged, the
+                    # request fingerprint is superseded (kept for
+                    # audit) so the fresh incarnation re-sends under a
+                    # new attempt, and resurrection_superseded lets
+                    # cached_response skip this accounted-but-unusable
+                    # row. Fresh reservations and journalled ones
+                    # (recoverable via _recover_budgeted_response)
+                    # stay untouched.
+                    orphans = conn.execute(
+                        "SELECT attempt_id, reserved_usd, details_json, "
+                        "created_at FROM spend_attempts "
+                        "WHERE job_id = ? AND state = 'reserved'",
+                        (job_id,),
+                    ).fetchall()
+                    for attempt_id, reserved_usd, details_json, created_at in orphans:
+                        # #1871: a corrupt created_at (TEXT/BLOB) cannot
+                        # prove the reservation is fresh, so treat it as
+                        # aged and settle at the bound rather than raising
+                        # TypeError out of enqueue_review and wedging the
+                        # head unresurrectable.
+                        if _is_finite(created_at) and (
+                            now - created_at < RESURRECTION_ORPHAN_MIN_AGE_S
+                        ):
+                            continue
+                        details = _loads_spend_details(details_json)
+                        if details.get("generation_id") and isinstance(
+                            details.get("response_content"), str
+                        ):
+                            continue
+                        settled_details = dict(details)
+                        fingerprint = settled_details.pop("request_fingerprint", None)
+                        if fingerprint is not None:
+                            settled_details["superseded_request_fingerprint"] = (
+                                fingerprint
+                            )
+                        settled_details.update(
+                            {
+                                "attestation_valid": False,
+                                "cost_basis": "reservation_bound_at_resurrection",
+                                "resurrection_superseded": True,
+                            }
+                        )
                         conn.execute(
-                            "UPDATE review_jobs SET state = 'queued', "
-                            "lease_owner = NULL, lease_token = NULL, "
-                            "lease_until = NULL, updated_at = ? "
-                            "WHERE job_id = ?",
-                            (now, job_id),
+                            "UPDATE spend_attempts SET actual_usd = ?, "
+                            "state = 'settled', details_json = ?, settled_at = ? "
+                            "WHERE job_id = ? AND attempt_id = ? "
+                            "AND state = 'reserved'",
+                            (
+                                reserved_usd,
+                                json.dumps(settled_details, sort_keys=True),
+                                now,
+                                job_id,
+                                attempt_id,
+                            ),
                         )
             conn.execute(
                 "INSERT INTO webhook_deliveries VALUES (?, ?, ?, ?)",
@@ -1243,7 +1386,9 @@ class DeliveryStore:
     def register_spend_cap(self, cap_id: str, limit_usd) -> bool:
         """Register one immutable shared spend ceiling for multiple reviews."""
         if not isinstance(cap_id, str) or not cap_id.strip() or len(cap_id) > 128:
-            raise ValueError("spend cap id must be a non-empty string of at most 128 chars")
+            raise ValueError(
+                "spend cap id must be a non-empty string of at most 128 chars"
+            )
         limit = _money(limit_usd)
         conn = self._connect()
         try:
@@ -1296,13 +1441,17 @@ class DeliveryStore:
                 "benchmark experiment id must be a non-empty string of at most 128 chars"
             )
         if not isinstance(scope_sha256, str) or not _DIGEST_RE.fullmatch(scope_sha256):
-            raise ValueError("benchmark scope_sha256 must be a lowercase SHA-256 hex digest")
+            raise ValueError(
+                "benchmark scope_sha256 must be a lowercase SHA-256 hex digest"
+            )
         if spend_cap_id is not None and (
             not isinstance(spend_cap_id, str)
             or not spend_cap_id.strip()
             or len(spend_cap_id) > 128
         ):
-            raise ValueError("spend cap id must be a non-empty string of at most 128 chars")
+            raise ValueError(
+                "spend cap id must be a non-empty string of at most 128 chars"
+            )
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -1360,7 +1509,9 @@ class DeliveryStore:
     def close_spend_cap(self, cap_id: str) -> bool:
         """Stop new reservations under a shared cap without releasing anything."""
         if not isinstance(cap_id, str) or not cap_id.strip() or len(cap_id) > 128:
-            raise ValueError("spend cap id must be a non-empty string of at most 128 chars")
+            raise ValueError(
+                "spend cap id must be a non-empty string of at most 128 chars"
+            )
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -1404,7 +1555,9 @@ class DeliveryStore:
             or not spend_cap_id.strip()
             or len(spend_cap_id) > 128
         ):
-            raise ValueError("spend cap id must be a non-empty string of at most 128 chars")
+            raise ValueError(
+                "spend cap id must be a non-empty string of at most 128 chars"
+            )
         if benchmark_experiment_id is not None and (
             not isinstance(benchmark_experiment_id, str)
             or not benchmark_experiment_id.strip()
@@ -1644,9 +1797,7 @@ class DeliveryStore:
                     raise BudgetExceeded("shared spend cap has a settled overrun")
                 cap_used = sum(
                     (
-                        _finite_money_text(
-                            reserved if state == "reserved" else actual
-                        )
+                        _finite_money_text(reserved if state == "reserved" else actual)
                         for state, reserved, actual in cap_rows
                         if state in {"reserved", "settled"}
                     ),
@@ -2325,12 +2476,23 @@ class DeliveryStore:
                 "WHERE source_comment_id IS NOT NULL AND source_kind IS NOT NULL "
                 "DO NOTHING",
                 (
-                    command_id, repo, number, installation_id, command, argument,
-                    actor, source_comment_id, source_kind, time.time(),
+                    command_id,
+                    repo,
+                    number,
+                    installation_id,
+                    command,
+                    argument,
+                    actor,
+                    source_comment_id,
+                    source_kind,
+                    time.time(),
                 ),
             )
-            if cursor.rowcount == 0 and source_comment_id is not None \
-                    and source_kind is not None:
+            if (
+                cursor.rowcount == 0
+                and source_comment_id is not None
+                and source_kind is not None
+            ):
                 # Redelivered comment webhook (same kind + id namespace):
                 # return the original command so the worker executes it
                 # exactly once (#346).
@@ -2348,7 +2510,9 @@ class DeliveryStore:
     # lease, mirroring the review-job lease in claim_next.
     _COMMAND_LEASE_S = 300.0
 
-    def pending_commands(self, *, limit: int = 5, now: float | None = None) -> list[dict]:
+    def pending_commands(
+        self, *, limit: int = 5, now: float | None = None
+    ) -> list[dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("command limit must be a positive integer")
         current = time.time() if now is None else _to_float(now)
@@ -2362,8 +2526,16 @@ class DeliveryStore:
                 (current - self._COMMAND_LEASE_S, limit),
             ).fetchall()
         keys = (
-            "command_id", "repo", "number", "installation_id", "command",
-            "argument", "actor", "source_comment_id", "source_kind", "created_at",
+            "command_id",
+            "repo",
+            "number",
+            "installation_id",
+            "command",
+            "argument",
+            "actor",
+            "source_comment_id",
+            "source_kind",
+            "created_at",
         )
         return [dict(zip(keys, row)) for row in rows]
 
@@ -2382,7 +2554,9 @@ class DeliveryStore:
                 "WHERE command_id = ? AND processed_at IS NULL "
                 "AND (claimed_at IS NULL OR claimed_at <= ?)",
                 (
-                    current, claim_token, command_id,
+                    current,
+                    claim_token,
+                    command_id,
                     current - self._COMMAND_LEASE_S,
                 ),
             )
@@ -2430,7 +2604,11 @@ class DeliveryStore:
             return cursor.rowcount > 0
 
     def mark_command_processed(
-        self, command_id: str, *, claim_token: str | None = None, now: float | None = None
+        self,
+        command_id: str,
+        *,
+        claim_token: str | None = None,
+        now: float | None = None,
     ) -> bool:
         if not isinstance(command_id, str) or (
             claim_token is not None and not isinstance(claim_token, str)
@@ -2443,7 +2621,9 @@ class DeliveryStore:
                 "AND (? IS NULL OR claim_token = ?)",
                 (
                     time.time() if now is None else _to_float(now),
-                    command_id, claim_token, claim_token,
+                    command_id,
+                    claim_token,
+                    claim_token,
                 ),
             )
             conn.commit()
@@ -2624,7 +2804,9 @@ class DeliveryStore:
         and would shadow the last review that actually posted.
         """
         self._validate_command(repo, number)
-        if not isinstance(exclude_head_sha, str) or not _SHA_RE.fullmatch(exclude_head_sha):
+        if not isinstance(exclude_head_sha, str) or not _SHA_RE.fullmatch(
+            exclude_head_sha
+        ):
             raise ValueError("exclude_head_sha must be a 40- or 64-character hex SHA")
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -2697,9 +2879,15 @@ class DeliveryStore:
                 "path = excluded.path, "
                 "finding_title = excluded.finding_title",
                 (
-                    repo, number, comment_id, sentiment, reaction_count,
+                    repo,
+                    number,
+                    comment_id,
+                    sentiment,
+                    reaction_count,
                     time.time() if now is None else _to_float(now),
-                    finding_key, path, finding_title,
+                    finding_key,
+                    path,
+                    finding_title,
                 ),
             )
             conn.commit()
@@ -2748,24 +2936,46 @@ class DeliveryStore:
             ).fetchall()
         repos: dict[str, dict] = {}
         daily: dict[str, dict] = {}
-        findings_by_severity = {"blocker": 0, "major": 0, "minor": 0, "nit": 0, "unknown": 0}
+        findings_by_severity = {
+            "blocker": 0,
+            "major": 0,
+            "minor": 0,
+            "nit": 0,
+            "unknown": 0,
+        }
 
         jobs_by_state: dict[str, int] = {}
         for repo_name, job_state, created_at, result_state, result_json in job_rows:
             jobs_by_state[job_state] = jobs_by_state.get(job_state, 0) + 1
-            repo_entry = repos.setdefault(repo_name, {
-                "repo": repo_name, "jobs": 0, "completed": 0, "posted_reviews": 0,
-                "findings_total": 0,
-                "findings_by_severity": {"blocker": 0, "major": 0, "minor": 0, "nit": 0, "unknown": 0},
-                "cost_usd": "0",
-            })
+            repo_entry = repos.setdefault(
+                repo_name,
+                {
+                    "repo": repo_name,
+                    "jobs": 0,
+                    "completed": 0,
+                    "posted_reviews": 0,
+                    "findings_total": 0,
+                    "findings_by_severity": {
+                        "blocker": 0,
+                        "major": 0,
+                        "minor": 0,
+                        "nit": 0,
+                        "unknown": 0,
+                    },
+                    "cost_usd": "0",
+                },
+            )
             repo_entry["jobs"] += 1
             if job_state == "complete":
                 repo_entry["completed"] += 1
             if result_state == "posted":
                 repo_entry["posted_reviews"] += 1
-            day = datetime.fromtimestamp(created_at, tz=timezone.utc).strftime("%Y-%m-%d")
-            day_entry = daily.setdefault(day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"})
+            day = datetime.fromtimestamp(created_at, tz=timezone.utc).strftime(
+                "%Y-%m-%d"
+            )
+            day_entry = daily.setdefault(
+                day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
+            )
             day_entry["jobs"] += 1
             if result_state == "posted" and result_json:
                 result = _loads_result_json(result_json)
@@ -2774,7 +2984,11 @@ class DeliveryStore:
                     for comment in comments:
                         if not isinstance(comment, dict):
                             continue
-                        body = comment.get("body") if isinstance(comment.get("body"), str) else ""
+                        body = (
+                            comment.get("body")
+                            if isinstance(comment.get("body"), str)
+                            else ""
+                        )
                         match = severity_re.match(body)
                         severity = match.group(1) if match else "unknown"
                         findings_by_severity[severity] += 1
@@ -2787,7 +3001,11 @@ class DeliveryStore:
             for repo_name, created_at, actual in cost_rows:
                 # Canonical settled amounts are _money_text output:
                 # finite, non-negative, plain decimal text (#992).
-                if not isinstance(actual, str) or actual != actual.strip() or "_" in actual:
+                if (
+                    not isinstance(actual, str)
+                    or actual != actual.strip()
+                    or "_" in actual
+                ):
                     continue
                 try:
                     amount = Decimal(actual)
@@ -2800,8 +3018,12 @@ class DeliveryStore:
                     repos[repo_name]["cost_usd"] = str(
                         Decimal(repos[repo_name]["cost_usd"]) + amount
                     )
-                day = datetime.fromtimestamp(created_at, tz=timezone.utc).strftime("%Y-%m-%d")
-                day_entry = daily.setdefault(day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"})
+                day = datetime.fromtimestamp(created_at, tz=timezone.utc).strftime(
+                    "%Y-%m-%d"
+                )
+                day_entry = daily.setdefault(
+                    day, {"day": day, "jobs": 0, "findings": 0, "cost_usd": "0"}
+                )
                 day_entry["cost_usd"] = str(Decimal(day_entry["cost_usd"]) + amount)
             cost_total_text = str(total_cost)
         return {
@@ -2883,19 +3105,36 @@ class DeliveryStore:
                     continue
                 normalized = " ".join(title.lower().split())
                 key = (repo_name, path, normalized)
-                cluster = clusters.setdefault(key, {
-                    "repo": repo_name, "path": path, "title": title,
-                    "occurrences": 0, "jobs": set(),
-                    "severities": {}, "last_seen": created_at,
-                    "last_line": comment.get("line") if isinstance(comment.get("line"), int) and not isinstance(comment.get("line"), bool) and comment.get("line", 0) > 0 else 0,
-                })
+                cluster = clusters.setdefault(
+                    key,
+                    {
+                        "repo": repo_name,
+                        "path": path,
+                        "title": title,
+                        "occurrences": 0,
+                        "jobs": set(),
+                        "severities": {},
+                        "last_seen": created_at,
+                        "last_line": comment.get("line")
+                        if isinstance(comment.get("line"), int)
+                        and not isinstance(comment.get("line"), bool)
+                        and comment.get("line", 0) > 0
+                        else 0,
+                    },
+                )
                 cluster["occurrences"] += 1
                 cluster["jobs"].add(job_id)
-                cluster["severities"][severity] = cluster["severities"].get(severity, 0) + 1
+                cluster["severities"][severity] = (
+                    cluster["severities"].get(severity, 0) + 1
+                )
                 if created_at >= cluster["last_seen"]:
                     cluster["last_seen"] = created_at
                     _line = comment.get("line")
-                    if isinstance(_line, int) and not isinstance(_line, bool) and _line > 0:
+                    if (
+                        isinstance(_line, int)
+                        and not isinstance(_line, bool)
+                        and _line > 0
+                    ):
                         cluster["last_line"] = _line
         ranked = []
         for cluster in clusters.values():
@@ -2905,16 +3144,18 @@ class DeliveryStore:
                 cluster["severities"].items(),
                 key=lambda item: (-item[1], severity_rank.get(item[0], 99)),
             )[0]
-            ranked.append({
-                "repo": cluster["repo"],
-                "path": cluster["path"],
-                "title": cluster["title"],
-                "severity": modal,
-                "occurrences": cluster["occurrences"],
-                "reviews": len(cluster["jobs"]),
-                "last_seen": cluster["last_seen"],
-                "last_line": cluster["last_line"],
-            })
+            ranked.append(
+                {
+                    "repo": cluster["repo"],
+                    "path": cluster["path"],
+                    "title": cluster["title"],
+                    "severity": modal,
+                    "occurrences": cluster["occurrences"],
+                    "reviews": len(cluster["jobs"]),
+                    "last_seen": cluster["last_seen"],
+                    "last_line": cluster["last_line"],
+                }
+            )
         ranked.sort(key=lambda c: (-c["occurrences"], c["repo"], c["path"], c["title"]))
         return ranked[:limit]
 
@@ -3026,18 +3267,24 @@ class DeliveryStore:
                         parsed if comments_limit is None else parsed[:comments_limit]
                     )
                     comments_count = total
-            jobs.append({
-                "job_id": row[0], "repo": row[1],
-                "number": _json_number(row[2]),
-                "head_sha": row[3], "state": row[4],
-                "prompt_version": row[5], "pass_mode": row[6],
-                "attempt_count": _json_number(row[7]),
-                "created_at": _json_number(row[8]),
-                "updated_at": _json_number(row[9]),
-                "comments_count": comments_count if row[10] else 0,
-                "comments": comments, "result_state": row[11],
-                "verify_failed": verify_failed,
-            })
+            jobs.append(
+                {
+                    "job_id": row[0],
+                    "repo": row[1],
+                    "number": _json_number(row[2]),
+                    "head_sha": row[3],
+                    "state": row[4],
+                    "prompt_version": row[5],
+                    "pass_mode": row[6],
+                    "attempt_count": _json_number(row[7]),
+                    "created_at": _json_number(row[8]),
+                    "updated_at": _json_number(row[9]),
+                    "comments_count": comments_count if row[10] else 0,
+                    "comments": comments,
+                    "result_state": row[11],
+                    "verify_failed": verify_failed,
+                }
+            )
         return jobs
 
     def feedback_memory(
@@ -3051,7 +3298,11 @@ class DeliveryStore:
         #18) never enter the prompt.
         """
         self._validate_command(repo)
-        if isinstance(min_total, bool) or not isinstance(min_total, int) or min_total <= 0:
+        if (
+            isinstance(min_total, bool)
+            or not isinstance(min_total, int)
+            or min_total <= 0
+        ):
             raise ValueError("min_total must be a positive integer")
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")

@@ -921,10 +921,13 @@ def test_reconcile_continues_past_malformed_results(tmp_path, monkeypatch):
     bad_key, good_key = "a" * 40, "b" * 40
     bad_claim = _claim_file(tmp_path, bad_key, "bad")
     good_claim = _claim_file(tmp_path, good_key, "good")
-    _install(monkeypatch, [
-        (200, {"data": {"status": "completed", "results": 123}}),
-        _completed(good_key, "good answer"),
-    ])
+    _install(
+        monkeypatch,
+        [
+            (200, {"data": {"status": "completed", "results": 123}}),
+            _completed(good_key, "good answer"),
+        ],
+    )
     assert batch.reconcile(OR, "k") == [good_key]
     assert bad_claim.exists()
     assert not good_claim.exists()
@@ -955,3 +958,20 @@ def test_invalid_batch_request_does_not_reserve_key(
     fake = _install(monkeypatch, [_submitted(), _completed(KEY)])
     assert batch.call(OR, "test-key", "m/x", KEY, BODY) == "batch-answer"
     assert [method for method, _, _ in fake.calls] == ["POST", "GET"]
+
+
+def test_main_rejects_args_before_reconciling_1857(monkeypatch, capsys):
+    """Regression #1857: --help prints usage (exit 0) and any other
+    flag is a usage error (exit 2), instead of running a reconcile."""
+
+    class _Boom:
+        @staticmethod
+        def from_env():
+            raise AssertionError("settings must not load for argv errors")
+
+    monkeypatch.setattr(batch, "Settings", _Boom)  # type: ignore[misc]
+    for argv, code in ((["--help"], 0), (["--bogus"], 2)):
+        with pytest.raises(SystemExit) as exc:
+            batch.main(argv)
+        assert exc.value.code == code, argv
+    assert "usage" in capsys.readouterr().out.lower()

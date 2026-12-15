@@ -1,0 +1,122 @@
+name: pascal-lgtm
+
+# Merge gate: this check passes only when Pascal approved the exact
+# current PR head. The branch ruleset on `main` requires the
+# `pascal-lgtm` context, so no PR can merge to `main` without a
+# Pascal LGTM on its current head + green `test` + up-to-date branch.
+#
+# `pull_request_target` runs the workflow file from the base branch
+# (trusted), not from the PR head — a fork author cannot weaken this
+# check by editing the workflow in their PR. The job never checks
+# out PR code; it only reads the review list via the API and posts a
+# status for the exact head SHA.
+#
+# Runs:
+# - on every push / PR update: posts failure until Pascal approves,
+#   so the gate is visibly red (and satisfied-check cannot go stale);
+# - on Pascal review submission: recomputes and posts the verdict.
+# A new push invalidates the approval: the new head has no
+# `pascal-lgtm` status until Pascal reviews it, and this workflow
+# posts failure for it immediately.
+#
+# The job itself must NOT mirror the verdict with exit 1: the job
+# name is also `pascal-lgtm`, so a failed job leaves a *failing
+# CheckRun of the required name* on the head forever. GitHub counts
+# every check-run of a required context, so one red run (posted
+# before Pascal approved) blocks merge even after a later run posts
+# a success status — that is why approved PRs stayed BLOCKED (#1458,
+# #1819). The posted StatusContext is the required context; the job
+# stays a neutral reporter and exits 0 after a successful POST.
+# Fetch/parse failures fail the job WITHOUT posting any verdict
+# (#1839): set -eu -o pipefail makes a failed gh-api fetch or a
+# crashed filter/verdict python exit the step, so no masquerading
+# FAILURE StatusContext is planted and the run stays visibly an
+# infrastructure failure (re-runnable) instead of a fake verdict.
+#
+# If a status POST fails, that is a gate failure: the step exits 1
+# instead of silently reporting success with no required status
+# (#1812). One exception: fork PRs. Never POST a status for a fork
+# head at all (#1855): the opened-run POST can succeed and plant a
+# FAILURE StatusContext, but the later review-run POST 403s, so the
+# stale failure can never be overwritten. For fork heads the job's
+# own CheckRun (also named `pascal-lgtm`, also GitHub Actions) is
+# the only signal, and the job result follows the verdict itself
+# (pass exits 0, fail exits 1).
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  statuses: write
+  pull-requests: read
+
+concurrency:
+  group: pascal-lgtm-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: pascal-lgtm
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require Pascal approval on the exact head SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu -o pipefail
+          API="https://api.github.com/repos/${REPO}"
+          REVIEWS=$(gh api --paginate --slurp "${API}/pulls/${PR_NUMBER}/reviews?per_page=100" \
+            | python3 -c 'import json,sys; pages=json.load(sys.stdin); allr=[r for pg in pages for r in (pg if isinstance(pg,list) else [pg])]; print(json.dumps([r for r in allr if (r.get("user") or {}).get("login")=="pascal-review[bot]"]))')
+          VERDICT=$(printf '%s' "$REVIEWS" | python3 -c '
+          import json, os, re, sys
+          reviews = json.load(sys.stdin)
+          head = os.environ["HEAD_SHA"]
+          pr = os.environ["PR_NUMBER"]
+          ok = False
+          decisive = [r for r in reviews if r.get("commit_id") == head and r.get("state") in ("APPROVED", "CHANGES_REQUESTED")]
+          if decisive and decisive[-1].get("state") == "APPROVED":
+              m = re.search(r"pascal:lgtm:[^\s#]+#(\d+):([0-9a-f]{40})", decisive[-1].get("body") or "")
+              ok = bool(m and m.group(1) == pr and m.group(2) == head)
+          print("pass" if ok else "fail")
+          ')
+          if [ "$VERDICT" = "pass" ]; then
+            STATE=success
+            DESC="Pascal approved ${HEAD_SHA}"
+          else
+            STATE=failure
+            DESC="No Pascal approval on ${HEAD_SHA} yet"
+          fi
+          echo "pascal-lgtm: ${STATE} — ${DESC}"
+          # Fork head (#1855): never POST a status. The opened-run
+          # POST can succeed on a fork head and plant a FAILURE
+          # StatusContext, but the review-run POST then 403s, leaving
+          # the stale failure un-overwritable next to the passing
+          # CheckRuns. The job's own CheckRun is the only fork
+          # signal, so the job result follows the verdict.
+          if [ "${HEAD_REPO}" != "${REPO}" ]; then
+            if [ "${STATE}" = "success" ]; then
+              exit 0
+            fi
+            exit 1
+          fi
+          # Same-repo head: post the verdict as the required
+          # StatusContext. A failed POST means the required status
+          # never landed, so fail loudly rather than
+          # green-with-no-status (#1812).
+          if gh api -X POST "${API}/statuses/${HEAD_SHA}" \
+            -f state="${STATE}" \
+            -f context="pascal-lgtm" \
+            -f description="${DESC}" \
+            -f target_url="https://github.com/${REPO}/pull/${PR_NUMBER}"; then
+            exit 0
+          fi
+          echo "pascal-lgtm: status POST failed for ${HEAD_SHA} (head repo: ${HEAD_REPO})" >&2
+          exit 1

@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import os
 import socket
 import threading
 
@@ -51,8 +52,12 @@ def _dashboard_settings():
         models=("model-a", "model-b"),
     )
     return Settings(
-        base_url=route.base_url, api_key="k", model="model-a",
-        min_confidence=0.7, allow_nits=False, routes=(route,),
+        base_url=route.base_url,
+        api_key="k",
+        model="model-a",
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
     )
 
 
@@ -97,15 +102,23 @@ def test_default_webhook_port_is_8765_everywhere(monkeypatch):
 def test_dashboard_status_and_history_require_secret_and_serialize(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = store.enqueue_review(
-        delivery_id="d1", payload_sha256="a" * 64, repo="owner/repo",
-        number=17, head_sha="a" * 40, installation_id=3, prompt_version="v15",
+        delivery_id="d1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v15",
     )
     store.save_review_result(
-        job.job_id, "marker-1",
-        {"comments": [
-            {"path": "src/a.py", "line": i, "body": f"finding {i}"}
-            for i in range(15)
-        ]},
+        job.job_id,
+        "marker-1",
+        {
+            "comments": [
+                {"path": "src/a.py", "line": i, "body": f"finding {i}"}
+                for i in range(15)
+            ]
+        },
         state="dry_run",
     )
     server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
@@ -155,16 +168,23 @@ def test_dashboard_backup_model_persists_to_env(tmp_path):
     env_path = tmp_path / ".env"
     env_path.write_text("OTHER=keep\nREVIEW_MODEL=model-a\n")
     server, _thread = _serve(
-        store, SECRET, settings=_dashboard_settings(), env_path=env_path,
+        store,
+        SECRET,
+        settings=_dashboard_settings(),
+        env_path=env_path,
     )
     try:
+
         def post(model, secret_header=SECRET):
             connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
             connection.request(
-                "POST", "/api/backup-model",
+                "POST",
+                "/api/backup-model",
                 json.dumps({"model": model}),
-                headers={"X-Pascal-Secret": secret_header,
-                         "Content-Type": "application/json"},
+                headers={
+                    "X-Pascal-Secret": secret_header,
+                    "Content-Type": "application/json",
+                },
             )
             response = connection.getresponse()
             body = response.read()
@@ -205,7 +225,10 @@ def test_dashboard_backup_model_rejects_truncated_body(tmp_path):
     env_path = tmp_path / ".env"
     env_path.write_text("REVIEW_MODEL=model-a\n")
     server, _thread = _serve(
-        store, SECRET, settings=_dashboard_settings(), env_path=env_path,
+        store,
+        SECRET,
+        settings=_dashboard_settings(),
+        env_path=env_path,
     )
     try:
         payload = json.dumps({"model": "model-b"}).encode()
@@ -271,13 +294,18 @@ def test_backup_model_stalled_truncated_body_gets_400_not_empty_reply(tmp_path):
     env_path = tmp_path / ".env"
     env_path.write_text("REVIEW_MODEL=model-a\n")
     server, _thread = _serve(
-        store, SECRET, settings=_dashboard_settings(), env_path=env_path,
+        store,
+        SECRET,
+        settings=_dashboard_settings(),
+        env_path=env_path,
     )
     try:
         _stalled_post(
-            server, "/api/backup-model", {"X-Pascal-Secret": SECRET},
-            declared=9999, sent=b'{"model": ',
-
+            server,
+            "/api/backup-model",
+            {"X-Pascal-Secret": SECRET},
+            declared=9999,
+            sent=b'{"model": ',
         )
         assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
     finally:
@@ -467,25 +495,72 @@ def test_status_surfaces_worker_liveness(tmp_path):
 
 
 def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
-    """Regression #755: _set_env_model promises every non-REVIEW_MODEL
-    line byte-for-byte, but read_text().splitlines() rewrites CRLF, lone
-    CR, VT, FF, FS, NEL, LS and PS terminators to \\n on write-back."""
+    """#755/#1873: _set_env_model splits only on "\n" like the #1814
+    loader, preserving LF/CRLF byte-for-byte. Exotic separators are
+    value content, not line boundaries, so a model written here is
+    the model load_dotenv reads back (round-trip below)."""
     from delivery.server import _set_env_model
 
-    separators = ["\n", "\r\n", "\r", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"]
-    for sep in separators:
+    for sep in ["\n", "\r\n"]:
         env_path = tmp_path / "env.bin"
-        env_path.write_bytes(
-            f"A=1{sep}REVIEW_MODEL=model-a{sep}".encode("utf-8")
-        )
+        env_path.write_bytes(f"A=1{sep}REVIEW_MODEL=model-a{sep}".encode("utf-8"))
         _set_env_model(env_path, "model-b")
-        assert env_path.read_bytes() == f"A=1{sep}REVIEW_MODEL=model-b{sep}".encode("utf-8"), repr(sep)
+        assert env_path.read_bytes() == f"A=1{sep}REVIEW_MODEL=model-b{sep}".encode(
+            "utf-8"
+        ), repr(sep)
     # Append path (no REVIEW_MODEL line): an unterminated last line gets
-    # the file's own terminator as the separator, not a hardcoded LF.
-    for sep in separators:
+    # the file's last terminator as the separator, not a hardcoded LF.
+    for sep in ["\n", "\r\n"]:
         env_path.write_bytes(f"A=1{sep}B=2".encode("utf-8"))
         _set_env_model(env_path, "model-b")
-        assert env_path.read_bytes() == f"A=1{sep}B=2{sep}REVIEW_MODEL=model-b{sep}".encode("utf-8"), repr(sep)
+        assert (
+            env_path.read_bytes()
+            == f"A=1{sep}B=2{sep}REVIEW_MODEL=model-b{sep}".encode("utf-8")
+        ), repr(sep)
+    # Unterminated last line defaults to LF.
+    env_path.write_bytes(b"A=1")
+    _set_env_model(env_path, "model-b")
+    assert env_path.read_bytes() == b"A=1\nREVIEW_MODEL=model-b\n"
+
+
+def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
+    """#1873: for every separator shape, the model _set_env_model
+    persists is the model load_dotenv reads back. Exotic separators
+    inside values stay value content (loader contract #1814).
+
+    load_dotenv writes os.environ directly (setdefault), so the
+    loaded keys are popped directly (never via monkeypatch.delenv
+    after a load, whose recorded undo would restore the loaded
+    value at teardown) and removed in a finally: leaking
+    REVIEW_MODEL would poison later tests that build Settings."""
+    from delivery.server import _set_env_model
+    from engine.config import load_dotenv
+
+    monkeypatch.delenv("REVIEW_MODEL", raising=False)
+    monkeypatch.delenv("OTHER", raising=False)
+    monkeypatch.delenv("B", raising=False)
+    try:
+        for sep in ["\n", "\r\n", "\u2028", "\x0c", "\x85"]:
+            os.environ.pop("REVIEW_MODEL", None)
+            env_path = tmp_path / "env.ini"
+            env_path.write_bytes(
+                f"OTHER=ok{sep}REVIEW_MODEL=old-model{sep}".encode("utf-8")
+            )
+            _set_env_model(env_path, "chosen-model")
+            load_dotenv(env_path)
+            assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
+            os.environ.pop("REVIEW_MODEL", None)
+            # Append path: no active REVIEW_MODEL line for the loader.
+            env_path.write_bytes(f"OTHER=ok{sep}B=2".encode("utf-8"))
+            _set_env_model(env_path, "chosen-model")
+            load_dotenv(env_path)
+            assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
+            os.environ.pop("REVIEW_MODEL", None)
+            os.environ.pop("B", None)
+    finally:
+        os.environ.pop("REVIEW_MODEL", None)
+        os.environ.pop("OTHER", None)
+        os.environ.pop("B", None)
 
 
 def test_set_env_model_fsyncs_file_before_replace_and_dir_after(tmp_path, monkeypatch):
@@ -577,13 +652,22 @@ def test_history_limit_is_clamped_to_bounds(tmp_path):
         # Seed a few jobs directly through the tested API path.
         headers, raw = _request()
         store.enqueue_review(
-            delivery_id="d-seed", payload_sha256="a" * 64, repo="owner/repo",
-            number=17, head_sha="a" * 40, installation_id=3,
-            prompt_version="v1", pass_mode="single",
+            delivery_id="d-seed",
+            payload_sha256="a" * 64,
+            repo="owner/repo",
+            number=17,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v1",
+            pass_mode="single",
         )
         assert store.recent_jobs(limit=1)
-        for raw_limit, expected_empty in (("0", False), ("-5", False),
-                                          ("500", False), ("1", False)):
+        for raw_limit, expected_empty in (
+            ("0", False),
+            ("-5", False),
+            ("500", False),
+            ("1", False),
+        ):
             response, body = _get(server, f"/api/history?limit={raw_limit}", SECRET)
             assert response.status == 200, (raw_limit, body)
             jobs = json.loads(body)["jobs"]
@@ -683,20 +767,26 @@ def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
     env_path = tmp_path / ".env"
     env_path.write_text("REVIEW_MODEL=model-a\n")
     server, _thread = _serve(
-        store, SECRET, settings=_dashboard_settings(), env_path=env_path,
+        store,
+        SECRET,
+        settings=_dashboard_settings(),
+        env_path=env_path,
     )
     try:
+
         def raw_post(extra_headers):
-            lines = [
-                "POST /api/backup-model HTTP/1.1",
-                "Host: 127.0.0.1",
-                f"X-Pascal-Secret: {SECRET}",
-                "Connection: close",
-            ] + list(extra_headers) + ["", ""]
+            lines = (
+                [
+                    "POST /api/backup-model HTTP/1.1",
+                    "Host: 127.0.0.1",
+                    f"X-Pascal-Secret: {SECRET}",
+                    "Connection: close",
+                ]
+                + list(extra_headers)
+                + ["", ""]
+            )
             request = "\r\n".join(lines).encode()
-            with socket.create_connection(
-                ("127.0.0.1", server.server_port)
-            ) as sock:
+            with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
                 sock.sendall(request)
                 sock.settimeout(10)
                 response = b""
@@ -764,7 +854,7 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
                 now = time.monotonic()
                 if sent < len(drip) and now >= next_drip:
                     try:
-                        sock.sendall(drip[sent:sent + 1])
+                        sock.sendall(drip[sent : sent + 1])
                     except (ConnectionResetError, BrokenPipeError):
                         closed = True
                         break
@@ -804,9 +894,7 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
 
         # Control: a fast, complete request still works end to end.
         headers, body = _request()
-        connection = http.client.HTTPConnection(
-            "127.0.0.1", server.server_port
-        )
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
         connection.request("POST", "/github/webhook", body=body, headers=headers)
         response = connection.getresponse()
         assert response.status == 202, response.read()
@@ -815,7 +903,9 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
         server.server_close()
 
 
-def test_watchdog_killed_connection_logs_one_line_no_traceback(tmp_path, monkeypatch, capsys):
+def test_watchdog_killed_connection_logs_one_line_no_traceback(
+    tmp_path, monkeypatch, capsys
+):
     """Regression #1666: a watchdog-killed partial request line makes
     stdlib send_error raise BrokenPipeError on the shut-down socket;
     the server must log one line, not a full traceback per slow-drip
@@ -857,8 +947,7 @@ def test_watchdog_killed_connection_logs_one_line_no_traceback(tmp_path, monkeyp
         server.server_close()
     messages = [r.getMessage() for r in records]
     assert any(
-        "request handler ended early" in m and "BrokenPipeError" in m
-        for m in messages
+        "request handler ended early" in m and "BrokenPipeError" in m for m in messages
     ), messages
     assert "Traceback" not in capsys.readouterr().err
     # Delegation control: a non-connection error still traceback-logs.
@@ -876,6 +965,7 @@ def test_watchdog_killed_connection_logs_one_line_no_traceback(tmp_path, monkeyp
 
 
 # ── IPv6 bind (#1333) ────────────────────────────────────────────────
+
 
 def test_create_server_binds_ipv6_loopback(tmp_path):
     """Regression #1333: GITHUB_WEBHOOK_HOST=::1 is a valid resolvable
@@ -976,3 +1066,21 @@ def test_main_loads_dotenv_before_resolving_log_file(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         server_module.main()
     assert seen["log_to"] == tmp_path / "envdb" / "logs" / "server.log"
+
+
+def test_main_rejects_args_before_starting_server_1857(monkeypatch, capsys):
+    """Regression #1857: --help prints usage (exit 0) and any other
+    flag is a usage error (exit 2), instead of starting the server."""
+    import pytest
+
+    import delivery.server as server_module
+
+    started = []
+    monkeypatch.setattr(server_module, "create_server", lambda **kw: started.append(kw))
+    for argv, code in ((["--help"], 0), (["--port", "9999"], 2), (["--bogus"], 2)):
+        with pytest.raises(SystemExit) as exc:
+            server_module.main(argv)
+        assert exc.value.code == code, argv
+    out = capsys.readouterr().out
+    assert "environment" in out.lower() or "usage" in out.lower()
+    assert started == []
