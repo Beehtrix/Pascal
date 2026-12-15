@@ -60,7 +60,6 @@ _FENCED_BLOCK_RE = re.compile(
     r"|^[ \t]{0,3}(~{3,})[^\n]*\n.*?^[ \t]{0,3}\2[`~]*[ \t]*\r?$",
     re.DOTALL,
 )
-_FENCE_OPENER_RE = re.compile(r"(?m)^[ \t]{0,3}(?:`{3,}|~{3,})")
 # Indented block: blank-line-preceded (or start-of-text) run of
 # lines indented 4+ spaces or a tab (Markdown indented-code rule;
 # 1-3-space prose/list continuations are NOT code), allowing blank

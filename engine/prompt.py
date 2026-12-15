@@ -445,7 +445,7 @@ def _cap_line_chars(text: str, source: str = "patch") -> str:
         if len(line) <= MAX_LINE_CHARS:
             out.append(line)
         else:
-            out.append(line[:MAX_LINE_CHARS] + "…")
+            out.append(line[: MAX_LINE_CHARS - 1] + "…")
     result = "\n".join(out)
     return result + "\n" if text.endswith("\n") else result
 
@@ -611,9 +611,6 @@ def _context_allocation(files: list[dict], total_chars: int):
             break
     return line_caps, caps
 
-
-def _context_char_caps(files: list[dict], total_chars: int) -> list[int]:
-    return _context_allocation(files, total_chars)[1]
 
 
 def _rules_payload(rules: list | None) -> list[dict]:
