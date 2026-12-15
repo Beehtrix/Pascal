@@ -502,7 +502,7 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
         head_len = max(char_cap - reserve, 0)
         head = lines[0][:head_len]
         marker = dropped_marker % max(len(lines) - 1, 1)
-        return (head + "\n" + marker)[:char_cap]
+        return (head + marker)[:char_cap]  # tiny cap: head is "" — no leading blank line (#1755 Pascal)
     result = "\n".join(kept)
     marker = dropped_marker % max(dropped, 1)
     if dropped == 0:

@@ -1124,3 +1124,14 @@ def test_contracts_payload_restores_truncated_flag_151():
     assert _contracts_payload([{"source": "c.py", "text": "short"}])[0].get(
         "truncated"
     ) is None
+
+
+def test_cap_patch_chars_tiny_cap_no_blank_line_151():
+    """Pascal #1755: tiny-cap branch must stay one line (no leading
+    blank line from head + "\\n" + marker when head is empty)."""
+    from engine.prompt import _cap_patch_chars
+
+    out = _cap_patch_chars("x" * 500, 10)
+    assert not out.startswith("\n")
+    assert out.count("\n") == 0
+    assert len(out) <= 10
