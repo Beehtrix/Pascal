@@ -4424,3 +4424,47 @@ def test_reconcile_non_list_response_is_failed_pass(tmp_path):
     t0 = time.time()
     worker._maybe_reconcile(t0)
     assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
+
+
+def test_reconcile_enqueue_cap_stops_listing_remaining_repos(tmp_path):
+    """Pascal on #1774: once the 100-enqueue budget is spent, the outer
+    repo loop stops too — no further paginated list_open calls for
+    repos whose heads could not be enqueued anyway."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
+    pulls = [
+        _open_pull(i, f"{i:040x}") for i in range(1, 102)
+    ]
+    github = _ListFakeGitHub({"owner/a": pulls, "owner/b": [_open_pull(999, "f" * 40)]})
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    assert github.list_calls == [("owner/a", 3)]
+    assert worker._last_reconcile_at is not None
+
+
+def test_reconcile_known_repos_failure_schedules_bounded_retry(tmp_path, monkeypatch):
+    """Pascal on #1774: a failing known_repos read gets the same bounded
+    60s retry mark as a failing repo list, so a sick store is not
+    re-queried and re-logged on every run_once tick."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    calls = []
+
+    def boom():
+        calls.append(1)
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(store, "known_repos", boom)
+    github = _ListFakeGitHub({})
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t0 = 10_000.0
+    worker._maybe_reconcile(t0)
+    assert len(calls) == 1
+    assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
+    worker._maybe_reconcile(t0 + 1)
+    assert len(calls) == 1  # bounded retry, not every tick

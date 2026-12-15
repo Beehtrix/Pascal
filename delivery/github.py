@@ -360,12 +360,13 @@ class GitHubApp:
     ) -> list[dict]:
         """Fetch every open PR (#1772 reconciliation).
 
-        Paginates like list_pull_files (100/page, 30-page bound);
-        raw GitHub PR records already carry the protocol shape
-        ({number, state, draft, head {sha}}) the sweep validates.
+        Paginates like list_pull_files (100/page, 30-page bound) and
+        probes page 31 so a list of exactly 3000 records succeeds like
+        GitLab's; raw GitHub PR records already carry the protocol
+        shape ({number, state, draft, head {sha}}) the sweep validates.
         """
         pulls = []
-        for page in range(1, 31):
+        for page in range(1, 32):
             query = urlencode({"state": "open", "per_page": 100, "page": page})
             # Query in the same literal as the path: a bare .../pulls
             # literal is the PR-creation shape the capability boundary
@@ -377,6 +378,8 @@ class GitHubApp:
                 not isinstance(pr, dict) for pr in result
             ):
                 raise ValueError("GitHub returned invalid open pull requests")
+            if page == 31 and len(result) >= 100:
+                break
             pulls.extend(result)
             if len(result) < 100:
                 return pulls

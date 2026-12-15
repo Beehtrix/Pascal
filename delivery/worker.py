@@ -628,6 +628,9 @@ class DeliveryWorker:
         try:
             known = self.store.known_repos()
         except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            # A sick store gets the same bounded retry as a failing
+            # repo list, not an every-tick re-query (Pascal, PR #1774).
+            self._last_reconcile_at = self._reconcile_failed_at(now)
             logger.warning("reconciliation sweep skipped (%s)", exc)
             return
         enqueued = 0
@@ -644,6 +647,10 @@ class DeliveryWorker:
             window = (known[offset:] + known[:offset])[:_RECONCILE_MAX_REPOS]
             self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
         for repo, installation_id in window:
+            # Enqueue budget spent: stop listing further repos too, not
+            # just enqueueing from them (each list_open is paginated).
+            if enqueued >= _RECONCILE_MAX_ENQUEUES:
+                break
             try:
                 pulls = list_open(repo, installation_id)
             except Exception as exc:  # noqa: BLE001 — per-repo degrade
@@ -668,13 +675,16 @@ class DeliveryWorker:
         # stale (= every-tick rescan of up to 20 repos against a
         # permanently sick API, e.g. a revoked installation).
         if failed:
-            self._last_reconcile_at = now - (
-                _RECONCILE_INTERVAL_S - _RECONCILE_FAILURE_RETRY_S
-            )
+            self._last_reconcile_at = self._reconcile_failed_at(now)
         else:
             self._last_reconcile_at = now
         if enqueued:
             logger.info("reconciliation enqueued %s missed review(s)", enqueued)
+
+    @staticmethod
+    def _reconcile_failed_at(now: float) -> float:
+        """Retry-after mark for a failed pass: bounded delay, not a hot loop."""
+        return now - (_RECONCILE_INTERVAL_S - _RECONCILE_FAILURE_RETRY_S)
 
     def _enqueue_reconciled(self, repo: str, installation_id: int, pull) -> bool:
         """Enqueue one listed open head; True iff a job was created/reused.
