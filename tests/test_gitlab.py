@@ -934,3 +934,36 @@ def test_get_pull_request_draft_precedence_honors_work_in_progress():
         client = _client([("/merge_requests/7", mr)])
         pr = client.get_pull_request("group/sub/proj", 7, 99)
         assert pr["draft"] is expected, (extra, pr["draft"])
+
+
+@pytest.mark.parametrize("blank_body", ["", "   ", "\n\t"])
+def test_create_review_rejects_blank_inline_comment_bodies(blank_body):
+    """Regression #1762 (#1577 GitLab twin): a blank inline body was
+    accepted pre-flight; GitLab rejects the discussion, the failure
+    is swallowed after the marker note, and the finding is silently
+    lost while the job posts complete. Refuse pre-flight with the
+    loop's named ValueError, posting nothing."""
+    seen = []
+
+    def note(request):
+        seen.append("note")
+        return {"id": 77}
+
+    def discussion(request):
+        seen.append("discussion")
+        return {"id": "disc-1"}
+
+    client = _client([
+        ("merge_requests/7/discussions", discussion),
+        ("merge_requests/7/notes", note),
+        ("merge_requests/7", MR),
+    ])
+    comments = [{"path": "src/a.py", "line": 3, "body": blank_body, "side": "RIGHT"}]
+    with pytest.raises(
+        ValueError, match="inline comment is invalid for GitLab discussion"
+    ):
+        client.create_review(
+            "g/p", 7, 1, commit_id="a" * 40, body="summary <!-- marker -->",
+            comments=comments,
+        )
+    assert seen == []  # nothing posted: no marker note, no discussions

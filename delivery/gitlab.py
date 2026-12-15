@@ -432,6 +432,7 @@ class GitLabClient:
                     or any(part in (".", "..") for part in path.split("/"))
                     or isinstance(line, bool) or not isinstance(line, int) or line <= 0
                     or not isinstance(comment.get("body"), str)
+                    or not comment.get("body").strip()
                     or side not in ("RIGHT", "LEFT")
                 ):
                     raise ValueError("inline comment is invalid for GitLab discussion")
