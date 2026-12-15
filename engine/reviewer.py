@@ -678,5 +678,19 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         batch_comments = _review_files_batch(pr, batch, settings, budget=batch_budget)
         all_comments.extend(batch_comments)
     
-    # Union + dedupe by (path, line), keeping highest confidence
-    return _dedupe_comments(all_comments)
+    # Union + dedupe by (path, line), keeping highest confidence,
+    # then re-apply the per-PR cap (#149): the cap ran per batch in
+    # _review_files_batch, so without this the union multiplies it
+    # by the batch count.
+    comments = _dedupe_comments(all_comments)
+    max_comments = getattr(settings, "max_comments", None)
+    if max_comments is not None:
+        if (
+            isinstance(max_comments, bool)
+            or not isinstance(max_comments, int)
+            or max_comments <= 0
+        ):
+            raise ValueError("max_comments must be a positive integer or None")
+        if len(comments) > max_comments:
+            comments = sorted(comments, key=lambda c: c.sort_key())[:max_comments]
+    return comments
