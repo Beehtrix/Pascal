@@ -1178,3 +1178,12 @@ def test_cap_line_chars_never_exceeds_max_1826():
     assert _cap_line_chars(exactly) == exactly
     payload = build_payload_files([{"path": "a.py", "patch": "+" + "x" * 5000}])
     assert all(len(line) <= MAX_LINE_CHARS for line in payload[0]["patch"].splitlines())
+def test_builders_tolerate_files_none():
+    """Regression #163 (prompt arm): build_messages* with files=None
+    must not crash — same [] payload as files=[]."""
+    from engine.prompt import build_messages, build_messages_v12, build_messages_v16
+
+    for builder in (build_messages, build_messages_v12, build_messages_v16):
+        none_msgs = builder("t", "b", None)
+        empty_msgs = builder("t", "b", [])
+        assert none_msgs == empty_msgs
