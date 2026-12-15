@@ -192,7 +192,7 @@ def _review_files_batch(
         if c is not None
     ]
     comments, _ = filter_added_line_comments(
-        comments, [f for f in files if isinstance(f, dict) and f.get("patch")]
+        comments, [f for f in files or [] if isinstance(f, dict) and f.get("patch")]
     )
     comments = apply_gate(
         comments,

@@ -1616,3 +1616,19 @@ def test_files_junk_entries_skipped_everywhere_163():
     ) == [{"evidence_quote": "x = 1"}]
     assert reviewer.parse_findings_v8('[{"x": 1}]', {"files": junk}) == [{"x": 1}]
     assert reviewer._group_files_for_review(junk) == [[junk[-1]]]
+
+
+def test_review_files_batch_tolerates_files_none_163(monkeypatch):
+    """Pascal #1769: _review_files_batch must tolerate files=None
+    like every other entry site (files or [])."""
+    captured = []
+
+    def fake_chat(*a, **k):
+        captured.append(a)
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer._review_files_batch(
+        {"title": "t", "body": "b", "files": None}, None, _settings(), budget=None
+    )
+    assert out == []
