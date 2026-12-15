@@ -13,6 +13,7 @@ stored dedupe lets it queue normally.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -60,7 +61,11 @@ def redeliver_failed(app: GitHubApp) -> int:
     return len(failed)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    # Unknown args (incl. typos like --dry-run) exit 2 and --help prints
+    # usage (exit 0) BEFORE any live redelivery POST (#1554).
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args([] if argv is None else argv)
     load_dotenv()
     app_id = os.environ.get("GITHUB_APP_ID", "")
     private_key_path = os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", "")
@@ -80,4 +85,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

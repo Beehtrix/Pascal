@@ -85,3 +85,17 @@ def test_main_success_path_still_resends(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(redeliver_module, "redeliver_failed", lambda app: 3)
     assert main() == 0
     assert "resend 3" in capsys.readouterr().out
+
+
+def test_main_rejects_args_before_live_redelivery_1554(monkeypatch):
+    """Regression #1554: --help/typo'd flags must not run live POSTs.
+    Unknown args exit 2 via argparse before GitHubApp construction."""
+    import pytest
+    monkeypatch.setenv("GITHUB_APP_ID", "1")
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_PATH", "/nonexistent.pem")
+    with pytest.raises(SystemExit) as exc:
+        main(["--dry-run-typo"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
