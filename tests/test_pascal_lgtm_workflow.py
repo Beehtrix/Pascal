@@ -63,12 +63,19 @@ case "$*" in
     exit "${FAKE_POST_EXIT:-0}"
     ;;
 esac
+if [ -n "${FAKE_GET_FAIL:-}" ]; then exit 3; fi
 cat "$FAKE_REVIEWS_JSON"
 """
 
 
 def _run_gate(
-    tmp_path: Path, *, head_repo: str, approved: bool, post_exit: str = "0"
+    tmp_path: Path,
+    *,
+    head_repo: str,
+    approved: bool,
+    post_exit: str = "0",
+    get_fail: bool = False,
+    null_user_approved: bool = False,
 ) -> tuple[int, str]:
     if approved:
         review = {
@@ -78,6 +85,18 @@ def _run_gate(
             "body": f"LGTM <!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{HEAD_SHA} -->",
         }
         pages: list = [[review]]
+        if null_user_approved:
+            # A review record whose user is null must not crash the
+            # filter (#1839); it precedes the real approval.
+            pages[0].insert(
+                0,
+                {
+                    "user": None,
+                    "commit_id": HEAD_SHA,
+                    "state": "COMMENTED",
+                    "body": "noise",
+                },
+            )
     else:
         pages = [[]]
     reviews_json = tmp_path / "reviews.json"
@@ -106,6 +125,7 @@ def _run_gate(
             "GH_CALLS": str(calls),
             "FAKE_REVIEWS_JSON": str(reviews_json),
             "FAKE_POST_EXIT": post_exit,
+            "FAKE_GET_FAIL": "1" if get_fail else "",
         }
     )
     proc = subprocess.run(
@@ -169,3 +189,38 @@ def test_same_repo_failed_post_fails_the_step(tmp_path: Path) -> None:
     # #1812: green-with-no-required-status must never pass silently.
     assert code == 1
     assert len(_posts(calls)) == 1
+
+
+def test_reviews_fetch_failure_posts_nothing_and_exits_nonzero(
+    tmp_path: Path,
+) -> None:
+    """Regression #1839: a failed reviews fetch must fail the job
+    WITHOUT posting any verdict — a posted FAILURE masquerades as a
+    definitive not-approved verdict and no event re-runs the gate."""
+    code, calls = _run_gate(tmp_path, head_repo=REPO, approved=True, get_fail=True)
+    assert code != 0
+    assert _posts(calls) == []
+
+
+def test_fork_head_fetch_failure_posts_nothing_and_exits_nonzero(
+    tmp_path: Path,
+) -> None:
+    """Regression #1839 (fork arm): same fail-closed behaviour; the
+    fork CheckRun fails instead of carrying a fake verdict."""
+    code, calls = _run_gate(
+        tmp_path, head_repo="someone/Pascal", approved=True, get_fail=True
+    )
+    assert code != 0
+    assert _posts(calls) == []
+
+
+def test_null_user_review_does_not_crash_filter(tmp_path: Path) -> None:
+    """Regression #1839: a review with user null must not crash the
+    login filter; the real approval still produces a success post."""
+    code, calls = _run_gate(
+        tmp_path, head_repo=REPO, approved=True, null_user_approved=True
+    )
+    assert code == 0
+    posts = _posts(calls)
+    assert len(posts) == 1
+    assert "state=success" in posts[0]
