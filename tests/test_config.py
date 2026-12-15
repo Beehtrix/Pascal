@@ -1165,3 +1165,17 @@ def test_operator_base_url_valid_forms_still_resolve(tmp_path, monkeypatch):
     s = Settings.from_env()
     assert s.routes[0].provider == "local"
     assert s.base_url == config.DEFAULT_LOCAL_BASE_URL
+
+
+def test_timeout_rejects_values_too_large_for_the_sdk(tmp_path, monkeypatch):
+    """Reject an unsendable request before a budget reservation is made."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_TIMEOUT_S", "1e20")
+    with pytest.raises(ValueError, match="timeout_s"):
+        Settings.from_env()
+    monkeypatch.setenv("REVIEW_TIMEOUT_S", "86400")
+    assert Settings.from_env().timeout_s == 86400
+    monkeypatch.setenv("REVIEW_TIMEOUT_S", "86401")
+    with pytest.raises(ValueError, match="timeout_s"):
+        Settings.from_env()
