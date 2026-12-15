@@ -2508,3 +2508,50 @@ def test_non_finite_stored_limits_refuse_cleanly_not_as_conflicts(tmp_path, pois
     assert clean.set_review_budget(cjob.job_id, "5") is False
     assert clean.spend_state(cjob.job_id)["limit_usd"] == "5"
     assert clean.spend_cap_state("cap1")["limit_usd"] == "5"
+
+
+@pytest.mark.parametrize("poison", ["1e999", "1e308", "9e308"])
+def test_absurd_stored_limit_magnitude_refuses_cleanly(tmp_path, poison):
+    """#1740: '1e999' is finite, so #1726's finiteness guard let a
+    corrupt stored limit reclaim as an effectively infinite budget
+    (worker _validate_budget rejects >=1e308 for env budgets, #977).
+    The stored-read guard now bounds magnitude too: SpendError (a
+    ValueError) on every limit read, sums included."""
+    from delivery.store import SpendError
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.register_spend_cap("cap1", "5")
+    store.set_review_budget(job.job_id, "5")
+    store.reserve_attempt(job.job_id, "attempt-1", "0.40")
+    store.settle_attempt(job.job_id, "attempt-1", "0.20", details={})
+
+    def _poison(sql, params):
+        conn = sqlite3.connect(store.path)
+        conn.execute(sql, params)
+        conn.commit()
+        conn.close()
+
+    _poison("UPDATE spend_caps SET limit_usd = ? WHERE cap_id = ?", (poison, "cap1"))
+    with pytest.raises(SpendError):
+        store.spend_cap_state("cap1")
+    with pytest.raises(SpendError):
+        store.register_spend_cap("cap1", "5")
+
+    _poison("UPDATE review_budgets SET limit_usd = ? WHERE job_id = ?", (poison, job.job_id))
+    with pytest.raises(SpendError):
+        store.spend_state(job.job_id)
+    with pytest.raises(SpendError):
+        store.set_review_budget(job.job_id, "5")
+
+    _poison("UPDATE spend_attempts SET actual_usd = ? WHERE job_id = ?", (poison, job.job_id))
+    with pytest.raises(SpendError):
+        store.spend_state(job.job_id)
+
+    # Finite control below the bound still reads byte-identically.
+    clean = DeliveryStore(tmp_path / "clean.sqlite3")
+    cjob = _enqueue(clean)
+    clean.register_spend_cap("cap1", "5")
+    clean.set_review_budget(cjob.job_id, "5")
+    assert clean.spend_state(cjob.job_id)["limit_usd"] == "5"
+    assert clean.spend_cap_state("cap1")["limit_usd"] == "5"

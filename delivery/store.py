@@ -456,6 +456,12 @@ def _money_text(value: Decimal) -> str:
     return format(value, "f")
 
 
+# Same magnitude bound the worker applies to env budgets (#977):
+# Decimal('1e999') is finite, so finiteness alone would let a corrupt
+# stored limit reclaim as an effectively infinite budget (#1740).
+_MAX_SANE_STORED_USD = Decimal("1e308")
+
+
 def _finite_money_text(text) -> Decimal:
     """Parse stored money TEXT for spend sums/comparisons (#1713) and limit reads (#1726).
 
@@ -473,7 +479,7 @@ def _finite_money_text(text) -> Decimal:
         amount = Decimal(text)
     except InvalidOperation as exc:
         raise SpendError("stored spend amount is not canonical money text") from exc
-    if not amount.is_finite() or amount < 0:
+    if not amount.is_finite() or amount < 0 or amount >= _MAX_SANE_STORED_USD:
         raise SpendError("stored spend amount is not finite and non-negative")
     return amount
 
