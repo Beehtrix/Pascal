@@ -4189,6 +4189,35 @@ def test_explicit_draft_review_upgrades_deduped_webhook_job(tmp_path):
     assert claim is not None and claim.allow_draft is True
 
 
+def test_explicit_draft_review_requeues_already_tagged_blocked_job(tmp_path):
+    """#1747 (Pascal review): a blocked job already tagged
+    allow_draft=1 must still requeue on a subsequent explicit
+    enqueue — the upgrade guard must not skip it."""
+    import sqlite3
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = store.enqueue_review(
+        delivery_id="d1", payload_sha256="0" * 64, repo="owner/repo",
+        number=17, head_sha="c" * 40, installation_id=3,
+        prompt_version="v-test", allow_draft=True,
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked' WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    store.enqueue_review(
+        delivery_id="command:c2", payload_sha256="2" * 64,
+        repo="owner/repo", number=17, head_sha="c" * 40,
+        installation_id=3, prompt_version="v-test", allow_draft=True,
+    )
+    claim = store.claim_next(worker_id="probe")
+    assert claim is not None and claim.job_id == first.job_id
+    assert claim.allow_draft is True
+
+
 def test_review_command_with_non_bool_draft_is_dropped(tmp_path):
     """#1747 (Pascal review): draft=1 (int, == True) must be
     rejected by identity, not equality — no doomed job enqueued."""

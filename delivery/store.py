@@ -241,7 +241,6 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     installation_id INTEGER NOT NULL CHECK (installation_id > 0),
     prompt_version  TEXT NOT NULL,
     pass_mode       TEXT NOT NULL DEFAULT 'single',
-    allow_draft     INTEGER NOT NULL DEFAULT 0 CHECK (allow_draft IN (0, 1)),
     state           TEXT NOT NULL CHECK (state IN
                         ('queued', 'processing', 'complete', 'blocked', 'failed')),
     created_at      REAL NOT NULL,
@@ -250,6 +249,7 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     lease_owner     TEXT,
     lease_token     TEXT,
     lease_until     REAL,
+    allow_draft     INTEGER NOT NULL DEFAULT 0 CHECK (allow_draft IN (0, 1)),
     UNIQUE (repo, number, head_sha, prompt_version, pass_mode)
 );
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
@@ -789,8 +789,6 @@ class DeliveryStore:
                             "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
                             "prompt_version TEXT NOT NULL, "
                             "pass_mode TEXT NOT NULL DEFAULT 'single', "
-                            "allow_draft INTEGER NOT NULL DEFAULT 0 "
-                            "CHECK (allow_draft IN (0, 1)), "
                             "state TEXT NOT NULL CHECK (state IN "
                             "('queued', 'processing', 'complete', 'blocked', 'failed')), "
                             "created_at REAL NOT NULL, "
@@ -799,6 +797,8 @@ class DeliveryStore:
                             "lease_owner TEXT, "
                             "lease_token TEXT, "
                             "lease_until REAL, "
+                            "allow_draft INTEGER NOT NULL DEFAULT 0 "
+                            "CHECK (allow_draft IN (0, 1)), "
                             "UNIQUE (repo, number, head_sha, prompt_version, pass_mode)"
                             ")"
                         )
@@ -996,7 +996,7 @@ class DeliveryStore:
                     "WHERE job_id = ?",
                     (installation_id, now, job_id),
                 )
-                if allow_draft and not row[1]:
+                if allow_draft:
                     # #1747 (Pascal review): an explicit @pascal review
                     # on a draft whose head already has a queued
                     # webhook job must upgrade that job's tag, else
