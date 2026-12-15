@@ -1151,3 +1151,23 @@ def test_prompt_only_refuses_non_finite_confidence(bad):
     finite = cli.format_findings([_comment(confidence=0.9)], prompt_only=True)
     assert json.loads(finite)[0]["confidence"] == 0.9
     assert "NaN" not in finite and "Infinity" not in finite
+
+
+def test_format_findings_degrades_huge_int_line_and_confidence():
+    """#1738: huge-int line/confidence crashed both output arms
+    with the raw 4300-digit ValueError after the billed review.
+    Both arms degrade past-sane magnitudes instead of raising;
+    ordinary output is unchanged."""
+    huge = 10**5000
+    for prompt_only in (True, False):
+        out = cli.format_findings(
+            [_comment(line=huge)], prompt_only=prompt_only)
+        assert "Exceeds the limit" not in out
+        out = cli.format_findings(
+            [_comment(confidence=huge)], prompt_only=prompt_only)
+        assert "Exceeds the limit" not in out
+    payload = json.loads(cli.format_findings(
+        [_comment(line=huge, confidence=huge)], prompt_only=True))
+    assert payload[0]["line"] is None and payload[0]["confidence"] is None
+    finite = cli.format_findings([_comment()], prompt_only=False)
+    assert finite.startswith("src/a.py:2 [minor/correctness] Issue")
