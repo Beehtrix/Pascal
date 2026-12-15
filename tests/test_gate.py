@@ -630,11 +630,20 @@ def _comment(**fields):
         {"line": "1"},
         {"title": 123},
         {"path": 5},
+        {"category": []},
+        {"category": {}},
     ],
 )
 def test_dedupe_drops_a_comment_with_a_malformed_field(bad):
     good = _comment()
     assert dedupe([_comment(**bad), good]) == [good]
+
+
+@pytest.mark.parametrize("bad", [[], {}])
+def test_passes_gate_rejects_an_unhashable_category(bad):
+    junk = _comment(category=bad)
+    assert passes_gate(junk, 0.5, True, {"style": 0.5}) is False
+    assert apply_gate([junk], 0.5, True, {"style": 0.5}) == []
 
 
 def test_filter_expert_agreement_drops_malformed_comments():
@@ -649,7 +658,7 @@ def test_filter_expert_agreement_drops_malformed_comments_at_one_expert():
     )
 
 
-@pytest.mark.parametrize("bad", [{"confidence": "x"}, {"line": None}, {"title": 123}])
+@pytest.mark.parametrize("bad", [{"confidence": "x"}, {"line": None}, {"title": 123}, {"category": []}])
 def test_sort_key_never_raises_on_a_malformed_field(bad):
     key = _comment(**bad).sort_key()
     assert len(key) == 4

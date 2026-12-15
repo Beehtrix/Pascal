@@ -202,6 +202,7 @@ def is_well_formed(comment: object) -> bool:
         isinstance(comment, Comment)
         and isinstance(comment.path, str)
         and isinstance(comment.title, str)
+        and isinstance(comment.category, str)
         and isinstance(comment.line, int)
         and not isinstance(comment.line, bool)
         and is_finite_number(comment.confidence)
