@@ -3245,3 +3245,38 @@ def test_money_write_validator_bounds_magnitude_1764(tmp_path):
     # Nothing poisoned: sane writes still work afterwards.
     assert store.register_spend_cap("campaign", "5") is True
     assert store.set_review_budget(job.job_id, "5") is True
+
+
+@pytest.mark.parametrize("corrupt_created_at", ["garbage", b"blob-bytes"])
+def test_resurrection_settles_orphan_with_corrupt_created_at(tmp_path, corrupt_created_at):
+    """#1871: a non-numeric spend_attempts.created_at cannot prove a
+    reservation fresh, so resurrection settles it at the bound
+    (fail-closed) instead of raising TypeError out of enqueue_review
+    and wedging the head unresurrectable (#1838 arm)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    fingerprint = "a" * 64
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint=fingerprint
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=True)
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE spend_attempts SET created_at = ? WHERE job_id = ?",
+        (corrupt_created_at, first.job_id),
+    )
+    conn.commit()
+    conn.close()
+    explicit = _explicit_resurrect(store)
+    assert explicit.job_id == first.job_id and explicit.created is False
+    attempts = store.spend_attempts(first.job_id)
+    assert len(attempts) == 1
+    assert attempts[0]["state"] == "settled"
+    assert attempts[0]["actual_usd"] == "0.10"
+    assert attempts[0]["details"]["resurrection_superseded"] is True
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.job_id == first.job_id
