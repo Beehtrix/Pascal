@@ -1603,3 +1603,14 @@ def test_files_none_tolerated_everywhere(monkeypatch):
     assert reviewer.parse_findings_v7(
         '[{"path": "a.py", "line": 1, "evidence_quote": "x"}]', {"files": None}
     ) == []
+
+
+def test_files_junk_entries_skipped_everywhere_163():
+    """Regression #163 (Pascal #1769): non-dict entries in files are
+    skipped, never crash — v7 context access and v8 blob loops."""
+    junk = [None, "junk", 42, {"patch": "x = 1", "context": "y = 2"}]
+    assert reviewer.parse_findings_v7(
+        '[{"evidence_quote": "x = 1"}]', {"files": junk}
+    ) == [{"evidence_quote": "x = 1"}]
+    assert reviewer.parse_findings_v8('[{"x": 1}]', {"files": junk}) == [{"x": 1}]
+    assert reviewer._group_files_for_review(junk) == [[junk[-1]]]

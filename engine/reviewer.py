@@ -192,7 +192,7 @@ def _review_files_batch(
         if c is not None
     ]
     comments, _ = filter_added_line_comments(
-        comments, [f for f in files if f.get("patch")]
+        comments, [f for f in files if isinstance(f, dict) and f.get("patch")]
     )
     comments = apply_gate(
         comments,
@@ -254,7 +254,9 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
     # Build source blobs from diff + context for verbatim check
     source_blobs = []
     for f in pr.get("files") or []:  # "files": null tolerated (#163)
-        if isinstance(f, dict) and f.get("patch"):
+        if not isinstance(f, dict):  # junk entries skipped, never crash (#163)
+            continue
+        if f.get("patch"):
             source_blobs.append(f["patch"])
         if f.get("context"):
             source_blobs.append(f["context"])
@@ -302,21 +304,13 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
         return []
 
     source_blobs = []
-    for f in pr.get("files", []):
+    for f in pr.get("files") or []:  # "files": null tolerated (#163)
         if isinstance(f, dict):
             if f.get("patch"):
                 source_blobs.append(f["patch"])
             if f.get("context"):
                 source_blobs.append(f["context"])
     source_text = "\n".join(source_blobs) if source_blobs else None
-
-
-    for f in pr.get("files") or []:  # "files": null tolerated (#163)
-        if isinstance(f, dict) and f.get("patch"):
-            source_blobs.append(f["patch"])
-        if f.get("context"):
-            source_blobs.append(f["context"])
-    source_text = "\n".join(source_blobs)
 
     valid = []
     for d in data:
