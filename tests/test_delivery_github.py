@@ -1701,3 +1701,59 @@ def test_diff_target_path_decodes_cquoted_escapes():
         == "with\\backslash.py"
     )
     assert GitHubApp._diff_target_path('"b/with\\"quote.py"', "b/") == 'with"quote.py'
+
+
+def test_split_diff_patches_does_not_split_on_unicode_line_boundaries():
+    """#1882: str.splitlines() breaks on U+2028 inside an added line,
+    tearing the hunk and mistaking the tail for a new file header."""
+    diff = (
+        "diff --git a/one.py b/one.py\n"
+        "--- a/one.py\n"
+        "+++ b/one.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " ctx\n"
+        "+added\u2028diff --git a/fake.py b/fake.py\n"
+        "+real last line of one.py\n"
+    )
+    assert GitHubApp._split_diff_patches(diff) == {
+        "one.py": (
+            "@@ -1,2 +1,3 @@\n ctx\n"
+            "+added\u2028diff --git a/fake.py b/fake.py\n"
+            "+real last line of one.py"
+        )
+    }
+
+
+def test_list_pull_files_fills_unicode_line_separator_filename(tmp_path, monkeypatch):
+    """#1882: a filename containing U+2028 must keep its full header
+    path so the diff-media fallback fills the withheld row."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    filename = "weird\u2028name.py"
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {"filename": filename, "additions": 1, "deletions": 0, "patch": None}
+        ],
+    )
+    diff = (
+        f"diff --git a/{filename} b/{filename}\n"
+        f"--- a/{filename}\n"
+        f"+++ b/{filename}\n"
+        "@@ -0,0 +1 @@\n"
+        "+x\n"
+    )
+    monkeypatch.setattr(app, "_api_text", lambda *a, **k: diff)
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": filename, "patch": "@@ -0,0 +1 @@\n+x"}
+    ]
+
+
+def test_split_diff_patches_crlf_same_shape_as_lf():
+    """#1882: dropping one trailing \\r per line keeps CRLF diffs in
+    the same shape splitlines() produced before."""
+    lf = "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
+    assert GitHubApp._split_diff_patches(lf.replace("\n", "\r\n")) == {
+        "x.py": "@@ -1 +1 @@\n-a\n+b"
+    }

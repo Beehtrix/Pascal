@@ -432,7 +432,15 @@ class GitHubApp:
             if key and hunks:
                 patches[key] = "\n".join(hunks)
 
-        for line in diff.splitlines():
+        # Split on \n only (#1882): str.splitlines() also breaks on
+        # U+2028/U+2029, VT/FF/NEL, FS/GS/RS, which git emits verbatim
+        # inside changed lines — splitting there tears a hunk or a
+        # filename header apart.
+        lines = diff.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()  # trailing-newline artifact, not a body line
+        for raw_line in lines:
+            line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
             if line.startswith("diff --git "):
                 flush()
                 path = fallback = None
