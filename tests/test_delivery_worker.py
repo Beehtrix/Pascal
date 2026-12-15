@@ -5265,3 +5265,37 @@ def test_deliver_revalidates_head_after_reviews_scan_before_post_1858(
     assert result.get("reason") == "PR head changed before review submission", result
     assert github.create_count == 0
     assert store.get_review_result(job.job_id)["state"] == "blocked"
+
+
+def test_main_help_exits_zero_and_unknown_flag_exits_two(monkeypatch, tmp_path):
+    """#1875: worker.main takes an explicit argv like its siblings --
+    --help exits 0 and an unknown flag exits 2 before any env/work."""
+    _main_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "argv", ["worker.py", "--once"])
+    with pytest.raises(SystemExit) as help_exc:
+        worker_module.main(["--help"])
+    assert help_exc.value.code == 0
+    with pytest.raises(SystemExit) as bogus_exc:
+        worker_module.main(["--no-such-flag"])
+    assert bogus_exc.value.code == 2
+
+
+def test_main_explicit_argv_once_flag_reaches_loop(monkeypatch, tmp_path):
+    """#1875: flags passed as argv=[]/['--once'] drive main() without
+    patching sys.argv (which is set to a conflicting --once above)."""
+    _main_env(monkeypatch, tmp_path)
+    seen = {}
+
+    def fake_loop(worker, *, once, poll_seconds):
+        seen["once"] = once
+        seen["poll_seconds"] = poll_seconds
+
+    monkeypatch.setattr(worker_module, "run_worker_loop", fake_loop)
+
+    class _StubApp:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
+    assert worker_module.main(["--once", "--poll-seconds", "7"]) == 0
+    assert seen == {"once": True, "poll_seconds": 7.0}
