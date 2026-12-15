@@ -2309,6 +2309,41 @@ def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
     assert worker._review_body({}, "COMMENT") == "Pascal at your service 🐶\n\n"
 
 
+def test_review_body_degrades_huge_int_addressed_line():
+    """Regression #1773: an addressed entry carrying a huge-int line
+    (legacy/imported stored result) must render the bare path instead of
+    raising ValueError from the f-string before the POST claim."""
+    worker = object.__new__(DeliveryWorker)
+    worker.review_body = "B"
+    worker.comment_body = "B"
+    for bad_line in (10**5000, -(10**5000)):
+        body = worker._review_body(
+            {
+                "addressed": [
+                    {
+                        "path": "a.py",
+                        "line": bad_line,
+                        "title": "T",
+                        "head_sha": "abc1234",
+                    }
+                ],
+                "comments": [{"x": 1}],
+            },
+            "COMMENT",
+        )
+        assert "- `a.py` T" in body
+    # Control: an ordinary line still renders with its number.
+    body = worker._review_body(
+        {
+            "addressed": [
+                {"path": "a.py", "line": 12, "title": "T", "head_sha": "abc1234"}
+            ]
+        },
+        "COMMENT",
+    )
+    assert "- `a.py:12` T" in body
+
+
 def _enqueue_mode(store, pass_mode):
     return store.enqueue_review(
         delivery_id=f"delivery-{pass_mode}",
