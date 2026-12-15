@@ -78,7 +78,7 @@ python -m delivery.worker --once   # process one job and exit
 ### 6. Deploy with Docker (one command)
 ```bash
 docker build -t pascal .
-docker run -d \
+docker run -d --restart unless-stopped \
   -e GITHUB_APP_ID=123456 \
   -e GITHUB_APP_PRIVATE_KEY_PATH=/app/private-key.pem \
   -e GITHUB_WEBHOOK_SECRET=your-webhook-secret \

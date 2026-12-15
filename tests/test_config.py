@@ -828,6 +828,16 @@ def test_readme_routing_prose_names_keyless_kilo_1423():
     assert "keyless" in env and "Kilo route (every cloud route ahead of it) fail" in env
 
 
+def test_readme_docker_example_has_restart_policy_1555():
+    """Regression #1555: the one-command docker run example must carry
+    --restart unless-stopped, matching the supervision section's advice,
+    or a copy-paste deploy stays dead after the first child crash."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    assert "docker run -d --restart unless-stopped" in text
+
+
 def test_readme_config_table_lists_live_delivery_vars():
     """Regression #811: the README Configuration table omitted nine
     live vars — the GitHub App creds, provider keys, PASCAL_PLATFORM,

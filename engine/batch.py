@@ -43,6 +43,7 @@ standard route. reconcile() runs at chat() entry and via
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import os
@@ -525,8 +526,14 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
     return filed
 
 
-def main() -> int:
+def main(argv=None) -> int:
     """``python -m engine.batch`` — reconcile every open claim once."""
+    # --help prints usage (exit 0); any other flag is a usage error
+    # (exit 2) — configuration is via environment/.env only (#1857).
+    parser = argparse.ArgumentParser(
+        description=__doc__ + " Configuration is via environment/.env only."
+    )
+    parser.parse_args([] if argv is None else argv)
     try:
         settings = Settings.from_env()
     except Exception as exc:  # noqa: BLE001 — clean CLI error, no traceback (#93)
@@ -551,4 +558,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
