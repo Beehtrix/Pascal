@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import os
 import socket
 import threading
 
@@ -494,23 +495,13 @@ def test_status_surfaces_worker_liveness(tmp_path):
 
 
 def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
-    """Regression #755: _set_env_model promises every non-REVIEW_MODEL
-    line byte-for-byte, but read_text().splitlines() rewrites CRLF, lone
-    CR, VT, FF, FS, NEL, LS and PS terminators to \\n on write-back."""
+    """#755/#1873: _set_env_model splits only on "\n" like the #1814
+    loader, preserving LF/CRLF byte-for-byte. Exotic separators are
+    value content, not line boundaries, so a model written here is
+    the model load_dotenv reads back (round-trip below)."""
     from delivery.server import _set_env_model
 
-    separators = [
-        "\n",
-        "\r\n",
-        "\r",
-        "\x0b",
-        "\x0c",
-        "\x1c",
-        "\x85",
-        "\u2028",
-        "\u2029",
-    ]
-    for sep in separators:
+    for sep in ["\n", "\r\n"]:
         env_path = tmp_path / "env.bin"
         env_path.write_bytes(f"A=1{sep}REVIEW_MODEL=model-a{sep}".encode("utf-8"))
         _set_env_model(env_path, "model-b")
@@ -518,14 +509,58 @@ def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
             "utf-8"
         ), repr(sep)
     # Append path (no REVIEW_MODEL line): an unterminated last line gets
-    # the file's own terminator as the separator, not a hardcoded LF.
-    for sep in separators:
+    # the file's last terminator as the separator, not a hardcoded LF.
+    for sep in ["\n", "\r\n"]:
         env_path.write_bytes(f"A=1{sep}B=2".encode("utf-8"))
         _set_env_model(env_path, "model-b")
         assert (
             env_path.read_bytes()
             == f"A=1{sep}B=2{sep}REVIEW_MODEL=model-b{sep}".encode("utf-8")
         ), repr(sep)
+    # Unterminated last line defaults to LF.
+    env_path.write_bytes(b"A=1")
+    _set_env_model(env_path, "model-b")
+    assert env_path.read_bytes() == b"A=1\nREVIEW_MODEL=model-b\n"
+
+
+def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
+    """#1873: for every separator shape, the model _set_env_model
+    persists is the model load_dotenv reads back. Exotic separators
+    inside values stay value content (loader contract #1814).
+
+    load_dotenv writes os.environ directly (setdefault), so the
+    loaded keys are popped directly (never via monkeypatch.delenv
+    after a load, whose recorded undo would restore the loaded
+    value at teardown) and removed in a finally: leaking
+    REVIEW_MODEL would poison later tests that build Settings."""
+    from delivery.server import _set_env_model
+    from engine.config import load_dotenv
+
+    monkeypatch.delenv("REVIEW_MODEL", raising=False)
+    monkeypatch.delenv("OTHER", raising=False)
+    monkeypatch.delenv("B", raising=False)
+    try:
+        for sep in ["\n", "\r\n", "\u2028", "\x0c", "\x85"]:
+            os.environ.pop("REVIEW_MODEL", None)
+            env_path = tmp_path / "env.ini"
+            env_path.write_bytes(
+                f"OTHER=ok{sep}REVIEW_MODEL=old-model{sep}".encode("utf-8")
+            )
+            _set_env_model(env_path, "chosen-model")
+            load_dotenv(env_path)
+            assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
+            os.environ.pop("REVIEW_MODEL", None)
+            # Append path: no active REVIEW_MODEL line for the loader.
+            env_path.write_bytes(f"OTHER=ok{sep}B=2".encode("utf-8"))
+            _set_env_model(env_path, "chosen-model")
+            load_dotenv(env_path)
+            assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
+            os.environ.pop("REVIEW_MODEL", None)
+            os.environ.pop("B", None)
+    finally:
+        os.environ.pop("REVIEW_MODEL", None)
+        os.environ.pop("OTHER", None)
+        os.environ.pop("B", None)
 
 
 def test_set_env_model_fsyncs_file_before_replace_and_dir_after(tmp_path, monkeypatch):
