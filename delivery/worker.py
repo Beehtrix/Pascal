@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -2401,7 +2402,7 @@ def run_worker_loop(
             _sleep_poll_slice(worker, poll_seconds)
 
 
-def main() -> int:
+def main(argv=None) -> int:
     """Run the delivery worker (live posting by default; set REVIEW_DRY_RUN=true for dry-run)."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2415,7 +2416,7 @@ def main() -> int:
         default=5.0,
         help="sleep interval when the queue is empty or deferred",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not _poll_seconds_plausible(args.poll_seconds):
         parser.error("--poll-seconds must be finite, positive, and <= 3600")
     load_dotenv()
@@ -2491,4 +2492,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
