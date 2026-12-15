@@ -4233,3 +4233,28 @@ def test_review_command_with_non_bool_draft_is_dropped(tmp_path):
     worker._drain_commands(limit=5)
     assert store.pending_commands() == []
     assert store.claim_next(worker_id="probe") is None
+
+
+def test_changed_symbols_dedupes_caps_and_skips_malformed_entries():
+    """#1699: _changed_symbols had no direct coverage — its dedupe,
+    cap, and shape guards were deletable with the suite green.
+    Pin: first-seen dedupe order, cap (incl. 0/negative -> []),
+    non-dict/non-str-patch skips, multi-file accumulation, and
+    added-line-only matching."""
+    from delivery.worker import _changed_symbols
+
+    files = [
+        {"patch": "+def a():\n+def a():\n+class B:\n def ignored():\n+x"},
+        {"patch": "+async def c():\n+def a():"},
+        "junk",
+        {"patch": 123},
+        {},
+        {"patch": None},
+    ]
+    assert _changed_symbols(files) == ["a", "B", "c"]
+    assert _changed_symbols(files, cap=2) == ["a", "B"]
+    assert _changed_symbols(files, cap=1) == ["a"]
+    assert _changed_symbols(files, cap=0) == []
+    assert _changed_symbols(files, cap=-3) == []
+    assert _changed_symbols([]) == []
+    assert _changed_symbols([{"patch": "+no def here\n-removed\n+ x = 1"}]) == []
