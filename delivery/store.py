@@ -33,6 +33,13 @@ DEFAULT_MAX_ATTEMPTS = 5
 # 60s is ~12 missed ticks — a detectable stall without false positives
 # on a live-but-idle worker (#568).
 WORKER_HEARTBEAT_STALE_AFTER_S = 60.0
+# A reserved spend attempt older than this at job resurrection (#1838)
+# is settled at its reservation bound instead of blocking the
+# resurrected job forever: every provider send is hard-timeout-bounded
+# far below this, so an identity-less reservation this old cannot
+# still be in flight — but it may have been billed, so the bound
+# stays charged against the job's cap.
+RESURRECTION_ORPHAN_MIN_AGE_S = 3600.0
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
@@ -1097,6 +1104,62 @@ class DeliveryStore:
                         "updated_at = ? WHERE job_id = ?",
                         (now, job_id),
                     )
+                    # #1838: an orphaned reserved attempt (worker died
+                    # between the reservation and the response journal)
+                    # would re-block the resurrected job at its first
+                    # send — reserve_attempt refuses while a reserved
+                    # row stands and cached_response refuses on one
+                    # too. One far older than any provider send can
+                    # take, with no journalled response identity for
+                    # crash recovery to settle, is settled here at its
+                    # reservation bound: the money stays charged, the
+                    # request fingerprint is superseded (kept for
+                    # audit) so the fresh incarnation re-sends under a
+                    # new attempt, and resurrection_superseded lets
+                    # cached_response skip this accounted-but-unusable
+                    # row. Fresh reservations and journalled ones
+                    # (recoverable via _recover_budgeted_response)
+                    # stay untouched.
+                    orphans = conn.execute(
+                        "SELECT attempt_id, reserved_usd, details_json, "
+                        "created_at FROM spend_attempts "
+                        "WHERE job_id = ? AND state = 'reserved'",
+                        (job_id,),
+                    ).fetchall()
+                    for attempt_id, reserved_usd, details_json, created_at in orphans:
+                        if now - created_at < RESURRECTION_ORPHAN_MIN_AGE_S:
+                            continue
+                        details = _loads_spend_details(details_json)
+                        if details.get("generation_id") and isinstance(
+                            details.get("response_content"), str
+                        ):
+                            continue
+                        settled_details = dict(details)
+                        fingerprint = settled_details.pop("request_fingerprint", None)
+                        if fingerprint is not None:
+                            settled_details["superseded_request_fingerprint"] = (
+                                fingerprint
+                            )
+                        settled_details.update(
+                            {
+                                "attestation_valid": False,
+                                "cost_basis": "reservation_bound_at_resurrection",
+                                "resurrection_superseded": True,
+                            }
+                        )
+                        conn.execute(
+                            "UPDATE spend_attempts SET actual_usd = ?, "
+                            "state = 'settled', details_json = ?, settled_at = ? "
+                            "WHERE job_id = ? AND attempt_id = ? "
+                            "AND state = 'reserved'",
+                            (
+                                reserved_usd,
+                                json.dumps(settled_details, sort_keys=True),
+                                now,
+                                job_id,
+                                attempt_id,
+                            ),
+                        )
             conn.execute(
                 "INSERT INTO webhook_deliveries VALUES (?, ?, ?, ?)",
                 (delivery_id, payload_sha256, job_id, now),

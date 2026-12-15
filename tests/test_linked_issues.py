@@ -1,5 +1,7 @@
 """TDD for engine.linked_issues: Closes/Fixes/Refs #N context (issue #19)."""
 
+import time
+
 from engine.linked_issues import (
     MAX_ISSUE_BODY_CHARS,
     MAX_LINKED_TOTAL_CHARS,
@@ -316,3 +318,31 @@ def test_parse_linked_issue_numbers_ignores_code_spans_fences_and_indented_block
         parse_linked_issue_numbers("~~~\nCloses #42\n~~~ Closes #43\nCloses #5") == []
     )
     assert parse_linked_issue_numbers("~~~Closes #42~~~\nCloses #5") == []
+
+
+def test_parse_linked_issue_numbers_linear_on_pathological_fence_runs():
+    """Regression #1792/#1824: the fence passes must stay linear.
+
+    A single line of 65k tildes (GitHub's PR-body cap) and 50k of
+    repeated ``` openers used to cost ~2s and ~5s of worker CPU per
+    review in `_FENCED_BLOCK_RE` backtracking and per-run scans to
+    end-of-text. Both shapes now take one pass; the bound is loose
+    enough for a slow CI runner and still fails on the quadratic code.
+    """
+    budget = 1.5
+    started = time.monotonic()
+    assert parse_linked_issue_numbers("~" * 65000 + "\nCloses #1\n") == []
+    assert time.monotonic() - started < budget
+
+    started = time.monotonic()
+    assert parse_linked_issue_numbers("```a\n" * 10000) == []
+    assert time.monotonic() - started < budget
+
+
+def test_parse_linked_issue_numbers_large_closed_fence_body_keeps_real_refs():
+    """The linear fence scan still separates closed fences from prose in
+    a large body: references inside thousands of closed blocks are
+    ignored while the prose reference beside them survives."""
+    blocks = "```text\nCloses #99\n```\n"
+    body = blocks * 2000 + "Closes #7\n" + blocks * 500
+    assert parse_linked_issue_numbers(body) == [7]

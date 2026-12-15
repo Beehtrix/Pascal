@@ -425,6 +425,20 @@ def _changed_symbols(files: list[dict], *, cap: int = 10) -> list[str]:
     return symbols
 
 
+def _bounded_int_text(value) -> str | None:
+    """str() of a plain int within the digit limit, else None (#1700).
+
+    A stored finding/result row can carry a huge-int line (legacy or
+    imported `result_json`) whose str() raises ValueError past the
+    int digit limit; render sites degrade instead of crashing.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if abs(value) >= 10**18:
+        return None
+    return str(value)
+
+
 def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     """Deterministic `@pascal explain` reply from a stored finding.
 
@@ -441,17 +455,10 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     # limit — degrade to the bare path so the reply still posts and the
     # command is consumed, instead of fail-and-retry forever. The same
     # bound guards index/total defensively.
-    def _bounded_int(value) -> str | None:
-        if isinstance(value, bool) or not isinstance(value, int):
-            return None
-        if abs(value) >= 10**18:
-            return None
-        return str(value)
-
-    line_text = _bounded_int(line)
+    line_text = _bounded_int_text(line)
     where = f"{path}:{line_text}" if line_text is not None else path
-    index_text = _bounded_int(index) or "?"
-    total_text = _bounded_int(total) or "?"
+    index_text = _bounded_int_text(index) or "?"
+    total_text = _bounded_int_text(total) or "?"
     return (
         f"Finding #{index_text} of {total_text} at `{where}`:\n\n{body}\n\n"
         "— Pascal (push a new commit to re-run the review on the updated head)"
@@ -1700,24 +1707,6 @@ class DeliveryWorker:
             )
             return []
 
-    @staticmethod
-    def _usable_file_path(file) -> str | None:
-        """Usable path for a repo-context candidate (#1078).
-
-        Same idiom as `engine.gate.file_path_key` (#1040): only a
-        non-empty string `filename` may shadow `path`; anything else
-        defers to a string `path`. Duplicated locally because the gate
-        helper lands in its own PR (#1080) — converging on one import
-        is a follow-up once that merges.
-        """
-        if not isinstance(file, dict):
-            return None
-        filename = file.get("filename")
-        if isinstance(filename, str) and filename:
-            return filename
-        path = file.get("path")
-        return path if isinstance(path, str) and path else None
-
     def _add_repo_context(self, claim: JobClaim, files: list[dict]) -> None:
         """Fetch surrounding file text at the queued head SHA for the prompt.
 
@@ -1743,7 +1732,7 @@ class DeliveryWorker:
                 isinstance(f, dict)
                 and isinstance(f.get("patch"), str)
                 and bool(f.get("patch"))
-                and self._usable_file_path(f) is not None
+                and file_path_key(f) is not None
             )
 
         candidates = sorted(
@@ -1755,7 +1744,7 @@ class DeliveryWorker:
             return
 
         def fetch(f: dict) -> str | None:
-            name = self._usable_file_path(f)
+            name = file_path_key(f)
             try:
                 text = self.github.get_file_contents(
                     claim.repo,
@@ -1976,7 +1965,17 @@ class DeliveryWorker:
                 # the entry on its one line.
                 safe_path = _marker_safe(" ".join(path.splitlines()).replace("`", "'"))
                 safe_title = _marker_safe(" ".join(title.splitlines()))
-                lines.append(f"- `{safe_path}:{line}` {safe_title}")
+                # #1773: the same huge-int shape compose_explain_reply
+                # degrades (#1700) reaches this render site through a
+                # legacy/imported stored result — an unguarded f-string
+                # raises ValueError before the POST claim and the job
+                # retry-crashes to dead-letter. Degrade to the bare path
+                # and keep the entry.
+                line_text = _bounded_int_text(line)
+                where = (
+                    f"{safe_path}:{line_text}" if line_text is not None else safe_path
+                )
+                lines.append(f"- `{where}` {safe_title}")
                 if isinstance(entry.get("head_sha"), str) and entry["head_sha"]:
                     head_sha = entry["head_sha"]
             if lines:

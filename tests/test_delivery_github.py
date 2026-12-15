@@ -47,6 +47,14 @@ def _key_file(tmp_path):
     return path, key.public_key()
 
 
+def _raise_no_diff(*args, **kwargs):
+    """Diff-media-type fetch unavailable (#1840 tests that exercise
+    the fail-closed marking must stub this: a real fetch would be
+    network I/O, and failure keeps patch_omitted — the behavior
+    those tests assert)."""
+    raise RuntimeError("diff fetch unavailable")
+
+
 def test_app_jwt_uses_rs256_and_github_claim_window(tmp_path, monkeypatch):
     path, public_key = _key_file(tmp_path)
     now = 1_800_000_000
@@ -553,6 +561,7 @@ def test_list_pull_files_marks_omitted_patch_with_changes(tmp_path, monkeypatch)
     patchless zero-count entries (binary) normalize to ""."""
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_text", _raise_no_diff)
     payload = [
         {
             "filename": "img.png",
@@ -609,6 +618,7 @@ def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkey
     the guard must only fail closed for files that WILL be reviewed."""
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_text", _raise_no_diff)
     payload = [
         # Vendored bundle: counted change, no patch (the real #186 shape).
         {
@@ -663,6 +673,124 @@ def test_list_pull_files_exempts_skipped_paths_from_patch_guard(tmp_path, monkey
     assert still_marked == [
         {"filename": "src/big.py", "patch": "", "patch_omitted": True}
     ]
+
+
+def test_list_pull_files_fills_withheld_patch_from_diff_endpoint(tmp_path, monkeypatch):
+    """#1840: a counted file whose patch the files API withheld is
+    filled from the diff media type (one bounded fetch, split per
+    file), so one oversized file no longer blocks the whole PR.
+    Deletions key on the '---' path ('+++' is /dev/null); renames
+    key on the new '+++' path."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    payload = [
+        {"filename": "big.py", "additions": 50, "deletions": 2, "patch": None},
+        {"filename": "gone.py", "additions": 0, "deletions": 9, "patch": None},
+        {"filename": "new.py", "additions": 3, "deletions": 0, "patch": None},
+        {
+            "filename": "a.py",
+            "additions": 1,
+            "deletions": 0,
+            "patch": "@@ -1 +1 @@\n-a\n+b",
+        },
+    ]
+    monkeypatch.setattr(app, "_api_json", lambda *a, **k: list(payload))
+    diff = (
+        "diff --git a/big.py b/big.py\n"
+        "index 111..222 100644\n"
+        "--- a/big.py\n"
+        "+++ b/big.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " ctx\n"
+        "-old\n"
+        "--- not a header (removed line)\n"
+        "+new\n"
+        "diff --git a/gone.py b/gone.py\n"
+        "deleted file mode 100644\n"
+        "--- a/gone.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,2 +0,0 @@\n"
+        "-x\n"
+        "-y\n"
+        "diff --git a/old.py b/new.py\n"
+        "rename from old.py\n"
+        "rename to new.py\n"
+        "--- a/old.py\n"
+        "+++ b/new.py\n"
+        "@@ -1 +1,2 @@\n"
+        " ctx\n"
+        "+added\n"
+    )
+    seen = {}
+
+    def fake_diff(method, api_path, installation_id, accept=None):
+        seen.update(method=method, path=api_path, accept=accept)
+        return diff
+
+    monkeypatch.setattr(app, "_api_text", fake_diff)
+    out = app.list_pull_files("owner/repo", 17, 3)
+    assert seen == {
+        "method": "GET",
+        "path": "/repos/owner/repo/pulls/17",
+        "accept": "application/vnd.github.diff",
+    }
+    assert out[0] == {
+        "filename": "big.py",
+        "patch": "@@ -1,2 +1,3 @@\n ctx\n-old\n--- not a header (removed line)\n+new",
+    }
+    assert out[1] == {"filename": "gone.py", "patch": "@@ -1,2 +0,0 @@\n-x\n-y"}
+    assert out[2] == {"filename": "new.py", "patch": "@@ -1 +1,2 @@\n ctx\n+added"}
+    assert out[3] == {"filename": "a.py", "patch": "@@ -1 +1 @@\n-a\n+b"}
+
+
+def test_list_pull_files_keeps_marking_when_diff_fetch_fails_or_misses(
+    tmp_path, monkeypatch
+):
+    """#1840 fail-closed: diff fetch raising, or returning a diff
+    without the withheld file's hunks, keeps patch_omitted so the
+    worker still blocks instead of reviewing a silently
+    incomplete diff. No omitted rows -> no diff fetch at all."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {"filename": "big.py", "additions": 5, "deletions": 0, "patch": None}
+        ],
+    )
+    monkeypatch.setattr(app, "_api_text", _raise_no_diff)
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": "big.py", "patch": "", "patch_omitted": True}
+    ]
+    monkeypatch.setattr(
+        app,
+        "_api_text",
+        lambda *a, **k: (
+            "diff --git a/other.py b/other.py\n--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-a\n+b\n"
+        ),
+    )
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": "big.py", "patch": "", "patch_omitted": True}
+    ]
+    calls = []
+    monkeypatch.setattr(app, "_api_text", lambda *a, **k: calls.append(a) or "")
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {
+                "filename": "a.py",
+                "additions": 1,
+                "deletions": 0,
+                "patch": "@@ -1 +1 @@\n-a\n+b",
+            }
+        ],
+    )
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": "a.py", "patch": "@@ -1 +1 @@\n-a\n+b"}
+    ]
+    assert calls == []
 
 
 def test_get_file_contents_decodes_base64_at_pinned_ref(tmp_path, monkeypatch):

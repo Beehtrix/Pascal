@@ -1420,6 +1420,65 @@ def test_per_file_verify_refutes_after_union(monkeypatch):
     assert out == []
 
 
+def test_per_file_verify_splits_budget_equally_with_batches(monkeypatch):
+    """Regression #1825: with verification on, the batches and the verify
+    pass must split the review budget into the same batches+1 shares, so
+    the per-RPC caps sum to the budget instead of over-allocating it."""
+    payload = json.dumps(
+        [
+            {
+                "path": "a.py",
+                "line": 10,
+                "severity": "major",
+                "category": "correctness",
+                "title": "Bug",
+                "body": "b",
+                "confidence": 0.9,
+            }
+        ]
+    )
+    verdicts = '[{"index": 0, "verdict": "confirmed", "evidence": "real"}]'
+
+    def _fresh_chat():
+        responses = iter([payload, payload, verdicts])
+
+        def fake_chat(messages, settings, prompt_version, **kwargs):
+            return next(responses)
+
+        return fake_chat
+
+    monkeypatch.setattr(
+        reviewer, "_group_files_for_review", lambda files: [[files[0]], [files[1]]]
+    )
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -9 +10 @@\n+y"},
+    ]
+    shares = []
+
+    class FakeBudget:
+        def for_batch(self, n):
+            shares.append(n)
+            return f"share-{n}"
+
+    monkeypatch.setattr(reviewer, "chat", _fresh_chat())
+    reviewer.review_pr(
+        pr, _settings(verify=True, pass_mode="per_file"), budget=FakeBudget()
+    )
+    # 2 batches + the verify pass, all on the same 3-way split.
+    assert shares == [3, 3]
+
+    # Verify off: the batches split the whole budget; the verify share is
+    # computed but unused, and matches the batch split.
+    shares.clear()
+    monkeypatch.setattr(reviewer, "chat", _fresh_chat())
+    reviewer.review_pr(
+        pr, _settings(verify=False, pass_mode="per_file"), budget=FakeBudget()
+    )
+    assert shares[0] == 2
+
+
 @pytest.mark.parametrize("pass_mode", ["single", "per_file", "experts"])
 def test_verify_skipped_without_budget_sets_flag_and_logs(
     monkeypatch, caplog, pass_mode
@@ -1632,3 +1691,12 @@ def test_review_files_batch_tolerates_files_none_163(monkeypatch):
         {"title": "t", "body": "b", "files": None}, None, _settings(), budget=None
     )
     assert out == []
+
+
+def test_group_files_docstring_threshold_1817():
+    """Regression #1817: docstring must name the real threshold —
+    tokens over patch+context > max_tokens_per_call - PROMPT_OVERHEAD_TOKENS."""
+    doc = reviewer._group_files_for_review.__doc__ or ""
+    assert "patch > max_tokens_per_call" not in doc
+    assert "max_tokens_per_call - PROMPT_OVERHEAD_TOKENS" in " ".join(doc.split())
+    assert "patch + context" in " ".join(doc.split())

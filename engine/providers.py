@@ -120,7 +120,7 @@ CATALOG_TTL_S = 3600.0
 # Event, then re-read the cache. Distinct keys still fetch in
 # parallel, so the _catalogs cold burst stays a burst.
 _CATALOG_CACHE_LOCK = threading.Lock()
-_ENDPOINT_FLIGHTS: dict[tuple[str, str], threading.Event] = {}
+_ENDPOINT_FLIGHTS: dict[tuple[str, str, str], threading.Event] = {}
 _MAX_CATALOG_CACHE_ENTRIES = 64
 _MAX_SLUG_CACHE_ENTRIES = 256
 
@@ -131,7 +131,7 @@ def _bounded_cache_get(cache: dict, key):
 
 
 def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dict]:
-    """Endpoints for (base_url, model), TTL-cached and single-flighted.
+    """Endpoints for (base_url, model, api_key), TTL-cached and single-flighted.
 
     On a cold/stale entry exactly one caller (the leader) fetches;
     concurrent callers for the same key wait on the leader's Event
@@ -142,7 +142,12 @@ def _fetch_endpoints_cached(base_url: str, model: str, api_key: str) -> list[dic
     did not populate the cache, a follower loops and becomes the
     next leader rather than returning nothing.
     """
-    key = (base_url, model)
+    # The api_key is part of the key (#1652): a 401 degrades to [] and
+    # that [] is cached for the full TTL, so keying on (base_url, model)
+    # alone let a failed credential poison a second route carrying the
+    # same base+model with a good key inside one chat() call — the good
+    # key was never issued a fetch and the budgeted chain failed closed.
+    key = (base_url, model, api_key)
     while True:
         cached = _bounded_cache_get(_catalog_cache, key)
         now = time.monotonic()
@@ -336,8 +341,8 @@ def read_bounded(
 # cache — one dead API costs one timeout window, not one per candidate.
 _MAX_PARALLEL_FETCHES = 8
 
-# (base_url, model) -> (fetched_at, endpoints payload)
-_catalog_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+# (base_url, model, api_key) -> (fetched_at, endpoints payload)
+_catalog_cache: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
 
 
 class OverBudgetError(Exception):
@@ -851,7 +856,7 @@ def cheapest_provider_slug(
 
 
 def _catalogs(base_url: str, models: list[str], api_key: str) -> dict[str, list[dict]]:
-    """Endpoints per model, one fetch per cold (base_url, model), parallel.
+    """Endpoints per model, one fetch per cold (base_url, model, api_key).
 
     Shares ``_catalog_cache`` with the single-model pin path; empty
     results are cached too, so a model that is not on OpenRouter does
@@ -860,7 +865,7 @@ def _catalogs(base_url: str, models: list[str], api_key: str) -> dict[str, list[
     now = time.monotonic()
     catalogs, cold = {}, []
     for m in models:
-        cached = _bounded_cache_get(_catalog_cache, (base_url, m))
+        cached = _bounded_cache_get(_catalog_cache, (base_url, m, api_key))
         if cached is not None and now - cached[0] < CATALOG_TTL_S:
             catalogs[m] = cached[1]
         else:

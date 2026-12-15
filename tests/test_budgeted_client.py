@@ -3823,6 +3823,65 @@ def test_cached_response_fails_closed_on_non_dict_reserved_details():
         assert excinfo.value.recoverable is False
 
 
+def test_cached_response_skips_resurrection_superseded_settlement():
+    """#1838: a settled row the resurrection path marked
+    resurrection_superseded (aged orphan settled at its bound) is
+    accounted-but-unusable: cached_response skips it instead of
+    failing closed forever, while an unmarked settled-invalid row
+    still fails closed and a merely truthy marker does not skip."""
+    superseded = _budget_with_details(
+        "settled",
+        {"attestation_valid": False, "resurrection_superseded": True},
+    )
+    assert superseded.cached_response() is None
+    with pytest.raises(SpendAttemptUnsettled):
+        _budget_with_details("settled", {"attestation_valid": False}).cached_response()
+    with pytest.raises(SpendAttemptUnsettled):
+        _budget_with_details(
+            "settled",
+            {"attestation_valid": False, "resurrection_superseded": "yes"},
+        ).cached_response()
+
+
+class _TwoAttemptLedger:
+    def __init__(self, attempts):
+        self._attempts = attempts
+
+    def spend_attempts(self, job_id):
+        return list(self._attempts)
+
+
+def test_cached_response_skip_continues_to_older_valid_answer():
+    """#1838: the superseded skip continues the newest-first scan;
+    an older valid settled answer is still recovered underneath."""
+    ledger = _TwoAttemptLedger(
+        [
+            {
+                "attempt_id": "old",
+                "reserved_usd": "0.001",
+                "actual_usd": "0.001",
+                "state": "settled",
+                "details": {
+                    "attestation_valid": True,
+                    "response_content": "older-answer",
+                },
+            },
+            {
+                "attempt_id": "orphan",
+                "reserved_usd": "0.10",
+                "actual_usd": "0.10",
+                "state": "settled",
+                "details": {
+                    "attestation_valid": False,
+                    "resurrection_superseded": True,
+                },
+            },
+        ]
+    )
+    budget = ReviewBudget(ledger=ledger, job_id="job-1", max_completion_tokens=100)
+    assert budget.cached_response() == "older-answer"
+
+
 def test_budgeted_openai_recovery_refuses_journal_with_foreign_model(
     tmp_path, monkeypatch
 ):

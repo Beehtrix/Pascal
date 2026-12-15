@@ -2309,6 +2309,41 @@ def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
     assert worker._review_body({}, "COMMENT") == "Pascal at your service 🐶\n\n"
 
 
+def test_review_body_degrades_huge_int_addressed_line():
+    """Regression #1773: an addressed entry carrying a huge-int line
+    (legacy/imported stored result) must render the bare path instead of
+    raising ValueError from the f-string before the POST claim."""
+    worker = object.__new__(DeliveryWorker)
+    worker.review_body = "B"
+    worker.comment_body = "B"
+    for bad_line in (10**5000, -(10**5000)):
+        body = worker._review_body(
+            {
+                "addressed": [
+                    {
+                        "path": "a.py",
+                        "line": bad_line,
+                        "title": "T",
+                        "head_sha": "abc1234",
+                    }
+                ],
+                "comments": [{"x": 1}],
+            },
+            "COMMENT",
+        )
+        assert "- `a.py` T" in body
+    # Control: an ordinary line still renders with its number.
+    body = worker._review_body(
+        {
+            "addressed": [
+                {"path": "a.py", "line": 12, "title": "T", "head_sha": "abc1234"}
+            ]
+        },
+        "COMMENT",
+    )
+    assert "- `a.py:12` T" in body
+
+
 def _enqueue_mode(store, pass_mode):
     return store.enqueue_review(
         delivery_id=f"delivery-{pass_mode}",
@@ -5186,3 +5221,12 @@ def test_reconcile_known_repos_failure_schedules_bounded_retry(tmp_path, monkeyp
     assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
     worker._maybe_reconcile(t0 + 1)
     assert len(calls) == 1  # bounded retry, not every tick
+
+
+def test_worker_has_no_duplicated_usable_file_path_1809():
+    """Regression #1809: worker must not keep a local _usable_file_path
+    copy of engine.gate.file_path_key; _add_repo_context uses the import."""
+    import delivery.worker as w
+    assert not hasattr(w.DeliveryWorker, "_usable_file_path")
+    assert w.file_path_key({"filename": "a.py"}) == "a.py"
+    assert w.file_path_key({"filename": 3, "path": "b.py"}) == "b.py"
