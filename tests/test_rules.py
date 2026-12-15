@@ -670,3 +670,15 @@ def test_rule_validation_refuses_unscoped_and_poisoned_fields():
     assert ok.applies_to("x.py") and not ok.applies_to("x.rs")
     assert "severity" not in _Rule(source="s", text="t").as_payload()
     assert _Rule(source="s", text="t", severity="nit").as_payload()["severity"] == "nit"
+
+def test_context_files_invalid_entries_do_not_evict_valid_tail():
+    """Regression #158: _clean_context_files capped (5) BEFORE
+    filtering invalid paths — five ../ entries evicted the valid
+    trailing good.yaml, yielding (). Filter-then-cap, mirroring
+    _clean_linked_repos: invalid entries never spend cap slots."""
+    toml = 'context_files = ["../a", "../b", "../c", "../d", "../e", "good.yaml", "later.yaml"]\n'
+    assert parse_repo_config(toml).context_files == ("good.yaml", "later.yaml")
+    # Duplicates likewise spend no slots (dedupe before the cap).
+    toml2 = ('context_files = ["dup.yaml", "dup.yaml", "dup.yaml", '
+             '"dup.yaml", "dup.yaml", "dup.yaml", "tail.yaml"]\n')
+    assert parse_repo_config(toml2).context_files == ("dup.yaml", "tail.yaml")

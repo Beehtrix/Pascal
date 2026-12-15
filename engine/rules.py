@@ -265,17 +265,38 @@ def _clean_linked_repos(value: object) -> tuple[str, ...]:
 
 
 def _clean_context_files(value: object) -> tuple[str, ...]:
-    """Validate @file:/plain repo-relative contract paths (#27)."""
-    cleaned = []
-    for raw in _clean_str_list(value, _MAX_CONTEXT_FILES):
-        path = raw[len("@file:"):].strip() if raw.startswith("@file:") else raw
+    """Validate @file:/plain repo-relative contract paths (#27).
+
+    Filter-then-cap (#158, mirroring _clean_linked_repos): invalid
+    paths and duplicates are dropped BEFORE the _MAX_CONTEXT_FILES
+    cap, so five ../ entries (or repeated duplicates) cannot evict
+    a valid trailing entry from the bounded list. Dedupe happens on
+    the normalized path (@file: stripped), first occurrence wins —
+    "@file:openapi.yaml" and "openapi.yaml" are one entry.
+    """
+    if not isinstance(value, list):
+        return ()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            continue
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        path = stripped[len("@file:"):].strip() if stripped.startswith("@file:") else stripped
         if (
-            path
-            and not path.startswith("/")
-            and all(part not in ("", ".", "..") for part in path.split("/"))
+            not path
+            or path.startswith("/")
+            or any(part in ("", ".", "..") for part in path.split("/"))
+            or path in seen
         ):
-            cleaned.append(path)
-    return tuple(dict.fromkeys(cleaned))
+            continue
+        seen.add(path)
+        cleaned.append(path)
+        if len(cleaned) >= _MAX_CONTEXT_FILES:
+            break
+    return tuple(cleaned)
 
 
 def effective_settings(settings, config: RepoConfig):
