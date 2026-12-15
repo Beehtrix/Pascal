@@ -507,6 +507,10 @@ class GitLabClient:
             }
             for entry in results[:10]  # #1676: enforce per_page=10 on the way in
             if isinstance(entry, dict)
+            # #1732 (#1684 GitHub twin): skip path-less hits instead of
+            # manufacturing {"path": ""} entries that spend the
+            # worker's cross-repo budget/slots uncited.
+            and isinstance(entry.get("path"), str) and entry["path"]
         ]
 
     def create_issue_comment(

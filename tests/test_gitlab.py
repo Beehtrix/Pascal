@@ -268,6 +268,20 @@ def test_search_code_maps_blob_hits():
     assert "scope=blobs" in request.full_url
 
 
+def test_search_code_skips_hits_without_usable_path():
+    """Regression #1732 (#1684 GitLab twin): path-less hits are
+    skipped instead of emitted as {"path": ""}."""
+    client = _client([("/search", [
+        {"path": 123, "data": "hit"},
+        {"path": "", "data": "hit2"},
+        {"data": "no-path"},
+        {"path": "ok.py", "data": "hit3"},
+    ])])
+    assert client.search_code("g/p", "sym", 1) == [
+        {"path": "ok.py", "snippet": "hit3"},
+    ]
+
+
 def test_search_code_caps_hits_to_requested_page():
     """Regression #1676 (GitLab twin): per_page=10 enforced on the
     way in; overlong path capped like the snippet."""
