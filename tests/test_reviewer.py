@@ -1288,3 +1288,38 @@ def test_group_files_byte_estimate_and_overhead_reserve():
     batches = _group_files_for_review(files, max_files_per_call=5, max_tokens_per_call=8000)
     assert [len(b) for b in batches] == [3]
     assert PROMPT_OVERHEAD_TOKENS > 0
+
+
+def test_parse_findings_v8_mismatched_quote_debug_logged_not_joined(caplog):
+    """Regression #159: v8 accepted mismatched-quote findings but
+    the promised warning was a dead ``pass`` — nothing logged, and
+    the joined source_text was built only for the discarded check.
+    Mismatch now logs at debug; matching quotes stay silent; the
+    finding is accepted either way (v8 permissive contract)."""
+    import logging
+
+    pr = {"files": [{"patch": "@@ -1 +1 @@\n+actual line", "context": "ctx"}]}
+    with caplog.at_level(logging.DEBUG, logger=reviewer.logger.name):
+        out = reviewer.parse_findings_v8(
+            '[{"evidence_quote": "not in source"}, {"evidence_quote": "actual line"}]',
+            pr,
+        )
+    assert len(out) == 2  # both accepted (permissive), pinned
+    debug = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(debug) == 1  # only the mismatched quote
+
+
+def test_parse_findings_v8_no_files_no_join_crash(caplog):
+    """#159 arm: v8 with absent/empty files accepts findings and
+    logs nothing (no source to quote-check against). The finding
+    carries an evidence_quote so the no-source path actually runs
+    the quote guard (Pascal, PR #1765): without it the test would
+    pass even if the `source_text is not None` guard were removed
+    and the code crashed on `ev not in None`."""
+    import logging
+
+    finding = '[{"path": "a.py", "line": 1, "evidence_quote": "some code"}]'
+    with caplog.at_level(logging.DEBUG, logger=reviewer.logger.name):
+        out = reviewer.parse_findings_v8(finding, {"files": []})
+    assert out == [{"path": "a.py", "line": 1, "evidence_quote": "some code"}]
+    assert [r for r in caplog.records if r.levelno == logging.DEBUG] == []
