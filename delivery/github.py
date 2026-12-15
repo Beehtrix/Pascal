@@ -351,6 +351,97 @@ class GitHubApp:
             return None
         return json.loads(raw)
 
+    def _api_text(
+        self,
+        method: str,
+        path: str,
+        installation_id: int,
+        accept: str,
+    ) -> str:
+        """Bounded text twin of _api_json (the diff media type, #1840).
+
+        Same token, timeout, and 16 MiB read cap; strict UTF-8 decode
+        so an undecodable body fails the fetch (and the caller keeps
+        the withheld-patch marking) instead of smuggling replacement
+        characters into a reviewable patch."""
+        token = self.installation_token(installation_id)
+        request = urllib.request.Request(
+            f"{GITHUB_API}{path}",
+            method=method,
+            headers={
+                "Accept": accept,
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            },
+        )
+        with self._opener.open(request, timeout=self._timeout_s) as response:
+            raw = _read_bounded(response, timeout_s=self._timeout_s)
+        return raw.decode("utf-8")
+
+    def _fetch_pull_diff(self, repo: str, number: int, installation_id: int) -> str:
+        """The full unified PR diff via the diff media type (#1840):
+        GitHub serves patches the files API withheld past its
+        per-response diff-size limit here."""
+        self._validate_pr_number(number)
+        return self._api_text(
+            "GET",
+            f"{self._repo_path(repo)}/pulls/{number}",
+            installation_id,
+            accept="application/vnd.github.diff",
+        )
+
+    @staticmethod
+    def _diff_target_path(target: str, prefix: str) -> str:
+        """Path from a '+++ b/<path>' / '--- a/<path>' diff header.
+
+        Git C-quotes unusual paths ('"b/sp ace"'); only the plain
+        ASCII escapes are unwound here — a path this cannot reproduce
+        simply misses its files-API row and stays patch_omitted
+        (fail-closed in the worker). A trailing tab+timestamp after
+        the path is dropped."""
+        target = target.split("\t", 1)[0].strip()
+        if len(target) >= 2 and target.startswith('"') and target.endswith('"'):
+            target = target[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        if target.startswith(prefix):
+            target = target[len(prefix) :]
+        return target
+
+    @classmethod
+    def _split_diff_patches(cls, diff: str) -> dict[str, str]:
+        """Split a unified PR diff into per-file hunks keyed by path
+        (#1840), in the files-API patch shape (first '@@' hunk to the
+        next file's 'diff --git' header). Deletions key on the '---'
+        path ('+++' is /dev/null); renames key on the '+++' (new)
+        path, matching the files-API filename. Sections with no
+        hunks (binary/mode-only) yield no entry."""
+        patches: dict[str, str] = {}
+        path: str | None = None
+        fallback: str | None = None
+        hunks: list[str] = []
+
+        def flush() -> None:
+            key = path if path is not None else fallback
+            if key and hunks:
+                patches[key] = "\n".join(hunks)
+
+        for line in diff.splitlines():
+            if line.startswith("diff --git "):
+                flush()
+                path = fallback = None
+                hunks = []
+            elif line.startswith("+++ ") and not hunks:
+                target = cls._diff_target_path(line[4:], "b/")
+                if target != "/dev/null":
+                    path = target
+            elif line.startswith("--- ") and not hunks:
+                target = cls._diff_target_path(line[4:], "a/")
+                if target != "/dev/null":
+                    fallback = target
+            elif line.startswith("@@") or hunks:
+                hunks.append(line)
+        flush()
+        return patches
+
     def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
         """Fetch current PR metadata, including the current head SHA."""
         self._validate_pr_number(number)
@@ -441,8 +532,27 @@ class GitHubApp:
                         projected["patch_omitted"] = True
                 files.append(projected)
             if len(result) < 100:
-                return files
-        raise ValueError("pull request exceeds the supported 3000-file page bound")
+                break
+        else:
+            raise ValueError("pull request exceeds the supported 3000-file page bound")
+        # #1840: a withheld patch (above) is usually just GitHub's
+        # per-response diff-size limit, not an unreviewable file —
+        # the diff media type still serves the full patch. Fill
+        # omitted rows from one bounded fetch; on ANY failure keep
+        # the marking and let the worker block deterministically
+        # (fail-closed, never a silently incomplete review).
+        if any(f.get("patch_omitted") for f in files):
+            try:
+                patches = self._split_diff_patches(
+                    self._fetch_pull_diff(repo, number, installation_id)
+                )
+            except Exception:  # noqa: BLE001 — fallback only; marking stands
+                patches = {}
+            for f in files:
+                if f.get("patch_omitted") and f["filename"] in patches:
+                    f["patch"] = patches[f["filename"]]
+                    del f["patch_omitted"]
+        return files
 
     def compare_pull_files(
         self,
