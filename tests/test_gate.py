@@ -467,3 +467,21 @@ def test_dedupe_keeps_a_blocker_near_a_more_confident_minor():
 
     assert dedupe([minor, blocker]) == [blocker]
     assert apply_gate([minor, blocker], 0.7, False) == [blocker]
+
+def test_duplicate_file_entries_union_added_lines():
+    """Regression #157: duplicate file entries for one path assigned
+    (not unioned) into added_by_path, so only the last entry's hunks
+    survived and a finding on line 1 (first entry) was rejected
+    line_not_added. Added-line sets union across duplicate entries."""
+    from engine.gate import filter_added_line_comments
+
+    files = [
+        {"path": "a.py", "patch": "@@ -0,0 +1,1 @@\n+one"},
+        {"path": "a.py", "patch": "@@ -9,0 +10,1 @@\n+ten"},
+    ]
+    c1 = _c(path="a.py", line=1, title="first")
+    c10 = _c(path="a.py", line=10, title="tenth")
+    c5 = _c(path="a.py", line=5, title="never added")
+    valid, rejected = filter_added_line_comments([c1, c10, c5], files)
+    assert valid == [c1, c10]
+    assert rejected == [{"title": "never added", "reason": "line_not_added"}]
