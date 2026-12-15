@@ -68,23 +68,36 @@ cat "$FAKE_REVIEWS_JSON"
 """
 
 
+def _review(
+    state: str,
+    *,
+    commit_id: str = HEAD_SHA,
+    body: str | None = None,
+) -> dict:
+    if body is None:
+        body = f"LGTM <!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{commit_id} -->"
+    return {
+        "user": {"login": "pascal-review[bot]"},
+        "commit_id": commit_id,
+        "state": state,
+        "body": body,
+    }
+
+
 def _run_gate(
     tmp_path: Path,
     *,
     head_repo: str,
-    approved: bool,
+    approved: bool = True,
     post_exit: str = "0",
     get_fail: bool = False,
     null_user_approved: bool = False,
+    reviews_pages: list | None = None,
 ) -> tuple[int, str]:
-    if approved:
-        review = {
-            "user": {"login": "pascal-review[bot]"},
-            "commit_id": HEAD_SHA,
-            "state": "APPROVED",
-            "body": f"LGTM <!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{HEAD_SHA} -->",
-        }
-        pages: list = [[review]]
+    if reviews_pages is not None:
+        pages = reviews_pages
+    elif approved:
+        pages = [[_review("APPROVED")]]
         if null_user_approved:
             # A review record whose user is null must not crash the
             # filter (#1839); it precedes the real approval.
@@ -141,6 +154,16 @@ def _run_gate(
 
 def _posts(calls: str) -> list[str]:
     return [line for line in calls.splitlines() if " -X POST " in line]
+
+
+def _posted_state(calls: str) -> str:
+    posts = _posts(calls)
+    assert len(posts) == 1
+    if "state=success" in posts[0]:
+        return "success"
+    if "state=failure" in posts[0]:
+        return "failure"
+    raise AssertionError(f"unexpected status POST: {posts[0]}")
 
 
 pytestmark = pytest.mark.skipif(
@@ -224,3 +247,75 @@ def test_null_user_review_does_not_crash_filter(tmp_path: Path) -> None:
     posts = _posts(calls)
     assert len(posts) == 1
     assert "state=success" in posts[0]
+
+
+@pytest.mark.parametrize(
+    "reviews_pages",
+    [
+        # Latest decisive review wins: a later CHANGES_REQUESTED on the
+        # same head supersedes the earlier APPROVED.
+        [[_review("APPROVED"), _review("CHANGES_REQUESTED", body="still broken")]],
+        # An approval whose commit_id is not the current head fails even
+        # if the marker happens to name the current head.
+        [
+            [
+                _review(
+                    "APPROVED",
+                    commit_id="b" * 40,
+                    body=f"LGTM <!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{HEAD_SHA} -->",
+                )
+            ]
+        ],
+        # Marker naming a different PR number fails.
+        [
+            [
+                _review(
+                    "APPROVED",
+                    body=f"LGTM <!-- pascal:lgtm:{REPO}#999:{HEAD_SHA} -->",
+                )
+            ]
+        ],
+        # Marker naming a different head SHA fails even when commit_id
+        # matches the head.
+        [
+            [
+                _review(
+                    "APPROVED",
+                    body=f"LGTM <!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{'b' * 40} -->",
+                )
+            ]
+        ],
+        # A COMMENTED review is not decisive, even with an approval marker.
+        [
+            [
+                _review(
+                    "COMMENTED",
+                    body=f"LGTM <!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{HEAD_SHA} -->",
+                )
+            ]
+        ],
+        # No decisive review at the head fails closed.
+        [[]],
+    ],
+)
+def test_verdict_fails_closed_unless_latest_decisive_review_approves_exact_head(
+    tmp_path: Path, reviews_pages: list
+) -> None:
+    """#1869: pin the gate's verdict selection — latest decisive review
+    must be an APPROVED on the exact head whose marker names this PR
+    and head."""
+    code, calls = _run_gate(tmp_path, head_repo=REPO, reviews_pages=reviews_pages)
+    assert code == 0
+    assert _posted_state(calls) == "failure"
+
+
+def test_verdict_changes_requested_then_approved_passes_across_pages(
+    tmp_path: Path,
+) -> None:
+    """#1869: decisive-review order is the flattened submission order
+    across paginated reviews, and a later APPROVED supersedes an
+    earlier CHANGES_REQUESTED on the same head."""
+    pages = [[_review("CHANGES_REQUESTED", body="fix")], [_review("APPROVED")]]
+    code, calls = _run_gate(tmp_path, head_repo=REPO, reviews_pages=pages)
+    assert code == 0
+    assert _posted_state(calls) == "success"
