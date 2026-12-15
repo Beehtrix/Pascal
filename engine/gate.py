@@ -158,7 +158,13 @@ def filter_added_line_comments(
         if path:
             patch = file.get("patch")
             if patch:
-                added_by_path[path] = changed_right_lines(patch)
+                # Union across duplicate entries for one path (#157):
+                # assignment kept only the last entry's hunks, so a
+                # finding on an earlier entry's added line was
+                # rejected line_not_added.
+                added_by_path.setdefault(path, set()).update(
+                    changed_right_lines(patch)
+                )
 
     valid = []
     rejected = []
