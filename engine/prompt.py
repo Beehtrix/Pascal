@@ -688,6 +688,7 @@ def _rules_payload(rules: list | None) -> list[dict]:
         payload.append(entry)
     return payload
 
+
 def _linked_issues_payload(linked_issues: list | None) -> list[dict]:
     """Linked-issue context (issue #19) as untrusted prompt data.
 
@@ -1364,9 +1365,15 @@ def build_messages(
     context field had to be added twice (the drift class behind
     #45/#64). Only the system string differs."""
     return _build_messages_with_system(
-        SYSTEM, title, body, files, rules=rules,
-        linked_issues=linked_issues, memory=memory,
-        contracts=contracts, update_diff=update_diff,
+        SYSTEM,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+        update_diff=update_diff,
     )
 
 
@@ -1521,9 +1528,15 @@ def build_messages_v15(
     if update_diff:
         system += _FOLLOWUP_SUMMARY_INSTRUCTION
     return _build_messages_with_system(
-        system, title, body, files, rules=rules,
-        linked_issues=linked_issues, memory=memory,
-        contracts=contracts, update_diff=update_diff,
+        system,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+        update_diff=update_diff,
     )
 
 
@@ -1548,9 +1561,15 @@ def build_messages_v16(
     if update_diff:
         system += _FOLLOWUP_INTENT_INSTRUCTION
     return _build_messages_with_system(
-        system, title, body, files, rules=rules,
-        linked_issues=linked_issues, memory=memory,
-        contracts=contracts, update_diff=update_diff,
+        system,
+        title,
+        body,
+        files,
+        rules=rules,
+        linked_issues=linked_issues,
+        memory=memory,
+        contracts=contracts,
+        update_diff=update_diff,
     )
 
 

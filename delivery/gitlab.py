@@ -144,7 +144,9 @@ class GitLabClient:
         return {
             "number": mr.get("iid"),
             "title": mr.get("title") if isinstance(mr.get("title"), str) else "",
-            "body": mr.get("description") if isinstance(mr.get("description"), str) else "",
+            "body": mr.get("description")
+            if isinstance(mr.get("description"), str)
+            else "",
             "state": {"opened": "open"}.get(state, state),
             "draft": mr.get("draft") is True or mr.get("work_in_progress") is True,
             "head": {"sha": diff_refs.get("head_sha") or mr.get("sha") or ""},
@@ -152,17 +154,13 @@ class GitLabClient:
                 "sha": diff_refs.get("base_sha") or "",
                 "ref": mr.get("target_branch") or "",
             },
-            "labels": [
-                {"name": label} for label in labels if isinstance(label, str)
-            ],
+            "labels": [{"name": label} for label in labels if isinstance(label, str)],
         }
 
     def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
         return self._mr_to_pr(self._get_mr(repo, number))
 
-    def list_open_pull_requests(
-        self, repo: str, installation_id: int
-    ) -> list[dict]:
+    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
         """Fetch every opened MR (#1772 reconciliation), protocol-shaped.
 
         Paging is inline rather than via `_paged_dicts` so the query
@@ -199,7 +197,8 @@ class GitLabClient:
 
     @staticmethod
     def _diffs_to_files(
-        diffs: list[dict], skip_globs: tuple[str, ...] = (),
+        diffs: list[dict],
+        skip_globs: tuple[str, ...] = (),
         mark_omitted: bool = True,
     ) -> list[dict]:
         files = []
@@ -218,7 +217,8 @@ class GitLabClient:
             withheld = (
                 diff.get("too_large") is True or diff.get("collapsed") is True
             ) and not path_skipped(
-                {"filename": diff.get("new_path"), "path": diff.get("old_path")}, skip_globs
+                {"filename": diff.get("new_path"), "path": diff.get("old_path")},
+                skip_globs,
             )
             # #1731 (#1685 _project_file twin): only a non-empty str
             # filename may pass; a truthy non-str would vanish (or,
@@ -226,8 +226,10 @@ class GitLabClient:
             new_path = diff.get("new_path")
             old_path = diff.get("old_path")
             filename = (
-                new_path if isinstance(new_path, str) and new_path
-                else old_path if isinstance(old_path, str) and old_path
+                new_path
+                if isinstance(new_path, str) and new_path
+                else old_path
+                if isinstance(old_path, str) and old_path
                 else ""
             )
             patch = diff.get("diff")
@@ -264,7 +266,10 @@ class GitLabClient:
         return files
 
     def list_pull_files(
-        self, repo: str, number: int, installation_id: int,
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
         skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
         self._validate_number(number)
@@ -275,8 +280,12 @@ class GitLabClient:
         return self._diffs_to_files(diffs, skip_globs)
 
     def compare_pull_files(
-        self, repo: str, number: int, installation_id: int,
-        prev_head_sha: str, head_sha: str,
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        prev_head_sha: str,
+        head_sha: str,
     ) -> list[dict]:
         """Diffs between two pinned refs (incremental diff, #634)."""
         self._validate_number(number)
@@ -321,8 +330,7 @@ class GitLabClient:
             result = self._api_json(
                 "GET",
                 f"/projects/{self._project_path(repo)}/repository/files/"
-                f"{quote(path, safe='')}"
-                + "?" + urlencode({"ref": ref}),
+                f"{quote(path, safe='')}" + "?" + urlencode({"ref": ref}),
             )
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -331,7 +339,11 @@ class GitLabClient:
         if not isinstance(result, dict):
             return None
         size = result.get("size")
-        if isinstance(size, int) and not isinstance(size, bool) and size > MAX_CONTENT_BYTES:
+        if (
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and size > MAX_CONTENT_BYTES
+        ):
             return None
         if result.get("encoding") != "base64":
             return None
@@ -397,14 +409,17 @@ class GitLabClient:
             raise ValueError("GitLab returned an invalid issue record")
         return {
             "number": result.get("iid"),
-            "title": result.get("title") if isinstance(result.get("title"), str) else "",
+            "title": result.get("title")
+            if isinstance(result.get("title"), str)
+            else "",
             "body": (
                 result.get("description")
-                if isinstance(result.get("description"), str) else ""
+                if isinstance(result.get("description"), str)
+                else ""
             ),
-            "state": {"opened": "open"}.get(
-                result.get("state"), result.get("state")
-            ) if isinstance(result.get("state"), str) else "",
+            "state": {"opened": "open"}.get(result.get("state"), result.get("state"))
+            if isinstance(result.get("state"), str)
+            else "",
         }
 
     def _mr_notes(self, repo: str, number: int) -> list[dict]:
@@ -413,16 +428,12 @@ class GitLabClient:
             {"sort": "asc", "order_by": "created_at"},
         )
 
-    def list_reviews(
-        self, repo: str, number: int, installation_id: int
-    ) -> list[dict]:
+    def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
         self._validate_number(number)
         return [
             {
                 "id": note.get("id"),
-                "body": note.get("body")
-                if isinstance(note.get("body"), str)
-                else "",
+                "body": note.get("body") if isinstance(note.get("body"), str) else "",
             }
             for note in self._mr_notes(repo, number)
             if not note.get("system")
@@ -431,8 +442,15 @@ class GitLabClient:
         ]
 
     def create_review(
-        self, repo: str, number: int, installation_id: int, *,
-        commit_id: str, body: str, comments: list[dict], event: str = "COMMENT",
+        self,
+        repo: str,
+        number: int,
+        installation_id: int,
+        *,
+        commit_id: str,
+        body: str,
+        comments: list[dict],
+        event: str = "COMMENT",
     ) -> int:
         self._validate_number(number)
         if not isinstance(commit_id, str) or not _SHA_RE.fullmatch(commit_id):
@@ -440,7 +458,9 @@ class GitLabClient:
         if not isinstance(body, str) or not body.strip():
             raise ValueError("review body is required for the idempotency marker")
         if event not in ("COMMENT", "APPROVE", "REQUEST_CHANGES"):
-            raise ValueError("review event must be COMMENT, APPROVE, or REQUEST_CHANGES")
+            raise ValueError(
+                "review event must be COMMENT, APPROVE, or REQUEST_CHANGES"
+            )
         # Zero inline comments is a legitimate summary-only review (e.g.
         # every diff degraded to an empty patch): the summary note alone
         # carries the idempotency marker, so post it regardless. GitLab
@@ -464,8 +484,10 @@ class GitLabClient:
             start_sha = diff_refs.get("start_sha")
             head_sha = diff_refs.get("head_sha")
             if not (
-                isinstance(base_sha, str) and base_sha
-                and isinstance(start_sha, str) and start_sha
+                isinstance(base_sha, str)
+                and base_sha
+                and isinstance(start_sha, str)
+                and start_sha
                 and head_sha == commit_id
             ):
                 raise ValueError("GitLab merge request has no diff refs for positions")
@@ -480,10 +502,13 @@ class GitLabClient:
                 line = comment.get("line")
                 side = comment.get("side", "RIGHT")
                 if (
-                    not isinstance(path, str) or not path
+                    not isinstance(path, str)
+                    or not path
                     or path.startswith("/")
                     or any(part in (".", "..") for part in path.split("/"))
-                    or isinstance(line, bool) or not isinstance(line, int) or line <= 0
+                    or isinstance(line, bool)
+                    or not isinstance(line, int)
+                    or line <= 0
                     or not isinstance(comment.get("body"), str)
                     or not comment.get("body").strip()
                     or side not in ("RIGHT", "LEFT")
@@ -508,8 +533,11 @@ class GitLabClient:
             f"/projects/{project}/merge_requests/{number}/notes",
             {"body": body},
         )
-        if not isinstance(note, dict) or not isinstance(note.get("id"), int) \
-                or isinstance(note.get("id"), bool):
+        if (
+            not isinstance(note, dict)
+            or not isinstance(note.get("id"), int)
+            or isinstance(note.get("id"), bool)
+        ):
             raise ValueError("GitLab note response has no valid id")
         for payload in positions:
             try:
@@ -535,9 +563,7 @@ class GitLabClient:
                 logger.warning("GitLab MR approve failed (%s)", type(exc).__name__)
         return note["id"]
 
-    def search_code(
-        self, repo: str, query: str, installation_id: int
-    ) -> list[dict]:
+    def search_code(self, repo: str, query: str, installation_id: int) -> list[dict]:
         """Blob search in a project for #30 context (best-effort shape).
 
         GitLab's search API returns matched blob lines in `data`;
@@ -573,7 +599,8 @@ class GitLabClient:
             # #1732 (#1684 GitHub twin): skip path-less hits instead of
             # manufacturing {"path": ""} entries that spend the
             # worker's cross-repo budget/slots uncited.
-            and isinstance(entry.get("path"), str) and entry["path"]
+            and isinstance(entry.get("path"), str)
+            and entry["path"]
         ]
 
     def create_issue_comment(
@@ -587,8 +614,11 @@ class GitLabClient:
             f"/projects/{self._project_path(repo)}/merge_requests/{number}/notes",
             {"body": body},
         )
-        if not isinstance(result, dict) or not isinstance(result.get("id"), int) \
-                or isinstance(result.get("id"), bool):
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("id"), int)
+            or isinstance(result.get("id"), bool)
+        ):
             raise ValueError("GitLab note response has no valid id")
         return result["id"]
 
@@ -602,7 +632,11 @@ class GitLabClient:
         )
         comments = []
         for discussion in discussions:
-            notes = discussion.get("notes") if isinstance(discussion.get("notes"), list) else []
+            notes = (
+                discussion.get("notes")
+                if isinstance(discussion.get("notes"), list)
+                else []
+            )
             for note in notes:
                 if not isinstance(note, dict) or note.get("system"):
                     continue
@@ -610,28 +644,39 @@ class GitLabClient:
                 if not isinstance(position, dict):
                     continue
                 path, line = position.get("new_path"), position.get("new_line")
-                if not isinstance(path, str) or isinstance(line, bool) \
-                        or not isinstance(line, int):
+                if (
+                    not isinstance(path, str)
+                    or isinstance(line, bool)
+                    or not isinstance(line, int)
+                ):
                     continue
-                comments.append({
-                    "id": note.get("id"),
-                    "path": path,
-                    "line": line,
-                                        # Non-string bodies normalize to "" (#805, the
-                    # #700 list_reviews twin): a list body is
-                    # unhashable in the worker's reaction-poll key.
-                    "body": note.get("body")
-                    if isinstance(note.get("body"), str)
-                    else "",
-                    # GitLab reaction summaries live behind a separate
-                    # award endpoint; v1 polls no reactions (see module doc).
-                    "reactions": {},
-                })
+                comments.append(
+                    {
+                        "id": note.get("id"),
+                        "path": path,
+                        "line": line,
+                        # Non-string bodies normalize to "" (#805, the
+                        # #700 list_reviews twin): a list body is
+                        # unhashable in the worker's reaction-poll key.
+                        "body": note.get("body")
+                        if isinstance(note.get("body"), str)
+                        else "",
+                        # GitLab reaction summaries live behind a separate
+                        # award endpoint; v1 polls no reactions (see module doc).
+                        "reactions": {},
+                    }
+                )
         return comments
 
     def create_status(
-        self, repo: str, sha: str, installation_id: int, state: str,
-        description: str, *, context: str = "pascal/review",
+        self,
+        repo: str,
+        sha: str,
+        installation_id: int,
+        state: str,
+        description: str,
+        *,
+        context: str = "pascal/review",
         target_url: str | None = None,
     ) -> None:
         if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
@@ -713,9 +758,7 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
         # A signed/token-valid non-object body is malformed, not an
         # ignorable event kind (#872, mirroring the GitHub twin at
         # delivery/webhook.py): 400 invalid_payload, not 202 ignored.
-        logger.warning(
-            "gitlab webhook %s rejected: invalid_payload", delivery_id
-        )
+        logger.warning("gitlab webhook %s rejected: invalid_payload", delivery_id)
         return 400, {"status": "invalid_payload"}
     if payload.get("object_kind") != "merge_request":
         return 202, {"status": "ignored"}
@@ -731,16 +774,22 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     if delivery_id == "unknown":
         return 400, {"status": "missing_delivery_id"}
     project = payload.get("project")
-    diff_refs = attrs.get("diff_refs") if isinstance(attrs.get("diff_refs"), dict) else {}
+    diff_refs = (
+        attrs.get("diff_refs") if isinstance(attrs.get("diff_refs"), dict) else {}
+    )
     repo = project.get("path_with_namespace") if isinstance(project, dict) else None
     number = attrs.get("iid")
     head_sha = diff_refs.get("head_sha")
     project_id = project.get("id") if isinstance(project, dict) else None
     if (
         not isinstance(repo, str)
-        or isinstance(number, bool) or not isinstance(number, int) or number <= 0
+        or isinstance(number, bool)
+        or not isinstance(number, int)
+        or number <= 0
         or not isinstance(head_sha, str)
-        or isinstance(project_id, bool) or not isinstance(project_id, int) or project_id <= 0
+        or isinstance(project_id, bool)
+        or not isinstance(project_id, int)
+        or project_id <= 0
     ):
         return 400, {"status": "invalid_payload"}
     try:
