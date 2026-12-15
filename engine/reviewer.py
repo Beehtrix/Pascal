@@ -446,6 +446,7 @@ def _apply_verification(
     # malformed item, and fail open (keep, flagged) solely for
     # indices with no usable verdict.
     verdicts = {}
+    seen: set[int] = set()
     duplicated: set[int] = set()
     malformed = 0
     for item in data:
@@ -480,15 +481,20 @@ def _apply_verification(
         if not 0 <= idx < len(comments):
             malformed += 1
             continue
-        if idx in verdicts or idx in duplicated:
+        if idx in seen:
             # Duplicate indices are malformed (#148): the earlier
             # last-win dict assignment silently kept whichever verdict
             # came last. Drop the index's verdict so its finding fails
             # open (kept, flagged) instead of trusting either copy.
+            # `seen` is tracked for every in-range index BEFORE
+            # verdict/evidence validation: an invalid first copy never
+            # reaches `verdicts`, so checking only `verdicts` would let
+            # a second valid copy through as if it were the sole verdict.
             duplicated.add(idx)
             verdicts.pop(idx, None)
             malformed += 1
             continue
+        seen.add(idx)
         v = item.get("verdict")
         ev = item.get("evidence")
         v = v.strip().lower() if isinstance(v, str) else v

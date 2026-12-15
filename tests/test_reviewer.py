@@ -986,3 +986,21 @@ def test_verify_duplicate_index_treated_malformed_finding_kept(monkeypatch, capl
     assert "KeepMe" in titles and "RefutedOne" in titles
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
+
+
+@pytest.mark.parametrize("order", ["invalid_first", "valid_first"])
+def test_verify_duplicate_with_invalid_copy_still_malformed(monkeypatch, caplog, order):
+    """Pascal review defect on #148: duplicate detection must track
+    seen indices before verdict validation. An invalid first copy
+    (evidence not a string) must not let a second valid refuted copy
+    through unchecked — the duplicated finding fails open flagged."""
+    import logging
+    invalid = {"index": 0, "verdict": "refuted", "evidence": 42}
+    valid = {"index": 0, "verdict": "refuted", "evidence": "guard exists"}
+    confirmed1 = {"index": 1, "verdict": "confirmed", "evidence": "yes"}
+    items = [invalid, valid, confirmed1] if order == "invalid_first" else [valid, invalid, confirmed1]
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, json.dumps(items))
+    assert titles == ["KeepMe", "RefutedOne"]
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
