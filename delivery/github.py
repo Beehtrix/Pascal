@@ -364,11 +364,15 @@ class GitHubApp:
         raw GitHub PR records already carry the protocol shape
         ({number, state, draft, head {sha}}) the sweep validates.
         """
-        base = f"{self._repo_path(repo)}/pulls"
         pulls = []
         for page in range(1, 31):
             query = urlencode({"state": "open", "per_page": 100, "page": page})
-            result = self._api_json("GET", f"{base}?{query}", installation_id)
+            # Query in the same literal as the path: a bare .../pulls
+            # literal is the PR-creation shape the capability boundary
+            # bans (#1772 review).
+            result = self._api_json(
+                "GET", f"{self._repo_path(repo)}/pulls?{query}", installation_id
+            )
             if not isinstance(result, list) or any(
                 not isinstance(pr, dict) for pr in result
             ):

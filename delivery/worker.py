@@ -613,8 +613,9 @@ class DeliveryWorker:
         _current_pr re-validates draft/closed/head before any spend.
 
         Like the retention sweep a failure is logged, never allowed
-        to stop the drain; the timestamp only advances on a completed
-        pass so a sick API retries next tick instead of hot-looping.
+        to stop the drain; a clean pass waits the full interval and a
+        pass with a failing repo waits a bounded retry delay instead
+        of being rescanned every tick against a sick API.
         """
         if (
             self._last_reconcile_at is not None
