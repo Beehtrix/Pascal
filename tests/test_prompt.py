@@ -968,3 +968,36 @@ def test_rules_payload_caps_rule_object_text():
 
     out = _rules_payload([Rule(source="a.md", text="z" * 50_000)])
     assert len(out[0]["text"]) == MAX_RULE_TEXT_CHARS
+
+
+
+
+def test_build_messages_equivalence_and_shared_assembly():
+    """Regression #162: build_messages and _build_messages_with_system
+    duplicated payload assembly (drift class #45/#64). build_messages
+    now delegates to the shared builder; outputs must be identical
+    (incl. the update_diff arm, which only build_messages had), and
+    the shared builder must itself carry update_diff so delegation
+    loses nothing."""
+    import json
+
+    from engine.prompt import SYSTEM, _build_messages_with_system, build_messages
+
+    files = [{"path": "a.py", "patch": "@@ -1 +1 @@\n+x"}]
+    ud = [{"path": "a.py", "patch": "@@ -1 +1 @@\n+y"}]
+    rules = [{"source": "r.md", "text": "be nice"}]
+    kw = dict(rules=rules, update_diff=ud)
+    a = build_messages("t", "b", files, **kw)
+    b = _build_messages_with_system(SYSTEM, "t", "b", files, rules=rules, update_diff=ud)
+    # Same system, same user JSON payload (byte-identical).
+    assert a[0] == b[0] == {"role": "system", "content": SYSTEM}
+    assert a[1]["content"] == b[1]["content"]
+    payload = json.loads(a[1]["content"].split("\n", 1)[1])
+    assert payload["update_diff"][0]["patch"] == "@@ -1 +1 @@\n+y"
+    assert payload["review_rules"] == [{"source": "r.md", "text": "be nice"}]
+    # v15/v16 still route through the same payload (system swapped).
+    from engine.prompt import build_messages_v15, build_messages_v16
+
+    for builder in (build_messages_v15, build_messages_v16):
+        msgs = builder("t", "b", files, rules=rules, update_diff=ud)
+        assert json.loads(msgs[1]["content"].split("\n", 1)[1]) == payload
