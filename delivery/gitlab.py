@@ -136,8 +136,8 @@ class GitLabClient:
 
     # ── DeliveryClient protocol ────────────────────────────────────────
 
-    def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
-        mr = self._get_mr(repo, number)
+    @staticmethod
+    def _mr_to_pr(mr: dict) -> dict:
         diff_refs = mr.get("diff_refs") if isinstance(mr.get("diff_refs"), dict) else {}
         labels = mr.get("labels") if isinstance(mr.get("labels"), list) else []
         state = mr.get("state") if isinstance(mr.get("state"), str) else ""
@@ -156,6 +156,46 @@ class GitLabClient:
                 {"name": label} for label in labels if isinstance(label, str)
             ],
         }
+
+    def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
+        return self._mr_to_pr(self._get_mr(repo, number))
+
+    def list_open_pull_requests(
+        self, repo: str, installation_id: int
+    ) -> list[dict]:
+        """Fetch every opened MR (#1772 reconciliation), protocol-shaped.
+
+        Paging is inline rather than via `_paged_dicts` so the query
+        rides in the same literal as the path: a bare .../merge_requests
+        literal is the MR-creation shape the capability boundary bans
+        (#1772 review).
+        """
+        project = self._project_path(repo)
+        mrs: list[dict] = []
+
+        def fetch(page: int) -> list[dict]:
+            query = urlencode({"state": "opened", "per_page": 100, "page": page})
+            result = self._api_json(
+                "GET", f"/projects/{project}/merge_requests?{query}"
+            )
+            if not isinstance(result, list) or any(
+                not isinstance(item, dict) for item in result
+            ):
+                raise ValueError("GitLab returned an invalid list response")
+            return result
+
+        for page in range(1, _MAX_PAGES + 1):
+            result = fetch(page)
+            mrs.extend(result)
+            if len(result) < 100:
+                return [self._mr_to_pr(mr) for mr in mrs]
+        # Exactly _MAX_PAGES full pages: probe one more page to tell
+        # "exactly at the bound" (success) from "exceeds it" (raise).
+        result = fetch(_MAX_PAGES + 1)
+        if len(result) < 100:
+            mrs.extend(result)
+            return [self._mr_to_pr(mr) for mr in mrs]
+        raise ValueError("GitLab response exceeds the supported page bound")
 
     @staticmethod
     def _diffs_to_files(diffs: list[dict], skip_globs: tuple[str, ...] = ()) -> list[dict]:

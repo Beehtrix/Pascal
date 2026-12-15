@@ -96,6 +96,15 @@ _CONTEXT_FETCH_WORKERS = 5
 # are cheap indexed scans, but there is no reason to take the write
 # lock more than hourly.
 _RETENTION_INTERVAL_S = 3600.0
+# Missed-webhook reconciliation sweep cadence (#1772): slow like the
+# retention sweep — minutes, not a poll interval — so a sick API
+# degrades to webhook-only behavior instead of a hot loop.
+_RECONCILE_INTERVAL_S = 300.0
+_RECONCILE_FAILURE_RETRY_S = 60.0
+# Per-sweep bounds: repos rescanned and PRs enqueued per pass, so a
+# huge install cannot monopolize a tick (the next pass continues).
+_RECONCILE_MAX_REPOS = 20
+_RECONCILE_MAX_ENQUEUES = 100
 # Heartbeat refresh slice inside the lease-renewal thread (#568 review):
 # half the store's 60s staleness threshold, so a worker busy on a long
 # review stays visibly alive instead of flapping worker_alive=false.
@@ -491,6 +500,8 @@ class DeliveryWorker:
         self.comment_body = comment_body
         self.retention_days = retention_days
         self._last_retention_at: float | None = None
+        self._last_reconcile_at: float | None = None
+        self._reconcile_cursor: int = 0
 
     @staticmethod
     def _validate_budget(budget_usd) -> Decimal:
@@ -517,6 +528,7 @@ class DeliveryWorker:
         current = time.time() if now is None else float(now)
         self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
+        self._maybe_reconcile(current)
         self._drain_commands()
         dead_lettered: list[DeadLetter] = []
         # Claim with a fresh timestamp sampled AFTER the (unbounded)
@@ -586,6 +598,138 @@ class DeliveryWorker:
         self._last_retention_at = now
         if pruned["webhook_deliveries"] or pruned["pascal_commands"]:
             logger.info("ledger retention pruned %s", pruned)
+
+    def _maybe_reconcile(self, now: float) -> None:
+        """Periodic missed-webhook reconciliation (#1772), best-effort.
+
+        The review queue is fed exclusively by live webhooks, so a
+        lost opened/synchronize delivery (server down past GitHub's
+        redelivery window, app installed after the PR opened, a
+        deploy restarting the listener mid-delivery) leaves that PR
+        head unreviewed indefinitely with no symptom. On a slow
+        cadence this rescans the open PRs of every known repo and
+        re-enqueues each non-draft head through the store's idempotent
+        enqueue_review — already-reviewed heads dedupe to a no-op and
+        _current_pr re-validates draft/closed/head before any spend.
+
+        Like the retention sweep a failure is logged, never allowed
+        to stop the drain; a clean pass waits the full interval and a
+        pass with a failing repo waits a bounded retry delay instead
+        of being rescanned every tick against a sick API.
+        """
+        if (
+            self._last_reconcile_at is not None
+            and now - self._last_reconcile_at < _RECONCILE_INTERVAL_S
+        ):
+            return
+        list_open = getattr(self.github, "list_open_pull_requests", None)
+        if list_open is None:
+            return
+        try:
+            known = self.store.known_repos()
+        except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            # A sick store gets the same bounded retry as a failing
+            # repo list, not an every-tick re-query (Pascal, PR #1774).
+            self._last_reconcile_at = self._reconcile_failed_at(now)
+            logger.warning("reconciliation sweep skipped (%s)", exc)
+            return
+        enqueued = 0
+        failed = False
+        # Rotating window (Pascal, PR #1774): the scan bound is
+        # per-pass, not a permanent cut-off — advance a cursor over
+        # the known-repo ordering so successive passes cover
+        # different repos and a dormant repo past the first window
+        # is still eventually scanned. Wraps when the tail is done.
+        total = len(known)
+        window = known[:_RECONCILE_MAX_REPOS]
+        if total > _RECONCILE_MAX_REPOS:
+            offset = self._reconcile_cursor % total
+            window = (known[offset:] + known[:offset])[:_RECONCILE_MAX_REPOS]
+            self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
+        for repo, installation_id in window:
+            # Enqueue budget spent: stop listing further repos too, not
+            # just enqueueing from them (each list_open is paginated).
+            if enqueued >= _RECONCILE_MAX_ENQUEUES:
+                break
+            try:
+                pulls = list_open(repo, installation_id)
+            except Exception as exc:  # noqa: BLE001 — per-repo degrade
+                failed = True
+                logger.warning(
+                    "reconciliation list failed for %s (%s); skipping repo",
+                    repo, exc,
+                )
+                continue
+            if not isinstance(pulls, list):
+                failed = True  # malformed response = failed pass (Pascal, PR #1774)
+                logger.warning("reconciliation list for %s was not a list; skipping", repo)
+                continue
+            for pull in pulls:
+                if enqueued >= _RECONCILE_MAX_ENQUEUES:
+                    break
+                if self._enqueue_reconciled(repo, installation_id, pull):
+                    enqueued += 1
+        # Cadence on every pass, failure or not (Pascal, PR #1774):
+        # a clean pass waits the full interval; a pass with a
+        # failing repo waits a bounded retry delay instead of being
+        # stale (= every-tick rescan of up to 20 repos against a
+        # permanently sick API, e.g. a revoked installation).
+        if failed:
+            self._last_reconcile_at = self._reconcile_failed_at(now)
+        else:
+            self._last_reconcile_at = now
+        if enqueued:
+            logger.info("reconciliation enqueued %s missed review(s)", enqueued)
+
+    @staticmethod
+    def _reconcile_failed_at(now: float) -> float:
+        """Retry-after mark for a failed pass: bounded delay, not a hot loop."""
+        return now - (_RECONCILE_INTERVAL_S - _RECONCILE_FAILURE_RETRY_S)
+
+    def _enqueue_reconciled(self, repo: str, installation_id: int, pull) -> bool:
+        """Enqueue one listed open head; True iff a job was created/reused.
+
+        The platform record is re-validated with the same shape guards
+        the command path uses (#874): a non-dict entry, a bool/float
+        number, a non-open/draft state, or a non-hex head SHA is
+        skipped — enqueue_review's own validation would raise and
+        poison the sweep. Delivery ids are deterministic per head so
+        a rescan dedupes at the delivery row too.
+        """
+        if not isinstance(pull, dict):
+            return False
+        number = pull.get("number")
+        head = pull.get("head")
+        if (
+            isinstance(number, bool)
+            or not isinstance(number, int)
+            or number <= 0
+            or pull.get("state") != "open"
+            or pull.get("draft") is not False
+            or not isinstance(head, dict)
+            or not isinstance(head.get("sha"), str)
+            or not _SHA_RE.fullmatch(head["sha"])
+        ):
+            return False
+        delivery_id = f"reconcile:{repo}#{number}:{head['sha']}:{PROMPT_VERSION}"
+        try:
+            result = self.store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo=repo,
+                number=number,
+                head_sha=head["sha"],
+                installation_id=installation_id,
+                prompt_version=PROMPT_VERSION,
+                pass_mode="single",
+            )
+        except Exception as exc:  # noqa: BLE001 — one bad head must not wedge the sweep
+            logger.warning(
+                "reconciliation enqueue failed for %s#%s (%s); skipping",
+                repo, number, exc,
+            )
+            return False
+        return bool(result.created)
 
     def _renew_lease_loop(
         self, claim: JobClaim, stop: threading.Event,

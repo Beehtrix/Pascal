@@ -4258,3 +4258,213 @@ def test_changed_symbols_dedupes_caps_and_skips_malformed_entries():
     assert _changed_symbols(files, cap=-3) == []
     assert _changed_symbols([]) == []
     assert _changed_symbols([{"patch": "+no def here\n-removed\n+ x = 1"}]) == []
+
+
+class ReconcilingGitHub(FakeGitHub):
+    """FakeGitHub + open-PR listing for the #1772 reconciliation sweep."""
+
+    def __init__(self, pulls, *, head_sha="a" * 40):
+        super().__init__(head_sha=head_sha)
+        self._pulls = pulls
+        self.list_calls = []
+
+    def list_open_pull_requests(self, repo, installation_id):
+        self.list_calls.append((repo, installation_id))
+        if isinstance(self._pulls, Exception):
+            raise self._pulls
+        return list(self._pulls)
+
+
+def _open_pull(number, sha, *, draft=False, state="open"):
+    return {
+        "number": number,
+        "state": state,
+        "draft": draft,
+        "head": {"sha": sha},
+    }
+
+
+def test_reconcile_enqueues_missed_open_pr_head(tmp_path, monkeypatch):
+    """Regression #1772: a PR whose opened delivery was lost never
+    entered the queue; the periodic sweep lists open PRs for known
+    repos and enqueues the missed head so the next claim reviews it."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    # Seed delivery history so owner/repo is a known repo.
+    _job(store)
+    github = ReconcilingGitHub([_open_pull(99, "c" * 40)])
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker.run_once(worker_id="test", now=t0)
+    assert github.list_calls == [("owner/repo", 3)]
+    # The seeded job claimed first; the reconciled head is next in queue.
+    claim = store.claim_next(worker_id="next", now=t0)
+    assert claim is not None and claim.number == 99 and claim.head_sha == "c" * 40
+
+
+def test_reconcile_is_idempotent_and_skips_draft_closed_and_junk(tmp_path):
+    """Re-scanning an already-queued head is a no-op (enqueue dedupe);
+    draft/closed/malformed records are skipped, never enqueued."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub([
+        _open_pull(99, "c" * 40),
+        _open_pull(100, "d" * 40, draft=True),
+        _open_pull(101, "e" * 40, state="closed"),
+        _open_pull(True, "f" * 40),
+        _open_pull(102, "not-a-sha"),
+        "junk",
+        {"number": 103},
+    ])
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    worker._maybe_reconcile(t0 + 10_000.0)  # second pass: all deduped
+    assert worker._last_reconcile_at == t0 + 10_000.0
+    # Seeded job + exactly one reconciled job exist.
+    assert store.claim_next(worker_id="a", now=t0) is not None
+    nxt = store.claim_next(worker_id="b", now=t0)
+    assert nxt is not None and nxt.number == 99
+    assert store.claim_next(worker_id="c", now=t0) is None
+
+
+def test_reconcile_cadence_and_failure_degrade(tmp_path):
+    """The sweep runs at most once per interval, and a sick platform
+    list degrades to a logged skip with a BOUNDED retry delay
+    (Pascal, PR #1774: the timestamp still advances, by
+    interval-retry, so a permanently failing repo cannot cause an
+    every-tick rescan) instead of breaking the drain."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub(RuntimeError("api down"))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert github.list_calls == [("owner/repo", 3)]
+    # Failed pass: timestamp advances but only to retry-after-now,
+    # so t0+1 does NOT rescan; t0+_RECONCILE_FAILURE_RETRY_S does.
+    assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
+    worker._maybe_reconcile(t0 + 1)
+    assert github.list_calls == [("owner/repo", 3)]
+    # Platform recovers: at the retry boundary the sweep completes.
+    github._pulls = [_open_pull(99, "c" * 40)]
+    worker._maybe_reconcile(t0 + 60.0)
+    assert worker._last_reconcile_at == t0 + 60.0
+    # Within the interval: no rescan.
+    calls = len(github.list_calls)
+    worker._maybe_reconcile(t0 + 2)
+    assert len(github.list_calls) == calls
+
+
+class _ListFakeGitHub(ReconcilingGitHub):
+    """Per-repo listing keyed by repo name, recording call order."""
+
+    def __init__(self, pulls_by_repo):
+        super().__init__([])
+        self._pulls_by_repo = pulls_by_repo
+
+    def list_open_pull_requests(self, repo, installation_id):
+        self.list_calls.append((repo, installation_id))
+        pulls = self._pulls_by_repo.get(repo, [])
+        if isinstance(pulls, Exception):
+            raise pulls
+        return pulls
+
+
+def test_reconcile_rotates_window_beyond_first_twenty(tmp_path):
+    """Pascal on #1774: the 20-repo scan bound must ROTATE across
+    passes, not permanently cut off repos past the first window —
+    a missed webhook in a dormant repo #25 must still be swept."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i in range(25):
+        # Distinct timestamps: repo-00 most recent ... repo-24 oldest.
+        store.enqueue_review(
+            delivery_id=f"seed-{i}", payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}", number=1, head_sha="a" * 40,
+            installation_id=3, prompt_version="v15", pass_mode="single",
+        )
+    github = _ListFakeGitHub({})
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t = time.time()
+    worker._maybe_reconcile(t)
+    first = [r for r, _ in github.list_calls]
+    assert len(first) == 20
+    missing = {f"owner/repo-{i:02d}" for i in range(25)} - set(first)
+    assert len(missing) == 5  # first window is a bound, not the universe
+    github.list_calls.clear()
+    worker._maybe_reconcile(t + 300.0)
+    second = [r for r, _ in github.list_calls]
+    assert len(second) == 20
+    assert missing <= set(second)  # rotated window covered the tail
+
+
+def test_reconcile_non_list_response_is_failed_pass(tmp_path):
+    """Pascal on #1774: a non-list list_open response is a failed
+    pass (bounded retry delay), not a clean pass that advances the
+    timestamp a full interval."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = _ListFakeGitHub({"owner/repo": {"not": "a list"}})
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
+
+
+def test_reconcile_enqueue_cap_stops_listing_remaining_repos(tmp_path):
+    """Pascal on #1774: once the 100-enqueue budget is spent, the outer
+    repo loop stops too — no further paginated list_open calls for
+    repos whose heads could not be enqueued anyway."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
+    pulls = [
+        _open_pull(i, f"{i:040x}") for i in range(1, 102)
+    ]
+    github = _ListFakeGitHub({"owner/a": pulls, "owner/b": [_open_pull(999, "f" * 40)]})
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    assert github.list_calls == [("owner/a", 3)]
+    assert worker._last_reconcile_at is not None
+
+
+def test_reconcile_known_repos_failure_schedules_bounded_retry(tmp_path, monkeypatch):
+    """Pascal on #1774: a failing known_repos read gets the same bounded
+    60s retry mark as a failing repo list, so a sick store is not
+    re-queried and re-logged on every run_once tick."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    calls = []
+
+    def boom():
+        calls.append(1)
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(store, "known_repos", boom)
+    github = _ListFakeGitHub({})
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t0 = 10_000.0
+    worker._maybe_reconcile(t0)
+    assert len(calls) == 1
+    assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
+    worker._maybe_reconcile(t0 + 1)
+    assert len(calls) == 1  # bounded retry, not every tick

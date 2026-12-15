@@ -1201,3 +1201,80 @@ def test_stripped_copy_preserves_http_error_code_and_msg():
     assert clone.__context__ is None
     assert clone.__cause__ is None
     assert clone is not err
+
+
+def test_list_open_pull_requests_paginates_and_maps(tmp_path, monkeypatch):
+    """Regression #1772: GitHub adapter lists open PRs (state=open,
+    paginated 100/page) for the missed-webhook reconciliation sweep."""
+    path, _ = _key_file(tmp_path)
+    requests = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            requests.append(request)
+            page = int(parse_qs(urlsplit(request.full_url).query)["page"][0])
+            assert "state=open" in request.full_url
+            if page == 1:
+                body = [
+                    {"number": i, "state": "open", "draft": False,
+                     "head": {"sha": "a" * 40}}
+                    for i in range(1, 101)
+                ]
+            else:
+                body = [{"number": 101, "state": "open", "draft": True,
+                         "head": {"sha": "b" * 40}}]
+            return _Response(body)
+
+    monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda _id: "tok")
+    pulls = app.list_open_pull_requests("owner/repo", 3)
+    assert [p["number"] for p in pulls] == list(range(1, 102))
+    assert all("/repos/owner/repo/pulls?" in r.full_url for r in requests)
+
+
+def test_list_open_pull_requests_rejects_malformed(tmp_path, monkeypatch):
+    path, _ = _key_file(tmp_path)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response({"not": "a list"})
+
+    monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "installation_token", lambda _id: "tok")
+    with pytest.raises(ValueError, match="invalid open pull requests"):
+        app.list_open_pull_requests("owner/repo", 3)
+
+
+def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkeypatch):
+    """Pascal on #1774: exactly 30 full pages (3000 open PRs) must be
+    accepted via a probe at page 31, like GitLab's list; only a full
+    probe page means the list exceeds the supported bound."""
+    path, _ = _key_file(tmp_path)
+
+    def responder(total):
+        def open_(request, timeout):
+            page = int(parse_qs(urlsplit(request.full_url).query)["page"][0])
+            start = (page - 1) * 100
+            return _Response([
+                {"number": i, "state": "open", "draft": False,
+                 "head": {"sha": "a" * 40}}
+                for i in range(start + 1, min(start + 100, total) + 1)
+            ])
+
+        return open_
+
+    for total, should_raise in ((3000, False), (3100, True)):
+        class FakeOpener:
+            def open(self, request, timeout):
+                return responder(total)(request, timeout)
+
+        monkeypatch.setattr(github.urllib.request, "build_opener", lambda *_: FakeOpener())
+        app = GitHubApp(app_id="12345", private_key_path=path)
+        monkeypatch.setattr(app, "installation_token", lambda _id: "tok")
+        if should_raise:
+            with pytest.raises(ValueError, match="page bound"):
+                app.list_open_pull_requests("owner/repo", 3)
+        else:
+            assert len(app.list_open_pull_requests("owner/repo", 3)) == 3000
