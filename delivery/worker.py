@@ -400,6 +400,10 @@ def find_addressed(
 
 
 _DEF_LINE_RE = re.compile(r"^\+\s*(async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")
+# Over-long added identifiers are useless as code-search queries and
+# amplify outbound request size / serialized entries (#1834): skip
+# symbols longer than this at extraction and at the search call site.
+_MAX_CHANGED_SYMBOL_LEN = 100
 
 
 def _changed_symbols(files: list[dict], *, cap: int = 10) -> list[str]:
@@ -418,9 +422,14 @@ def _changed_symbols(files: list[dict], *, cap: int = 10) -> list[str]:
             continue
         for line in patch.splitlines():
             match = _DEF_LINE_RE.match(line)
-            if match and match.group(3) not in seen:
-                seen.add(match.group(3))
-                symbols.append(match.group(3))
+            if not match:
+                continue
+            name = match.group(3)
+            if len(name) > _MAX_CHANGED_SYMBOL_LEN:
+                continue
+            if name not in seen:
+                seen.add(name)
+                symbols.append(name)
                 if len(symbols) >= cap:
                     return symbols
     return symbols
@@ -1646,6 +1655,8 @@ class DeliveryWorker:
         entries: list[dict] = []
         budget = 4000
         for symbol in _changed_symbols(files):
+            if len(symbol) > _MAX_CHANGED_SYMBOL_LEN:
+                continue
             for linked_repo in config.linked_repos:
                 if budget <= 0:
                     return entries

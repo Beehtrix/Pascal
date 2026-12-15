@@ -5299,3 +5299,25 @@ def test_main_explicit_argv_once_flag_reaches_loop(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
     assert worker_module.main(["--once", "--poll-seconds", "7"]) == 0
     assert seen == {"once": True, "poll_seconds": 7.0}
+
+
+def test_changed_symbols_skips_overlong_identifiers():
+    """#1834: an over-long added def/class identifier is skipped at
+    extraction (useless as a code-search query, amplifies outbound
+    request size); a symbol at the bound is kept."""
+    from delivery.worker import _MAX_CHANGED_SYMBOL_LEN, _changed_symbols
+
+    huge = "a" * 5000
+    at_bound = "b" * _MAX_CHANGED_SYMBOL_LEN
+    over_bound = "c" * (_MAX_CHANGED_SYMBOL_LEN + 1)
+    files = [
+        {
+            "patch": (
+                f"+def {huge}():\n"
+                f"+def {at_bound}():\n"
+                f"+class {over_bound}:\n"
+                "+def ok():\n"
+            )
+        }
+    ]
+    assert _changed_symbols(files) == [at_bound, "ok"]
