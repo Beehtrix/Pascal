@@ -22,15 +22,6 @@ ALLOWED_INSTALLATIONS_ENV = "PASCAL_ALLOWED_INSTALLATIONS"
 MAX_BODY_BYTES = 1_048_576
 SUPPORTED_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 COMMENT_EVENTS = {"issue_comment", "pull_request_review_comment"}
-# Horizontal separators only (#1474): \s spans newlines, so a
-# comment ending its command line captured the next line's first
-# token as the argument ("@pascal explain\nsee above" -> arg "see").
-# The argument comes from the command's own line or not at all, so
-# "@pascal explain\n2" is deliberately a bare explain.
-_COMMAND_RE = re.compile(
-    r"@pascal[ \t]+(review|explain)\b(?:[ \t]+(\S+))?", re.IGNORECASE
-)
-
 # Valid GitHub App slug shape (lowercase alnum + hyphens, <=64 chars).
 # The deployed bot login is ``<app_slug>[bot]``, so users naturally
 # nudge it by that name ("@pascal-review review") — a silent no-op
