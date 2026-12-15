@@ -56,13 +56,9 @@ jobs:
           head = os.environ["HEAD_SHA"]
           pr = os.environ["PR_NUMBER"]
           ok = False
-          for r in reviews:
-              if r.get("state") != "APPROVED":
-                  continue
-              if r.get("commit_id") != head:
-                  continue
-              body = r.get("body") or ""
-              m = re.search(r"pascal:lgtm:[^\s#]+#(\d+):([0-9a-f]{40})", body)
+          approved = [r for r in reviews if r.get("state") == "APPROVED" and r.get("commit_id") == head]
+          for r in approved:
+              m = re.search(r"pascal:lgtm:[^\s#]+#(\d+):([0-9a-f]{40})", r.get("body") or "")
               if m and m.group(1) == pr and m.group(2) == head:
                   ok = True
                   break
