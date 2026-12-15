@@ -1584,3 +1584,51 @@ def test_estimate_tokens_lone_surrogate_never_raises_1799():
     assert _estimate_tokens(bad) >= 0
     files = [{"filename": "a.py", "patch": bad}]
     assert _group_files_for_review(files) == [files]
+
+
+def test_files_none_tolerated_everywhere(monkeypatch):
+    """Regression #163: a JSONL record with "files": null crashed
+    review entry points (pr.get("files", []) returns None when the
+    key is present) and _group_files_for_review(None). All modes
+    return [] without calling chat; parsers accept files=None."""
+    chats = []
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: chats.append(a) or "[]")
+    pr = {"title": "t", "body": "b", "files": None}
+    for mode in ("single", "experts", "per_file"):
+        out = reviewer.review_pr(pr, _settings(pass_mode=mode, verify=True))
+        assert out == [], mode
+    # experts/per_file short-circuit on empty files without a model
+    # call; single mode reviews an empty payload (files=[] parity).
+    assert len(chats) <= 1
+    assert reviewer._group_files_for_review(None) == []
+    assert reviewer.parse_findings_v8('[{"x": 1}]', {"files": None}) == [{"x": 1}]
+    assert reviewer.parse_findings_v7(
+        '[{"path": "a.py", "line": 1, "evidence_quote": "x"}]', {"files": None}
+    ) == []
+
+
+def test_files_junk_entries_skipped_everywhere_163():
+    """Regression #163 (Pascal #1769): non-dict entries in files are
+    skipped, never crash — v7 context access and v8 blob loops."""
+    junk = [None, "junk", 42, {"patch": "x = 1", "context": "y = 2"}]
+    assert reviewer.parse_findings_v7(
+        '[{"evidence_quote": "x = 1"}]', {"files": junk}
+    ) == [{"evidence_quote": "x = 1"}]
+    assert reviewer.parse_findings_v8('[{"x": 1}]', {"files": junk}) == [{"x": 1}]
+    assert reviewer._group_files_for_review(junk) == [[junk[-1]]]
+
+
+def test_review_files_batch_tolerates_files_none_163(monkeypatch):
+    """Pascal #1769: _review_files_batch must tolerate files=None
+    like every other entry site (files or [])."""
+    captured = []
+
+    def fake_chat(*a, **k):
+        captured.append(a)
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    out = reviewer._review_files_batch(
+        {"title": "t", "body": "b", "files": None}, None, _settings(), budget=None
+    )
+    assert out == []
