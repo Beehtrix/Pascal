@@ -195,8 +195,10 @@ ROUTES: list[RouteSpec] = [
 # documented escape hatch for a one-off experiment; with no model pinned it
 # inherits the endpoint's ROUTES candidate (or the chain head's) (#746).
 # Local model base URL. Override with REVIEW_LOCAL_BASE_URL env var.
-# Defaults to Ollama's default port (11434) /v1 path, but many users run
-# vLLM/llama.cpp on 8080. Can be set to any OpenAI-compatible endpoint.
+# Defaults to localhost:8080/v1 (the vLLM/llama.cpp convention). Ollama's
+# default port is 11434, so Ollama users should point REVIEW_LOCAL_BASE_URL
+# at http://localhost:11434/v1 (or run `ollama serve --port 8080`). Can be
+# set to any OpenAI-compatible endpoint.
 # Local fallback route: an operator-hosted OpenAI-compatible endpoint
 # (Ollama/vLLM/llama.cpp/a local gateway). When LOCAL_API_KEY is set, the
 # local route is appended AFTER every cloud route in the chain, so a run
