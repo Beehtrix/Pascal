@@ -1622,3 +1622,31 @@ def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkey
                 app.list_open_pull_requests("owner/repo", 3)
         else:
             assert len(app.list_open_pull_requests("owner/repo", 3)) == 3000
+
+
+def test_list_pull_files_fills_trailing_space_filename_from_diff(tmp_path, monkeypatch):
+    """#1872: a withheld-patch row whose filename ends in a space is
+    filled from the diff media type. Git tab-terminates the header
+    path; _diff_target_path must not .strip() the significant
+    trailing space away (#352 sibling)."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    filename = "trail.py "
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {"filename": filename, "additions": 5, "deletions": 0, "patch": None}
+        ],
+    )
+    diff = (
+        f"diff --git a/{filename} b/{filename}\n"
+        f"--- a/{filename}\n"
+        f"+++ b/{filename}\t\n"
+        "@@ -0,0 +1 @@\n"
+        "+x\n"
+    )
+    monkeypatch.setattr(app, "_api_text", lambda *a, **k: diff)
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": filename, "patch": "@@ -0,0 +1 @@\n+x"}
+    ]
