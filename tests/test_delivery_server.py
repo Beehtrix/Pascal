@@ -1031,3 +1031,21 @@ def test_main_loads_dotenv_before_resolving_log_file(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         server_module.main()
     assert seen["log_to"] == tmp_path / "envdb" / "logs" / "server.log"
+
+
+def test_main_rejects_args_before_starting_server_1857(monkeypatch, capsys):
+    """Regression #1857: --help prints usage (exit 0) and any other
+    flag is a usage error (exit 2), instead of starting the server."""
+    import pytest
+
+    import delivery.server as server_module
+
+    started = []
+    monkeypatch.setattr(server_module, "create_server", lambda **kw: started.append(kw))
+    for argv, code in ((["--help"], 0), (["--port", "9999"], 2), (["--bogus"], 2)):
+        with pytest.raises(SystemExit) as exc:
+            server_module.main(argv)
+        assert exc.value.code == code, argv
+    out = capsys.readouterr().out
+    assert "environment" in out.lower() or "usage" in out.lower()
+    assert started == []

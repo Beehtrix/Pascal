@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hmac
 import json
 import logging
@@ -767,7 +768,13 @@ def create_server(
     return server_cls(bind_address, Handler)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    # --help prints usage (exit 0); any other flag is a usage error
+    # (exit 2) — configuration is via environment/.env only (#1857).
+    parser = argparse.ArgumentParser(
+        description=__doc__ + " Configuration is via environment/.env only."
+    )
+    parser.parse_args([] if argv is None else argv)
     load_dotenv()
     configure_logging(log_to=log_file("server"))
     secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
@@ -813,4 +820,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
