@@ -1103,3 +1103,34 @@ class _TmpWs:
 
     def __exit__(self, *a):
         self._td.cleanup()
+def test_to_comment_normalizes_severity_and_category_case_and_padding():
+    """Regression #155: severity/category are lowercased+stripped
+    before validation. "BLOCKER" used to degrade to "minor" (wrong
+    sort/cap priority) and "Style"/" style " bypassed the style
+    confidence bar in passes_gate (case-sensitive NIT match)."""
+    from engine.gate import passes_gate
+
+    c = reviewer.to_comment({"path": "a.py", "line": 10, "confidence": 0.8,
+                             "severity": " BLOCKER ", "category": " Style ",
+                             "title": "t", "body": "b"})
+    assert c.severity == "blocker"
+    assert c.category == "style"
+    # The style bar now applies: 0.8 < 0.9 style threshold fails.
+    assert passes_gate(c, min_confidence=0.7, allow_nits=False) is False
+    # Unknown severity still degrades to minor.
+    c2 = reviewer.to_comment({"path": "a.py", "line": 10, "confidence": 0.9,
+                              "severity": "CRITICAL", "category": "correctness"})
+    assert c2.severity == "minor"
+
+
+def test_to_comment_suggestion_keeps_leading_indentation():
+    """Regression #155: suggestion was .strip()ed, de-indenting
+    "    return x" and breaking the GitHub suggestion block. Only
+    surrounding newlines are trimmed now."""
+    c = reviewer.to_comment({"path": "a.py", "line": 10, "confidence": 0.9,
+                             "suggestion": "\n    return x\n"})
+    assert c.suggestion == "    return x"
+    # Control: ordinary single-line suggestion unchanged.
+    c2 = reviewer.to_comment({"path": "a.py", "line": 10, "confidence": 0.9,
+                              "suggestion": "return x"})
+    assert c2.suggestion == "return x"
