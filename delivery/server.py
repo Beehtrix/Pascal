@@ -157,19 +157,25 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     ):
         raise ValueError("model must be a single token without whitespace or quotes")
     path = Path(env_path)
-    raw_pieces = (
-        path.read_bytes().decode("utf-8").splitlines(keepends=True)
-        if path.exists()
-        else []
-    )
+    # Split ONLY on "\n" (#1873, #1814): the loader splits on "\n"
+    # alone, so exotic separators (\x0b/\x0c/\x85/U+2028...) are
+    # value content here too. A trailing "\r" is part of a CRLF
+    # terminator, preserved byte-for-byte.
+    raw_text = path.read_bytes().decode("utf-8") if path.exists() else ""
+    raw_pieces: list[str] = []
+    if raw_text:
+        parts = raw_text.split("\n")
+        raw_pieces = [part + "\n" for part in parts[:-1]]
+        if parts[-1]:
+            raw_pieces.append(parts[-1])
     out: list[str] = []
     replaced = False
     last_terminator = "\n"
     for piece in raw_pieces:
         if piece.endswith("\r\n"):
             content, terminator = piece[:-2], "\r\n"
-        elif piece and piece[-1] in "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029":
-            content, terminator = piece[:-1], piece[-1]
+        elif piece.endswith("\n"):
+            content, terminator = piece[:-1], "\n"
         else:
             content, terminator = piece, ""
         if terminator:
@@ -183,26 +189,9 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
         else:
             out.append(piece)
     if not replaced:
-        if out and not out[-1].endswith(
-            (
-                "\n",
-                "\r",
-                "\x0b",
-                "\x0c",
-                "\x1c",
-                "\x1d",
-                "\x1e",
-                "\x85",
-                "\u2028",
-                "\u2029",
-            )
-        ):
+        if out and not out[-1].endswith("\n"):
             out[-1] += last_terminator
-        out.append(
-            f"REVIEW_MODEL={model}{last_terminator}"
-            if out[:-1] or raw_pieces
-            else f"REVIEW_MODEL={model}\n"
-        )
+        out.append(f"REVIEW_MODEL={model}{last_terminator}")
     path.parent.mkdir(parents=True, exist_ok=True)
     # mkstemp creates 0600; preserve the existing file's mode so other
     # principals that read .env (e.g. the worker) keep working (#76 review).
