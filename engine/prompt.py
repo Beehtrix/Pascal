@@ -1032,8 +1032,16 @@ def _payload_entry(file: object) -> dict | None:
     if not isinstance(patch, str):
         return None
     context = file.get("context")
-    path = file.get("path") or file.get("filename")
-    if not isinstance(path, str) or not path:
+    # Canonical file identity (#152): filename-first for non-empty
+    # strings, exactly as the gate resolves it (engine.gate
+    # .file_path_key, #1040). The old path-first pick told the model
+    # the pre-rename path, whose findings the gate then rejected
+    # file_not_changed. Local import mirrors rules.py: gate stays
+    # importable standalone and prompt gains no module-level edge.
+    from .gate import file_path_key
+
+    path = file_path_key(file)
+    if path is None:
         return None
     return {
         "path": path,
@@ -1048,7 +1056,7 @@ def build_payload_files(files: list[dict]) -> list[dict]:
     Patch-less files are dropped; patches are truncated by
     `_compute_caps` (total ≤ MAX_TOTAL_LINES) and source context by
     `_compute_context_caps` (total ≤ MAX_CONTEXT_LINES), with paths
-    resolved from either `path` or GitHub's `filename` key.
+    with paths resolved canonically (filename-first, engine.gate.file_path_key, #152).
     """
     entries = [_payload_entry(f) for f in files or []]
     with_patch = [e for e in entries if e is not None and e["patch"]]
