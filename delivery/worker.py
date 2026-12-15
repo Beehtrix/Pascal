@@ -53,6 +53,18 @@ _MAX_SANE_BUDGET_USD = Decimal("1e308")
 # below absurd 10^20 values that poison reserve math.
 _MAX_SANE_COMPLETION_TOKENS = 2**31
 
+
+class _StalePullRequest(ValueError):
+    """The PR is permanently no longer the queued open head.
+
+    Raised only by DeliveryWorker._current_pr's shape guard, never by
+    the fetch itself: the GitHub client raises plain ValueError for a
+    malformed transport response, and conflating the two terminally
+    blocked jobs on a transient API failure instead of preserving
+    retry_later. Subclassing ValueError keeps existing handlers that
+    catch the guard's old type working.
+    """
+
 def _validate_stored_limit(stored_limit) -> Decimal:
     """Parse a persisted budget limit for reclaim (#1727).
 
@@ -1095,7 +1107,7 @@ class DeliveryWorker:
             or not isinstance(head, dict)
             or head.get("sha") != claim.head_sha
         ):
-            raise ValueError("pull request is no longer the queued open head")
+            raise _StalePullRequest("pull request is no longer the queued open head")
         return pull
 
     def _post_review_status(self, claim: JobClaim, state: str, description: str) -> None:
@@ -1182,7 +1194,7 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except ValueError:
+        except _StalePullRequest:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
@@ -1882,7 +1894,7 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except ValueError:
+        except _StalePullRequest:
             # A PR that is no longer the queued open head (closed, merged,
             # drafted, or the head moved) can never accept this POST: it is
             # a permanent condition, not a transient API failure. Retrying
@@ -2142,8 +2154,8 @@ def main() -> int:
     args = parser.parse_args()
     if not _poll_seconds_plausible(args.poll_seconds):
         parser.error("--poll-seconds must be finite, positive, and <= 3600")
-    configure_logging(log_to=log_file("worker"))  # without this every worker INFO log is dropped (#386)
     load_dotenv()
+    configure_logging(log_to=log_file("worker"))  # without this every worker INFO log is dropped (#386); after dotenv so REVIEW_DELIVERY_DB from .env anchors the log dir
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")

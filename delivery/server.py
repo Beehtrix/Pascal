@@ -754,8 +754,8 @@ def create_server(
 
 
 def main() -> int:
-    configure_logging(log_to=log_file("server"))
     load_dotenv()
+    configure_logging(log_to=log_file("server"))
     secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
     if not secret:
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")

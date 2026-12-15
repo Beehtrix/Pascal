@@ -502,6 +502,50 @@ def test_merged_pr_after_the_review_blocks_instead_of_retrying_forever(
     assert review_calls == [1]
 
 
+def test_transient_pr_fetch_failure_at_post_preflight_retries_not_blocks(
+    tmp_path, monkeypatch
+):
+    """A transient get_pull_request failure during the post preflight is
+    not a stale PR: the client raises plain ValueError for malformed
+    responses, which _current_pr conflated with its own permanent
+    shape guard -- terminally blocking a job whose PR is still open at
+    the queued head instead of preserving retry_later."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class FlakySecondPassGitHub(FakeGitHub):
+        flaky = False
+
+        def get_pull_request(self, repo, number, installation_id):
+            if self.flaky:
+                raise ValueError("GitHub returned an invalid pull-request record")
+            return super().get_pull_request(repo, number, installation_id)
+
+    github = FlakySecondPassGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    now = time.time()
+
+    first = worker.run_once(worker_id="first", now=now)
+    assert first is not None and first["status"] == "post_uncertain"
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+
+    github.flaky = True  # transient API failure, PR still open at head
+    second = worker.run_once(worker_id="second", now=now + 11)
+
+    assert second == {"job_id": job.job_id, "status": "retry_later"}
+    assert store.get_review_result(job.job_id)["state"] == "posting"
+    assert github.create_count == 1
+
+
 def test_successful_live_post_records_remote_review_id(tmp_path, monkeypatch):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
@@ -2682,6 +2726,29 @@ def test_main_valid_config_runs_once_and_returns_zero(monkeypatch, tmp_path):
     monkeypatch.setattr(worker_module, "GitHubApp", _StubApp)
     assert worker_module.main() == 0
     assert seen == {"once": False, "poll_seconds": 5.0, "budget": "1.00"}
+
+
+def test_main_loads_dotenv_before_resolving_log_file(monkeypatch, tmp_path):
+    """REVIEW_DELIVERY_DB may be defined only in .env: resolving
+    log_file() before load_dotenv() anchored worker.log beside the
+    default DB path instead of the configured ledger's directory."""
+    _main_env(monkeypatch, tmp_path, REVIEW_DELIVERY_DB=None, GITHUB_APP_ID=None)
+    seen = {}
+
+    def fake_load_dotenv():
+        monkeypatch.setenv(
+            "REVIEW_DELIVERY_DB", str(tmp_path / "envdb" / "delivery.sqlite3")
+        )
+
+    monkeypatch.setattr(worker_module, "load_dotenv", fake_load_dotenv)
+    monkeypatch.setattr(
+        worker_module,
+        "configure_logging",
+        lambda log_to=None: seen.__setitem__("log_to", log_to),
+    )
+    with pytest.raises(SystemExit):
+        worker_module.main()
+    assert seen["log_to"] == tmp_path / "envdb" / "logs" / "worker.log"
 
 
 def test_run_once_records_worker_heartbeat(tmp_path):
