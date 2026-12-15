@@ -29,14 +29,13 @@ name: pascal-lgtm
 # stays a neutral reporter and exits 0 after a successful POST.
 # If a status POST fails, that is a gate failure: the step exits 1
 # instead of silently reporting success with no required status
-# (#1812). One exception: fork PRs. `pull_request_target` runs this
-# workflow in the base repo, but ``statuses: write`` on its token
-# cannot create a status on a fork-head commit (HTTP 403, seen on
-# #1458), so no StatusContext can ever land there. For fork heads
-# the job's own CheckRun (also named `pascal-lgtm`, also GitHub
-# Actions) is the only signal the ruleset can read, so the POST
-# result is ignored for forks and the job result follows the
-# verdict itself (pass exits 0, fail exits 1).
+# (#1812). One exception: fork PRs. Never POST a status for a fork
+# head at all (#1855): the opened-run POST can succeed and plant a
+# FAILURE StatusContext, but the later review-run POST 403s, so the
+# stale failure can never be overwritten. For fork heads the job's
+# own CheckRun (also named `pascal-lgtm`, also GitHub Actions) is
+# the only signal, and the job result follows the verdict itself
+# (pass exits 0, fail exits 1).
 
 on:
   pull_request_target:
@@ -90,13 +89,22 @@ jobs:
             DESC="No Pascal approval on ${HEAD_SHA} yet"
           fi
           echo "pascal-lgtm: ${STATE} — ${DESC}"
-          # Post the verdict as the required StatusContext. A failed
-          # POST on a same-repo head means the required status never
-          # landed, so fail loudly rather than green-with-no-status
-          # (#1812). On a fork head the token cannot post statuses at
-          # all (HTTP 403), so no StatusContext can land; the job's
-          # own CheckRun is then the ruleset signal, and the job
-          # result follows the verdict (pass exits 0, fail exits 1).
+          # Fork head (#1855): never POST a status. The opened-run
+          # POST can succeed on a fork head and plant a FAILURE
+          # StatusContext, but the review-run POST then 403s, leaving
+          # the stale failure un-overwritable next to the passing
+          # CheckRuns. The job's own CheckRun is the only fork
+          # signal, so the job result follows the verdict.
+          if [ "${HEAD_REPO}" != "${REPO}" ]; then
+            if [ "${STATE}" = "success" ]; then
+              exit 0
+            fi
+            exit 1
+          fi
+          # Same-repo head: post the verdict as the required
+          # StatusContext. A failed POST means the required status
+          # never landed, so fail loudly rather than
+          # green-with-no-status (#1812).
           if gh api -X POST "${API}/statuses/${HEAD_SHA}" \
             -f state="${STATE}" \
             -f context="pascal-lgtm" \
@@ -105,11 +113,4 @@ jobs:
             exit 0
           fi
           echo "pascal-lgtm: status POST failed for ${HEAD_SHA} (head repo: ${HEAD_REPO})" >&2
-          if [ "${HEAD_REPO}" != "${REPO}" ]; then
-            # Fork head: job result follows the verdict.
-            if [ "${STATE}" = "success" ]; then
-              exit 0
-            fi
-            exit 1
-          fi
           exit 1
