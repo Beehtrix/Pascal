@@ -367,6 +367,8 @@ def _changed_symbols(files: list[dict], *, cap: int = 10) -> list[str]:
     Regex-scoped to added def/class lines (the changed definitions);
     deduped in first-seen order, capped.
     """
+    if cap <= 0:
+        return []
     symbols: list[str] = []
     seen: set[str] = set()
     for f in files:
