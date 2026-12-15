@@ -1259,3 +1259,32 @@ def test_maybe_verify_empty_comments_never_flagged_skipped(caplog):
     assert out == []
     assert "verify_skipped" not in pr
     assert not any("unverified" in r.message for r in caplog.records)
+
+
+
+
+def test_group_files_byte_estimate_and_overhead_reserve():
+    """Regression #161: token estimate uses UTF-8 byte length and
+    every batch reserves PROMPT_OVERHEAD_TOKENS. 8000 CJK chars
+    (24000 bytes -> 6000 tokens) must not batch with a second such
+    file under an 8000-token budget (content budget 6000), whereas
+    the old char//4 estimate (2000) grouped them. ASCII grouping is
+    unchanged apart from the reserve."""
+    from engine.reviewer import PROMPT_OVERHEAD_TOKENS, _estimate_tokens, _group_files_for_review
+
+    assert _estimate_tokens("漢" * 8000) == 6000
+    assert _estimate_tokens("a" * 8000) == 2000  # ASCII unchanged
+    files = [{"path": f"f{i}.py", "patch": "漢" * 8000} for i in range(5)]
+    batches = _group_files_for_review(files, max_files_per_call=5, max_tokens_per_call=8000)
+    assert [len(b) for b in batches] == [1, 1, 1, 1, 1]
+    # Reserve: two 13000-char ASCII files (3250 tokens each) exceed
+    # the 6000 content budget together (6500) -> separate batches,
+    # though under the old unreserved 8000 budget they grouped.
+    files = [{"path": f"g{i}.py", "patch": "a" * 13000} for i in range(2)]
+    batches = _group_files_for_review(files, max_files_per_call=5, max_tokens_per_call=8000)
+    assert [len(b) for b in batches] == [1, 1]
+    # Control: small ASCII files still group.
+    files = [{"path": f"s{i}.py", "patch": "a" * 100} for i in range(3)]
+    batches = _group_files_for_review(files, max_files_per_call=5, max_tokens_per_call=8000)
+    assert [len(b) for b in batches] == [3]
+    assert PROMPT_OVERHEAD_TOKENS > 0

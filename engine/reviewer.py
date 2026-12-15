@@ -22,22 +22,44 @@ VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
 
 
 
+def _estimate_tokens(text: str) -> int:
+    """Rough token estimate: UTF-8 byte length // 4 (#161).
+
+    Byte length, not char count: 8000 CJK chars estimate as 2000
+    tokens by chars but cost ~8000 real tokens (3-byte UTF-8). The
+    byte-based figure is a floor — ASCII text is unchanged
+    (1 byte/char), so ordinary batches group exactly as before."""
+    return len(text.encode("utf-8")) // 4
+
+
+# Fixed per-call prompt overhead reserved against max_tokens_per_call
+# (#161): the system prompt plus title/body/rules ride along with
+# every batch but were previously uncounted, so a batch could exceed
+# its token budget several-fold once overhead was added. 2000 tokens
+# ≈ 8000 chars of system/rules text at the 4-chars-per-token rate.
+PROMPT_OVERHEAD_TOKENS = 2000
+
+
 def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_tokens_per_call: int = 8000) -> list[list[dict]]:
     """Group files into batches for per-file review.
     
     Strategy:
     - Large files (patch > max_tokens_per_call): one per batch
     - Small files: group up to max_files_per_call per batch
+    - Every batch reserves PROMPT_OVERHEAD_TOKENS for the system
+      prompt/title/body/rules that ride along with each call (#161),
+      so the file content budget is max_tokens_per_call minus the
+      reserve (never negative: a giant single file still batches
+      alone rather than vanishing).
     """
     files_with_patch = [f for f in files if f.get("patch")]
     if not files_with_patch:
         return []
     
-    # Estimate token count per file (rough approximation: 4 chars ≈ 1 token)
+    content_budget = max(max_tokens_per_call - PROMPT_OVERHEAD_TOKENS, 0)
+    
     def estimate_tokens(f):
-        patch = f.get("patch", "")
-        context = f.get("context", "")
-        return (len(patch) + len(context)) // 4
+        return _estimate_tokens(f.get("patch", "") + f.get("context", ""))
     
     batches = []
     current_batch = []
@@ -47,7 +69,7 @@ def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_
         tokens = estimate_tokens(f)
         
         # If single file exceeds limit, put it in its own batch
-        if tokens > max_tokens_per_call:
+        if tokens > content_budget:
             if current_batch:
                 batches.append(current_batch)
                 current_batch = []
@@ -56,7 +78,7 @@ def _group_files_for_review(files: list[dict], max_files_per_call: int = 2, max_
             continue
         
         # Check if adding this file would exceed limits
-        if len(current_batch) >= max_files_per_call or current_tokens + tokens > max_tokens_per_call:
+        if len(current_batch) >= max_files_per_call or current_tokens + tokens > content_budget:
             if current_batch:
                 batches.append(current_batch)
             current_batch = [f]
