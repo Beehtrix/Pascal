@@ -1584,6 +1584,8 @@ def test_estimate_tokens_lone_surrogate_never_raises_1799():
     assert _estimate_tokens(bad) >= 0
     files = [{"filename": "a.py", "patch": bad}]
     assert _group_files_for_review(files) == [files]
+
+
 def test_files_none_tolerated_everywhere(monkeypatch):
     """Regression #163: a JSONL record with "files": null crashed
     review entry points (pr.get("files", []) returns None when the
