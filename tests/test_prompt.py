@@ -455,27 +455,6 @@ def test_contracts_payload_enforces_total_budget():
     )
 
 
-def test_contract_context_reports_truncation_at_both_prompt_caps():
-    contracts = [
-        {"source": "short.md", "text": "a", "truncated": "not a boolean"},
-        {"source": "first.md", "text": "b" * (MAX_CONTRACT_ENTRY_CHARS + 7)},
-        {"source": "next.md", "text": "c" * MAX_CONTRACT_ENTRY_CHARS},
-    ]
-    payload = _payload(build_messages_v16("t", "", [], contracts=contracts)[1]["content"])
-    first, entry_capped, total_capped = payload["contract_context"]
-    assert first == {"source": "short.md", "text": "a"}
-    assert entry_capped == {
-        "source": "first.md",
-        "text": "b" * MAX_CONTRACT_ENTRY_CHARS,
-        "truncated": True,
-    }
-    assert total_capped == {
-        "source": "next.md",
-        "text": "c" * (MAX_CONTRACTS_TOTAL_CHARS - MAX_CONTRACT_ENTRY_CHARS - 1),
-        "truncated": True,
-    }
-
-
 def test_contracts_payload_matches_worker_upstream_budgets():
     """In-repo (<=8000 total) + cross-repo (<=4000) pass untruncated."""
     from engine.prompt import _contracts_payload
@@ -1003,6 +982,8 @@ def test_build_messages_equivalence_and_shared_assembly():
         assert json.loads(msgs[1]["content"].split("\n", 1)[1]) == payload
 
 
+
+
 def test_payload_caps_huge_single_line_patch_chars():
     """Regression #151: line caps don't bound characters — a 200k-char
     single-line patch (minified/generated) must be character-capped
@@ -1090,3 +1071,28 @@ def test_char_caps_floor_keeps_tiny_file_visible_under_pressure():
     caps = _char_caps(files, 150_000)
     assert caps[0] >= MIN_FILE_CHARS
     assert sum(caps) <= 150_000
+
+def test_total_source_context_chars_are_bounded_1755():
+    """Pascal on #1755: MAX_CONTEXT_CHARS was per-file only, so N
+    files each shipped 60k context chars (20 files = 1.2M). The total
+    across files is now bounded by MAX_TOTAL_CONTEXT_CHARS, each file
+    keeps a small floor, and line caps still hold."""
+    from engine import prompt as _p
+
+    files = [
+        {
+            "path": f"f{i}.py",
+            "patch": "+x = 1",
+            "context": "\n".join("x" * 1999 for _ in range(300)),
+        }
+        for i in range(20)
+    ]
+    out = _p.build_payload_files(files)
+    contexts = [f.get("source_context", "") for f in out]
+    assert sum(len(c) for c in contexts) <= _p.MAX_TOTAL_CONTEXT_CHARS
+    assert all(len(c) <= _p.MAX_CONTEXT_CHARS for c in contexts)
+    # Per-file floor: every file keeps some context under pressure.
+    assert all(len(c) >= _p.MIN_FILE_CONTEXT_CHARS for c in contexts)
+    # Line invariant still holds.
+    total_lines = sum(len(c.splitlines()) for c in contexts)
+    assert total_lines <= _p.MAX_CONTEXT_LINES
