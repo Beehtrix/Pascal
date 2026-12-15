@@ -1052,3 +1052,41 @@ def test_payload_normal_patch_unchanged_by_char_caps():
     patch = "@@ -1,2 +1,2 @@\n-old line\n+new line here\n ctx"
     out = build_payload_files([{"path": "a.py", "patch": patch}])
     assert out[0]["patch"] == patch
+
+
+def test_cap_patch_chars_cuts_over_budget_line_instead_of_dropping():
+    """Regression #151 fix round (Pascal inline): _cap_patch_chars
+    dropped the first over-budget line entirely whenever an earlier
+    line was kept, so 100 header+huge-line files each shipped
+    header+marker with no +line. The over-budget line is now cut
+    mid-line to the remaining budget (marker preserved)."""
+    from engine.prompt import _cap_patch_chars
+
+    patch = "@@ -1 +1 @@\n+" + "x" * 5000
+    out = _cap_patch_chars(patch, 100)
+    assert len(out) <= 100
+    lines = out.splitlines()
+    assert lines[0] == "@@ -1 +1 @@"
+    assert lines[1].startswith("+x")
+    assert len(lines[1]) > 50  # head of the huge line survived
+
+
+def test_char_caps_floor_keeps_tiny_file_visible_under_pressure():
+    """Regression #151 fix round (Pascal inline): _char_caps had no
+    per-file floor, so a 15-char file among ~3M chars got cap 0 and
+    shipped as ''. It now gets a MIN_FILE_CHARS floor (scaled down
+    when the file count is high), mirroring MIN_FILE_LINES."""
+    from engine.prompt import MIN_FILE_CHARS, _char_caps
+
+    files = [{"patch": "y" * 15}] + [{"patch": "z" * 500_000} for _ in range(6)]
+    caps = _char_caps(files, 150_000)
+    # Floor clamped to the file's own size: it keeps all 15 chars
+    # (pre-fix proportional share floored to 0 and shipped '').
+    assert caps[0] == 15
+    assert sum(caps) <= 150_000
+    # A bigger small file keeps at least the floor under pressure
+    # (the pre-fix proportional share gave it ~0 too).
+    files = [{"patch": "y" * 40_000}] + [{"patch": "z" * 500_000} for _ in range(6)]
+    caps = _char_caps(files, 150_000)
+    assert caps[0] >= MIN_FILE_CHARS
+    assert sum(caps) <= 150_000

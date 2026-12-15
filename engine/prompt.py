@@ -395,6 +395,10 @@ MAX_LINE_CHARS = 2000
 MAX_PATCH_CHARS = 60_000
 MAX_TOTAL_PATCH_CHARS = 150_000
 MAX_CONTEXT_CHARS = 60_000
+MIN_FILE_CHARS = 500  # every changed file keeps at least this many
+# chars of review surface under total char pressure, mirroring
+# MIN_FILE_LINES for lines (scaled down when the file count is high
+# so the floor reservations always fit the total budget).
 
 
 def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
@@ -457,6 +461,15 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
     for line in lines:
         need = len(line) + (1 if kept else 0)
         if used + need > char_cap:
+            # Cut the first over-budget line mid-line to the
+            # remaining budget instead of dropping it (Pascal, PR
+            # #1755): a header kept + huge +line otherwise shipped
+            # header+marker with no content line at all. The diff
+            # marker survives because we cut the tail, not the head.
+            remaining = char_cap - used - (1 if kept else 0)
+            if remaining > 0:
+                kept.append(line[:remaining])
+                used += len(line[:remaining]) + (1 if kept[:-1] else 0)
             break
         kept.append(line)
         used += need
@@ -486,8 +499,14 @@ def _char_caps(files: list[dict], total_chars: int) -> list[int]:
     if total <= total_chars:
         return [min(MAX_PATCH_CHARS, n) for n in counts]
     global_cap = total_chars
-    caps = [min(MAX_PATCH_CHARS, global_cap * n // total) if total else 0 for n in counts]
-    caps = [min(c, n) for c, n in zip(caps, counts)]
+    # Per-file floor (Pascal, PR #1755): without one, a tiny file
+    # among megabytes of post-line-cap chars floors to cap 0 and
+    # ships as '' — silently dropped from the review. The floor is
+    # scaled down when the file count is high so reservations fit.
+    floor = min(MIN_FILE_CHARS, global_cap // len(files)) if files else 0
+    caps = [min(MAX_PATCH_CHARS, floor, n) for n in counts]
+    caps = [c + (global_cap - sum(caps)) * n // total for c, n in zip(caps, counts)]
+    caps = [min(MAX_PATCH_CHARS, c, n) for c, n in zip(caps, counts)]
     while True:
         freed = global_cap - sum(caps)
         over = [i for i, n in enumerate(counts) if caps[i] < n]
