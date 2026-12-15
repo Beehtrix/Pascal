@@ -399,7 +399,15 @@ class GitHubApp:
         simply misses its files-API row and stays patch_omitted
         (fail-closed in the worker). A trailing tab+timestamp after
         the path is dropped."""
-        target = target.split("\t", 1)[0].strip()
+        # Split at the first tab only (#1872, #352): git tab-terminates
+        # paths containing a space, and the filename's own
+        # leading/trailing spaces are significant -- .strip() would
+        # eat a trailing-space name so it never matches its
+        # files-API row. Drop exactly one trailing \r (CRLF line
+        # ending), mirroring scripts/review.py:_diff_target_path.
+        target = target.split("\t", 1)[0]
+        if target.endswith("\r"):
+            target = target[:-1]
         if len(target) >= 2 and target.startswith('"') and target.endswith('"'):
             target = target[1:-1].replace('\\"', '"').replace("\\\\", "\\")
         if target.startswith(prefix):
