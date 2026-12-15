@@ -5221,3 +5221,12 @@ def test_reconcile_known_repos_failure_schedules_bounded_retry(tmp_path, monkeyp
     assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
     worker._maybe_reconcile(t0 + 1)
     assert len(calls) == 1  # bounded retry, not every tick
+
+
+def test_worker_has_no_duplicated_usable_file_path_1809():
+    """Regression #1809: worker must not keep a local _usable_file_path
+    copy of engine.gate.file_path_key; _add_repo_context uses the import."""
+    import delivery.worker as w
+    assert not hasattr(w.DeliveryWorker, "_usable_file_path")
+    assert w.file_path_key({"filename": "a.py"}) == "a.py"
+    assert w.file_path_key({"filename": 3, "path": "b.py"}) == "b.py"
