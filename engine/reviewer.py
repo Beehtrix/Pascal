@@ -64,7 +64,8 @@ def _group_files_for_review(
     """Group files into batches for per-file review.
 
     Strategy:
-    - Large files (patch > max_tokens_per_call): one per batch
+    - Large files (estimated tokens over patch + context >
+      max_tokens_per_call - PROMPT_OVERHEAD_TOKENS): one per batch
     - Small files: group up to max_files_per_call per batch
     - Every batch reserves PROMPT_OVERHEAD_TOKENS for the system
       prompt/title/body/rules that ride along with each call (#161),

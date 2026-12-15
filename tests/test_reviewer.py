@@ -1691,3 +1691,12 @@ def test_review_files_batch_tolerates_files_none_163(monkeypatch):
         {"title": "t", "body": "b", "files": None}, None, _settings(), budget=None
     )
     assert out == []
+
+
+def test_group_files_docstring_threshold_1817():
+    """Regression #1817: docstring must name the real threshold —
+    tokens over patch+context > max_tokens_per_call - PROMPT_OVERHEAD_TOKENS."""
+    doc = reviewer._group_files_for_review.__doc__ or ""
+    assert "patch > max_tokens_per_call" not in doc
+    assert "max_tokens_per_call - PROMPT_OVERHEAD_TOKENS" in " ".join(doc.split())
+    assert "patch + context" in " ".join(doc.split())
