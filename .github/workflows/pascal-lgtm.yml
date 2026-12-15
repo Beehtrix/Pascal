@@ -48,20 +48,18 @@ jobs:
         run: |
           set -u
           API="https://api.github.com/repos/${REPO}"
-          REVIEWS=$(gh api "${API}/pulls/${PR_NUMBER}/reviews?per_page=100" \
-            --jq '[.[] | select(.user.login == "pascal-review[bot]")]')
+          REVIEWS=$(gh api --paginate --slurp "${API}/pulls/${PR_NUMBER}/reviews?per_page=100" \
+            --jq 'add | [.[] | select(.user.login == "pascal-review[bot]")]')
           VERDICT=$(printf '%s' "$REVIEWS" | python3 -c '
           import json, os, re, sys
           reviews = json.load(sys.stdin)
           head = os.environ["HEAD_SHA"]
           pr = os.environ["PR_NUMBER"]
           ok = False
-          approved = [r for r in reviews if r.get("state") == "APPROVED" and r.get("commit_id") == head]
-          for r in approved:
-              m = re.search(r"pascal:lgtm:[^\s#]+#(\d+):([0-9a-f]{40})", r.get("body") or "")
-              if m and m.group(1) == pr and m.group(2) == head:
-                  ok = True
-                  break
+          decisive = [r for r in reviews if r.get("commit_id") == head and r.get("state") in ("APPROVED", "CHANGES_REQUESTED")]
+          if decisive and decisive[-1].get("state") == "APPROVED":
+              m = re.search(r"pascal:lgtm:[^\s#]+#(\d+):([0-9a-f]{40})", decisive[-1].get("body") or "")
+              ok = bool(m and m.group(1) == pr and m.group(2) == head)
           print("pass" if ok else "fail")
           ')
           if [ "$VERDICT" = "pass" ]; then
