@@ -526,26 +526,37 @@ def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
 def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
     """#1873: for every separator shape, the model _set_env_model
     persists is the model load_dotenv reads back. Exotic separators
-    inside values stay value content (loader contract #1814)."""
+    inside values stay value content (loader contract #1814).
+
+    load_dotenv writes os.environ directly (setdefault), so the
+    loaded keys are removed in a finally: leaking REVIEW_MODEL
+    would poison later tests that build Settings (CI-caught)."""
     from delivery.server import _set_env_model
     from engine.config import load_dotenv
 
     monkeypatch.delenv("REVIEW_MODEL", raising=False)
     monkeypatch.delenv("OTHER", raising=False)
-    for sep in ["\n", "\r\n", "\u2028", "\x0c", "\x85"]:
-        monkeypatch.delenv("REVIEW_MODEL", raising=False)
-        env_path = tmp_path / "env.ini"
-        env_path.write_bytes(f"OTHER=ok{sep}REVIEW_MODEL=old-model{sep}".encode("utf-8"))
-        _set_env_model(env_path, "chosen-model")
-        load_dotenv(env_path)
-        assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
-        monkeypatch.delenv("REVIEW_MODEL", raising=False)
-        # Append path: no active REVIEW_MODEL line for the loader.
-        env_path.write_bytes(f"OTHER=ok{sep}B=2".encode("utf-8"))
-        _set_env_model(env_path, "chosen-model")
-        load_dotenv(env_path)
-        assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
-        monkeypatch.delenv("REVIEW_MODEL", raising=False)
+    try:
+        for sep in ["\n", "\r\n", "\u2028", "\x0c", "\x85"]:
+            monkeypatch.delenv("REVIEW_MODEL", raising=False)
+            env_path = tmp_path / "env.ini"
+            env_path.write_bytes(
+                f"OTHER=ok{sep}REVIEW_MODEL=old-model{sep}".encode("utf-8")
+            )
+            _set_env_model(env_path, "chosen-model")
+            load_dotenv(env_path)
+            assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
+            monkeypatch.delenv("REVIEW_MODEL", raising=False)
+            # Append path: no active REVIEW_MODEL line for the loader.
+            env_path.write_bytes(f"OTHER=ok{sep}B=2".encode("utf-8"))
+            _set_env_model(env_path, "chosen-model")
+            load_dotenv(env_path)
+            assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
+            monkeypatch.delenv("REVIEW_MODEL", raising=False)
+    finally:
+        os.environ.pop("REVIEW_MODEL", None)
+        os.environ.pop("OTHER", None)
+
 
 def test_set_env_model_fsyncs_file_before_replace_and_dir_after(tmp_path, monkeypatch):
     """Regression #754: _set_env_model must flush+fsync the temp file
