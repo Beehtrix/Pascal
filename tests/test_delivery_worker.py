@@ -4258,3 +4258,102 @@ def test_changed_symbols_dedupes_caps_and_skips_malformed_entries():
     assert _changed_symbols(files, cap=-3) == []
     assert _changed_symbols([]) == []
     assert _changed_symbols([{"patch": "+no def here\n-removed\n+ x = 1"}]) == []
+
+
+class ReconcilingGitHub(FakeGitHub):
+    """FakeGitHub + open-PR listing for the #1772 reconciliation sweep."""
+
+    def __init__(self, pulls, *, head_sha="a" * 40):
+        super().__init__(head_sha=head_sha)
+        self._pulls = pulls
+        self.list_calls = []
+
+    def list_open_pull_requests(self, repo, installation_id):
+        self.list_calls.append((repo, installation_id))
+        if isinstance(self._pulls, Exception):
+            raise self._pulls
+        return list(self._pulls)
+
+
+def _open_pull(number, sha, *, draft=False, state="open"):
+    return {
+        "number": number,
+        "state": state,
+        "draft": draft,
+        "head": {"sha": sha},
+    }
+
+
+def test_reconcile_enqueues_missed_open_pr_head(tmp_path, monkeypatch):
+    """Regression #1772: a PR whose opened delivery was lost never
+    entered the queue; the periodic sweep lists open PRs for known
+    repos and enqueues the missed head so the next claim reviews it."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    # Seed delivery history so owner/repo is a known repo.
+    _job(store)
+    github = ReconcilingGitHub([_open_pull(99, "c" * 40)])
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker.run_once(worker_id="test", now=t0)
+    assert github.list_calls == [("owner/repo", 3)]
+    # The seeded job claimed first; the reconciled head is next in queue.
+    claim = store.claim_next(worker_id="next", now=t0)
+    assert claim is not None and claim.number == 99 and claim.head_sha == "c" * 40
+
+
+def test_reconcile_is_idempotent_and_skips_draft_closed_and_junk(tmp_path):
+    """Re-scanning an already-queued head is a no-op (enqueue dedupe);
+    draft/closed/malformed records are skipped, never enqueued."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub([
+        _open_pull(99, "c" * 40),
+        _open_pull(100, "d" * 40, draft=True),
+        _open_pull(101, "e" * 40, state="closed"),
+        _open_pull(True, "f" * 40),
+        _open_pull(102, "not-a-sha"),
+        "junk",
+        {"number": 103},
+    ])
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    worker._maybe_reconcile(t0 + 10_000.0)  # second pass: all deduped
+    assert worker._last_reconcile_at == t0 + 10_000.0
+    # Seeded job + exactly one reconciled job exist.
+    assert store.claim_next(worker_id="a", now=t0) is not None
+    nxt = store.claim_next(worker_id="b", now=t0)
+    assert nxt is not None and nxt.number == 99
+    assert store.claim_next(worker_id="c", now=t0) is None
+
+
+def test_reconcile_cadence_and_failure_degrade(tmp_path):
+    """The sweep runs at most once per interval, and a sick platform
+    list degrades to a logged skip (timestamp does not advance, so
+    the next tick retries) instead of breaking the drain."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub(RuntimeError("api down"))
+    worker = DeliveryWorker(
+        store, cast(GitHubApp, github), _settings(),
+        budget_usd="0.01", max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert github.list_calls == [("owner/repo", 3)]
+    assert worker._last_reconcile_at is None  # failed pass: retry next tick
+    # Platform recovers: next tick completes the sweep.
+    github._pulls = [_open_pull(99, "c" * 40)]
+    worker._maybe_reconcile(t0 + 1)
+    assert worker._last_reconcile_at == t0 + 1
+    # Within the interval: no rescan.
+    calls = len(github.list_calls)
+    worker._maybe_reconcile(t0 + 2)
+    assert len(github.list_calls) == calls

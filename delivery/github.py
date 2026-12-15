@@ -355,6 +355,29 @@ class GitHubApp:
             raise ValueError("GitHub returned an invalid pull-request record")
         return result
 
+    def list_open_pull_requests(
+        self, repo: str, installation_id: int
+    ) -> list[dict]:
+        """Fetch every open PR (#1772 reconciliation).
+
+        Paginates like list_pull_files (100/page, 30-page bound);
+        raw GitHub PR records already carry the protocol shape
+        ({number, state, draft, head {sha}}) the sweep validates.
+        """
+        base = f"{self._repo_path(repo)}/pulls"
+        pulls = []
+        for page in range(1, 31):
+            query = urlencode({"state": "open", "per_page": 100, "page": page})
+            result = self._api_json("GET", f"{base}?{query}", installation_id)
+            if not isinstance(result, list) or any(
+                not isinstance(pr, dict) for pr in result
+            ):
+                raise ValueError("GitHub returned invalid open pull requests")
+            pulls.extend(result)
+            if len(result) < 100:
+                return pulls
+        raise ValueError("open pull requests exceed the supported 3000-record page bound")
+
     def list_pull_files(
         self, repo: str, number: int, installation_id: int,
         skip_globs: tuple[str, ...] = (),

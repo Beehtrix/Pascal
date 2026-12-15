@@ -136,8 +136,8 @@ class GitLabClient:
 
     # ── DeliveryClient protocol ────────────────────────────────────────
 
-    def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
-        mr = self._get_mr(repo, number)
+    @staticmethod
+    def _mr_to_pr(mr: dict) -> dict:
         diff_refs = mr.get("diff_refs") if isinstance(mr.get("diff_refs"), dict) else {}
         labels = mr.get("labels") if isinstance(mr.get("labels"), list) else []
         state = mr.get("state") if isinstance(mr.get("state"), str) else ""
@@ -156,6 +156,19 @@ class GitLabClient:
                 {"name": label} for label in labels if isinstance(label, str)
             ],
         }
+
+    def get_pull_request(self, repo: str, number: int, installation_id: int) -> dict:
+        return self._mr_to_pr(self._get_mr(repo, number))
+
+    def list_open_pull_requests(
+        self, repo: str, installation_id: int
+    ) -> list[dict]:
+        """Fetch every opened MR (#1772 reconciliation), protocol-shaped."""
+        mrs = self._paged_dicts(
+            f"/projects/{self._project_path(repo)}/merge_requests",
+            {"state": "opened"},
+        )
+        return [self._mr_to_pr(mr) for mr in mrs]
 
     @staticmethod
     def _diffs_to_files(diffs: list[dict], skip_globs: tuple[str, ...] = ()) -> list[dict]:

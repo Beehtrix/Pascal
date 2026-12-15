@@ -100,6 +100,7 @@ def test_both_clients_satisfy_delivery_protocol(tmp_path):
             "get_pull_request", "list_pull_files", "get_file_contents",
             "list_directory", "get_issue", "list_reviews", "create_review",
             "create_issue_comment", "list_review_comments", "create_status",
+            "list_open_pull_requests",
         ):
             assert callable(getattr(client, method)), (type(client).__name__, method)
 
@@ -967,3 +968,21 @@ def test_create_review_rejects_blank_inline_comment_bodies(blank_body):
             comments=comments,
         )
     assert seen == []  # nothing posted: no marker note, no discussions
+
+
+def test_list_open_pull_requests_maps_opened_mrs():
+    """Regression #1772: GitLab adapter lists opened MRs in the
+    protocol shape (state=open, draft bool, head sha) for the
+    missed-webhook reconciliation sweep."""
+    client = _client([("/merge_requests", [
+        {"iid": 7, "title": "t", "state": "opened", "draft": False,
+         "diff_refs": {"head_sha": "a" * 40, "base_sha": "b" * 40},
+         "target_branch": "main", "labels": []},
+        {"iid": 8, "title": "d", "state": "opened", "work_in_progress": True,
+         "diff_refs": {"head_sha": "c" * 40}, "target_branch": "main"},
+    ])])
+    pulls = client.list_open_pull_requests("group/sub/proj", 99)
+    assert pulls[0]["number"] == 7 and pulls[0]["state"] == "open"
+    assert pulls[0]["draft"] is False and pulls[0]["head"]["sha"] == "a" * 40
+    assert pulls[1]["draft"] is True
+    assert "state=opened" in client._opener.requests[0].full_url

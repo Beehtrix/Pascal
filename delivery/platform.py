@@ -29,6 +29,14 @@ class DeliveryClient(Protocol):
         head {sha}, base {sha, ref}, labels [{name}]."""
         ...
 
+    def list_open_pull_requests(self, repo: str, installation_id: int) -> list[dict]:
+        """Open PR/MR heads ({number, draft, head {sha}, ...}) for reconciliation (#1772).
+
+        Same normalized shape as get_pull_request. May raise; the
+        worker's reconciliation sweep logs and skips a sick repo.
+        """
+        ...
+
     def list_pull_files(
         self, repo: str, number: int, installation_id: int,
         skip_globs: tuple[str, ...] = (),

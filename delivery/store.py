@@ -2542,6 +2542,27 @@ class DeliveryStore:
             return []
         return [c for c in comments if isinstance(c, dict)]
 
+    def known_repos(self) -> list[tuple[str, int]]:
+        """Distinct (repo, installation_id) pairs ever delivered (#1772).
+
+        Bounds the reconciliation sweep: only repos the queue has
+        already served (via review_jobs or commands) are rescanned,
+        most-recently-active first so a busy install is reconciled
+        before a dormant one when the sweep budget is tight.
+        """
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT repo, installation_id FROM ("
+                "  SELECT repo, installation_id, MAX(updated_at) AS seen"
+                "  FROM review_jobs GROUP BY repo, installation_id"
+                "  UNION ALL"
+                "  SELECT repo, installation_id, MAX(created_at) AS seen"
+                "  FROM pascal_commands GROUP BY repo, installation_id"
+                ") GROUP BY repo, installation_id"
+                " ORDER BY MAX(seen) DESC"
+            ).fetchall()
+        return [(row[0], row[1]) for row in rows]
+
     def recent_posted_numbers(self, repo: str, *, limit: int) -> list[int]:
         """PR numbers of the repo's newest posted reviews (#1236)."""
         self._validate_command(repo)
