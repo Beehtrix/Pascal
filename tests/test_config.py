@@ -813,6 +813,21 @@ def test_non_hermes_pin_without_local_key_still_refuses(tmp_path, monkeypatch):
         Settings.from_env(model="model-a")
 
 
+def test_readme_routing_prose_names_keyless_kilo_1423():
+    """Regression #1423: README routing prose must not claim a route
+    without its key is skipped entirely / local alone is the default —
+    shipped ROUTES has a keyless Kilo always in the chain before local."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    readme = " ".join((root / "README.md").read_text().split())
+    assert "local route alone when no Hermes key is set" not in readme
+    assert "always in the chain, no key required" in readme
+    env = " ".join((root / ".env.example").read_text().split())
+    assert "OpenRouter/CrowLLM (every keyed cloud route) fail" not in env
+    assert "keyless" in env and "Kilo route (every cloud route ahead of it) fail" in env
+
+
 def test_readme_config_table_lists_live_delivery_vars():
     """Regression #811: the README Configuration table omitted nine
     live vars — the GitHub App creds, provider keys, PASCAL_PLATFORM,
