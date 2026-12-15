@@ -1096,3 +1096,31 @@ def test_total_source_context_chars_are_bounded_1755():
     # Line invariant still holds.
     total_lines = sum(len(c.splitlines()) for c in contexts)
     assert total_lines <= _p.MAX_CONTEXT_LINES
+
+
+def test_cap_patch_chars_cut_last_line_no_extra_line_151():
+    """Pascal #1755: when the cut line is the last line, the marker
+    must not add a payload line beyond the caller's line budget."""
+    from engine.prompt import _cap_patch_chars
+
+    out = _cap_patch_chars("a" * 50 + "\n" + "b" * 100, 60)
+    assert len(out) <= 60
+    assert out.count("\n") + 1 <= 2
+    assert "truncated" in out
+
+
+def test_contracts_payload_restores_truncated_flag_151():
+    """Pascal #1755: entry-capped or budget-capped contract text
+    carries truncated=True, as on main before the polluted stack."""
+    from engine.prompt import MAX_CONTRACT_ENTRY_CHARS, _contracts_payload
+
+    long_text = "x" * (MAX_CONTRACT_ENTRY_CHARS + 10)
+    payload = _contracts_payload([{"source": "c.py", "text": long_text}])
+    assert payload and payload[0].get("truncated") is True
+    payload2 = _contracts_payload(
+        [{"source": "c.py", "text": "short", "truncated": True}]
+    )
+    assert payload2 and payload2[0].get("truncated") is True
+    assert _contracts_payload([{"source": "c.py", "text": "short"}])[0].get(
+        "truncated"
+    ) is None

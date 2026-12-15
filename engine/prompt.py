@@ -505,6 +505,14 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
         return (head + "\n" + marker)[:char_cap]
     result = "\n".join(kept)
     marker = dropped_marker % max(dropped, 1)
+    if dropped == 0:
+        # Cut line is the last line and was kept whole-ish: adding a
+        # marker LINE would exceed the line cap the caller budgeted
+        # for (Pascal #1755). Signal on the same line instead.
+        room = char_cap - len(result) - len(marker)
+        if room < 0:
+            result = result[: max(char_cap - len(marker), 0)]
+        return result + marker
     if len(result) + 1 + len(marker) > char_cap:
         # Marker larger than the estimate (digit-count edge): trim
         # the last kept line's tail so the marker still fits.
@@ -843,12 +851,13 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
         if not kept:
             continue
         remaining -= len(kept)
-        payload.append(
-            {
-                "source": source[:MAX_CONTRACT_SOURCE_CHARS],
-                "text": kept,
-            }
-        )
+        contract: dict[str, str | bool] = {
+            "source": source[:MAX_CONTRACT_SOURCE_CHARS],
+            "text": kept,
+        }
+        if len(kept) < len(text) or entry.get("truncated") is True:
+            contract["truncated"] = True
+        payload.append(contract)
     return payload
 
 
