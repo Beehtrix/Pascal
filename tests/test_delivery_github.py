@@ -1650,3 +1650,54 @@ def test_list_pull_files_fills_trailing_space_filename_from_diff(tmp_path, monke
     assert app.list_pull_files("owner/repo", 17, 3) == [
         {"filename": filename, "patch": "@@ -0,0 +1 @@\n+x"}
     ]
+
+
+def test_list_pull_files_fills_cquoted_diff_filenames(tmp_path, monkeypatch):
+    """#1868: git C-quotes non-ASCII bytes as octal escapes and control
+    characters as \\t/\\n in diff headers; decode them so they match
+    the files-API filename instead of staying patch_omitted."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    cafe = "café.py"
+    tabbed = "with\ttab.py"
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {"filename": cafe, "additions": 1, "deletions": 0, "patch": None},
+            {"filename": tabbed, "additions": 1, "deletions": 0, "patch": None},
+        ],
+    )
+    diff = (
+        'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n'
+        '--- "a/caf\\303\\251.py"\n'
+        '+++ "b/caf\\303\\251.py"\n'
+        "@@ -0,0 +1 @@\n"
+        "+cafe\n"
+        'diff --git "a/with\\ttab.py" "b/with\\ttab.py"\n'
+        '--- "a/with\\ttab.py"\n'
+        '+++ "b/with\\ttab.py"\n'
+        "@@ -0,0 +1 @@\n"
+        "+tab\n"
+    )
+    monkeypatch.setattr(app, "_api_text", lambda *a, **k: diff)
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": cafe, "patch": "@@ -0,0 +1 @@\n+cafe"},
+        {"filename": tabbed, "patch": "@@ -0,0 +1 @@\n+tab"},
+    ]
+
+
+def test_diff_target_path_decodes_cquoted_escapes():
+    """#1868: full git C-quoting — octal UTF-8 bytes, \\t, escaped
+    quote/backslash — reproduces the files-API path."""
+    assert GitHubApp._diff_target_path('"b/caf\\303\\251.py"', "b/") == "café.py"
+    assert (
+        GitHubApp._diff_target_path('"b/weird\\342\\200\\250.py"', "b/")
+        == "weird\u2028.py"
+    )
+    assert GitHubApp._diff_target_path('"b/with\\ttab.py"', "b/") == "with\ttab.py"
+    assert (
+        GitHubApp._diff_target_path('"b/with\\\\backslash.py"', "b/")
+        == "with\\backslash.py"
+    )
+    assert GitHubApp._diff_target_path('"b/with\\"quote.py"', "b/") == 'with"quote.py'
