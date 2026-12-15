@@ -5230,3 +5230,38 @@ def test_worker_has_no_duplicated_usable_file_path_1809():
     assert not hasattr(w.DeliveryWorker, "_usable_file_path")
     assert w.file_path_key({"filename": "a.py"}) == "a.py"
     assert w.file_path_key({"filename": 3, "path": "b.py"}) == "b.py"
+
+
+def test_deliver_revalidates_head_after_reviews_scan_before_post_1858(
+    tmp_path, monkeypatch
+):
+    """Regression #1858: a push landing during the list_reviews
+    preflight scan must block the POST (head-changed), not post an
+    APPROVE pinned to the superseded head."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+
+    class PushDuringScanGitHub(FakeGitHub):
+        def list_reviews(self, repo, number, installation_id):
+            self.head_sha = "b" * 40  # a push lands during the scan
+            return []
+
+        def create_review(self, *args, **kwargs):
+            self.create_count += 1
+            raise AssertionError("must never POST for a superseded head")
+
+    github = PushDuringScanGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked", result
+    assert result.get("reason") == "PR head changed before review submission", result
+    assert github.create_count == 0
+    assert store.get_review_result(job.job_id)["state"] == "blocked"

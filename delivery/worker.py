@@ -2228,6 +2228,28 @@ class DeliveryWorker:
         # the shipped .env.example REVIEW_*_BODY values carry no trailing
         # blank line, and the .env loader does not unescape \n, so fixing
         # only the template is fragile. Normalise at concatenation.
+        # Revalidate the head immediately before the one-shot POST
+        # claim (#1858): the preflight above ran before the paginated
+        # list_reviews scan, so a push landing during that scan (or
+        # the body build) would otherwise post — including a clean-PR
+        # APPROVE — pinned to the superseded head. A failed re-check
+        # (head moved, PR closed/drafted) routes to the same terminal
+        # blocked branch; a transient get_pull_request error is not
+        # _StalePullRequest and propagates to the retry path, leaving
+        # the result in `ready` for a later pass.
+        try:
+            self._current_pr(claim)
+        except _StalePullRequest:
+            self.store.block_review_result(
+                claim.job_id, marker, "PR head changed before review submission"
+            )
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed before review submission",
+            }
         body = self._review_body(result, event).rstrip("\n") + "\n\n" + marker
         if not self.store.begin_review_post(claim.job_id, marker):
             return {"job_id": claim.job_id, "status": "post_claim_unavailable"}
