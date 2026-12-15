@@ -316,12 +316,23 @@ def to_comment(d: dict) -> Comment | None:
         return None
     if not math.isfinite(confidence):
         return None
-    severity = d.get("severity") if d.get("severity") in VALID_SEVERITIES else "minor"
+    # Normalize case/padding before validation (#155): the model
+    # emits "BLOCKER"/" Style " freely; case-sensitive membership
+    # degraded BLOCKER to "minor" (wrong sort/cap priority) and let
+    # "Style" bypass the style confidence bar (case-sensitive NIT
+    # match in passes_gate). Non-str severity degrades to "minor"
+    # (also avoids unhashable-value TypeError on set membership).
+    _sev = d.get("severity")
+    _sev = _sev.strip().lower() if isinstance(_sev, str) else ""
+    severity = _sev if _sev in VALID_SEVERITIES else "minor"
     suggestion = d.get("suggestion")
     if not isinstance(suggestion, str):
         suggestion = ""
     else:
-        suggestion = suggestion.strip()
+        # Trim only surrounding newlines (#155): a full .strip()
+        # de-indented "    return x" and broke the GitHub
+        # suggestion block's suggested line.
+        suggestion = suggestion.strip("\n")
         # Fence injection and runaway suggestions are dropped at the trust
         # boundary; the payload builder emits them verbatim into the PR body.
         if len(suggestion) > 500 or "```" in suggestion:
@@ -350,7 +361,10 @@ def to_comment(d: dict) -> Comment | None:
         path=path,
         line=max(line, 0),
         severity=severity,
-        category=_text("category", "correctness") or "correctness",
+        # Category normalized like severity (#155): stored
+        # lowercased+stripped so passes_gate's NIT_CATEGORIES match
+        # cannot be bypassed by case/padding.
+        category=_text("category", "correctness").strip().lower() or "correctness",
         # Missing/blank title stays "" (#866): the old "untitled"
         # fallback fabricated a shared title that dedupe and
         # expert-agreement treated as genuine agreement.
