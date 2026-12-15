@@ -61,10 +61,11 @@ def _to_float(value) -> float:
 
 def _is_finite(value) -> bool:
     """math.isfinite that returns False instead of raising
-    OverflowError on huge ints (#608)."""
+    OverflowError on huge ints (#608) or TypeError on non-numeric
+    stored values (#1871: TEXT/BLOB created_at rows)."""
     try:
         return math.isfinite(value)
-    except OverflowError:
+    except (OverflowError, TypeError):
         return False
 
 
@@ -1127,7 +1128,14 @@ class DeliveryStore:
                         (job_id,),
                     ).fetchall()
                     for attempt_id, reserved_usd, details_json, created_at in orphans:
-                        if now - created_at < RESURRECTION_ORPHAN_MIN_AGE_S:
+                        # #1871: a corrupt created_at (TEXT/BLOB) cannot
+                        # prove the reservation is fresh, so treat it as
+                        # aged and settle at the bound rather than raising
+                        # TypeError out of enqueue_review and wedging the
+                        # head unresurrectable.
+                        if _is_finite(created_at) and (
+                            now - created_at < RESURRECTION_ORPHAN_MIN_AGE_S
+                        ):
                             continue
                         details = _loads_spend_details(details_json)
                         if details.get("generation_id") and isinstance(
