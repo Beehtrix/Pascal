@@ -27,6 +27,12 @@ name: pascal-lgtm
 # a success status — that is why approved PRs stayed BLOCKED (#1458,
 # #1819). The posted StatusContext is the required context; the job
 # stays a neutral reporter and exits 0 after a successful POST.
+# Fetch/parse failures fail the job WITHOUT posting any verdict
+# (#1839): set -eu -o pipefail makes a failed gh-api fetch or a
+# crashed filter/verdict python exit the step, so no masquerading
+# FAILURE StatusContext is planted and the run stays visibly an
+# infrastructure failure (re-runnable) instead of a fake verdict.
+#
 # If a status POST fails, that is a gate failure: the step exits 1
 # instead of silently reporting success with no required status
 # (#1812). One exception: fork PRs. Never POST a status for a fork
@@ -65,10 +71,10 @@ jobs:
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           REPO: ${{ github.repository }}
         run: |
-          set -u
+          set -eu -o pipefail
           API="https://api.github.com/repos/${REPO}"
           REVIEWS=$(gh api --paginate --slurp "${API}/pulls/${PR_NUMBER}/reviews?per_page=100" \
-            | python3 -c 'import json,sys; pages=json.load(sys.stdin); allr=[r for pg in pages for r in (pg if isinstance(pg,list) else [pg])]; print(json.dumps([r for r in allr if r["user"]["login"]=="pascal-review[bot]"]))')
+            | python3 -c 'import json,sys; pages=json.load(sys.stdin); allr=[r for pg in pages for r in (pg if isinstance(pg,list) else [pg])]; print(json.dumps([r for r in allr if (r.get("user") or {}).get("login")=="pascal-review[bot]"]))')
           VERDICT=$(printf '%s' "$REVIEWS" | python3 -c '
           import json, os, re, sys
           reviews = json.load(sys.stdin)
