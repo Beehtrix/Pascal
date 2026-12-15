@@ -9,7 +9,7 @@ from dataclasses import replace
 from .budget import SpendAttemptUnsettled
 from .client import chat
 from .config import Settings
-from .gate import apply_gate, filter_added_line_comments, filter_expert_agreement
+from .gate import apply_gate, file_path_key, filter_added_line_comments, filter_expert_agreement
 from .prompt import EXPERT_SYSTEMS, PROMPT_VERSION_CHECKLIST, build_messages, build_messages_expert, build_messages_v7, build_messages_v8, build_messages_v9, build_messages_v11, build_messages_v12, build_messages_v14, build_messages_v15, build_messages_v16, build_messages_checklist
 from .schema import Comment
 from .executor import ephemeral_workspace, parse_check_command, run_check
@@ -382,7 +382,9 @@ def _exec_evidence(pr: dict, settings: Settings) -> str:
         return ""
     files = {}
     for f in pr.get("files", []):
-        path = f.get("path") or f.get("filename")
+        # Canonical identity (#152): same filename-first resolution
+        # the gate applies, via file_path_key (#1040).
+        path = file_path_key(f)
         context = f.get("context")
         if isinstance(path, str) and path and isinstance(context, str) and context:
             files[path] = context

@@ -1052,3 +1052,54 @@ def test_per_file_mode_invalid_max_comments_raises(monkeypatch):
     object.__setattr__(settings, "max_comments", "3") if hasattr(settings, "__dict__") else setattr(settings, "max_comments", "3")
     with pytest.raises(ValueError, match="max_comments"):
         reviewer.review_pr(pr, settings)
+
+
+def test_exec_evidence_uses_canonical_path(monkeypatch):
+    """Regression #152 (exec-evidence arm): _exec_evidence must key
+    workspace files by the same canonical path the gate uses
+    (filename-first), not path-first — a renamed file's executed
+    evidence was keyed under the old path."""
+    from engine.gate import file_path_key
+
+    seen = {}
+
+    class FakeResult:
+        def evidence_text(self):
+            return "evidence"
+
+    def fake_run(argv, workspace):
+        # workspace is a Path-like temp dir; list its files
+        import os
+        seen["files"] = sorted(os.listdir(workspace))
+        return FakeResult()
+
+    monkeypatch.setattr(reviewer, "run_check", fake_run)
+    monkeypatch.setattr(reviewer, "ephemeral_workspace", lambda files: reviewer.__dict__.get("_ws", _TmpWs(files, seen)))
+    pr = _pr()
+    pr["files"] = [{
+        "path": "old.py", "filename": "new.py",
+        "patch": "@@ -9 +10 @@\n+x", "context": "x = 1\n",
+    }]
+    out = reviewer._exec_evidence(pr, _settings(verify_exec_cmd="/bin/true"))
+    assert out == "evidence"
+    assert seen["files"] == [file_path_key(pr["files"][0])] == ["new.py"]
+
+
+class _TmpWs:
+    """Minimal ephemeral_workspace stand-in: materializes files dict
+    into a temp dir so run_check double can list them."""
+    def __init__(self, files, seen):
+        self.files = files
+
+    def __enter__(self):
+        import tempfile
+        self._td = tempfile.TemporaryDirectory()
+        import pathlib
+        for name, content in self.files.items():
+            dest = pathlib.Path(self._td.name) / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content)
+        return self._td.name
+
+    def __exit__(self, *a):
+        self._td.cleanup()

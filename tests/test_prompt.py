@@ -860,3 +860,43 @@ def test_build_payload_files_still_uses_filename_and_truncates():
     files = [{"filename": "a.py", "patch": "+x", "context": "one\ntwo\nthree"}]
     (entry,) = build_payload_files(files)
     assert entry["path"] == "a.py" and "source_context" in entry
+
+
+def test_payload_canonical_path_matches_gate_for_renamed_file():
+    """Regression #152: prompt identity must match the gate's
+    file_path_key (filename-first for non-empty strings). A renamed
+    file {path: old.py, filename: new.py} told the model 'old.py',
+    whose findings the gate then rejected file_not_changed."""
+    from engine.gate import file_path_key
+    from engine.prompt import build_payload_files
+
+    f = {"path": "old.py", "filename": "new.py", "patch": "@@ -1 +1 @@\n+x"}
+    out = build_payload_files([f])
+    assert out[0]["path"] == file_path_key(f) == "new.py"
+
+
+def test_payload_canonical_path_malformed_filename_defers_to_path():
+    """#152 arm: a truthy non-string filename must not shadow a valid
+    path (gate #1040 idiom) — prompt and gate agree on path."""
+    from engine.gate import file_path_key
+    from engine.prompt import build_payload_files
+
+    f = {"path": "a.py", "filename": 123, "patch": "@@ -1 +1 @@\n+x"}
+    out = build_payload_files([f])
+    assert out[0]["path"] == file_path_key(f) == "a.py"
+
+
+def test_payload_pathless_patched_file_dropped():
+    """#152 arm: patched files with neither usable path nor filename
+    are dropped from the payload (they consumed caps and could
+    never pass the gate), not shipped with a null path."""
+    from engine.prompt import build_payload_files
+
+    files = [
+        {"patch": "@@ -1 +1 @@\n+x"},
+        {"path": "ok.py", "patch": "@@ -1 +1 @@\n+y"},
+        {"path": "", "filename": "", "patch": "@@ -1 +1 @@\n+z"},
+        {"path": 42, "patch": "@@ -1 +1 @@\n+w"},
+    ]
+    out = build_payload_files(files)
+    assert [e["path"] for e in out] == ["ok.py"]
