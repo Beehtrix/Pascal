@@ -203,6 +203,13 @@ class ReviewBudget:
                     "review exceeded its reserved maximum", recoverable=False
                 )
             if attempt["state"] == "settled":
+                # #1838: an aged orphaned reservation settled at its
+                # bound by job resurrection is accounted money, never
+                # a reusable answer — and must not poison recovery
+                # for the resurrected incarnation forever. Only the
+                # resurrection settlement writes this marker.
+                if details.get("resurrection_superseded") is True:
+                    continue
                 content = details.get("response_content")
                 if details.get("attestation_valid") is True and isinstance(
                     content, str
