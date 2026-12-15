@@ -1371,3 +1371,17 @@ def test_load_dotenv_unicode_line_separator_not_a_boundary_1814(tmp_path, monkey
     assert os.environ["REVIEW_REVIEW_BODY"] == "hello\u2028REVIEW_DRY_RUN=true"
     assert "REVIEW_DRY_RUN" not in os.environ
     assert os.environ["OTHER"] == "ok"
+
+
+def test_log_file_expands_tilde_in_review_delivery_db(tmp_path, monkeypatch):
+    """#1801: log_file must expanduser REVIEW_DELIVERY_DB like the
+    store does (#583), or a ~/ ledger anchors logs in a literal
+    ./~/ directory under cwd."""
+    from engine.config import log_file
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(
+        "REVIEW_DELIVERY_DB", "~/pascal-data/delivery.sqlite3"
+    )
+    assert log_file("worker") == tmp_path / "pascal-data" / "logs" / "worker.log"
+    assert log_file("server") == tmp_path / "pascal-data" / "logs" / "server.log"

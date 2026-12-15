@@ -489,7 +489,7 @@ def log_file(role: str) -> Path:
     gitignored. Both processes log here because a review that blocks in
     the worker is only explicable next to the delivery the server took.
     """
-    db = Path(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3"))
+    db = Path(os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")).expanduser()
     return db.parent / "logs" / f"{role}.log"
 
 
