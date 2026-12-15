@@ -446,6 +446,7 @@ def _apply_verification(
     # malformed item, and fail open (keep, flagged) solely for
     # indices with no usable verdict.
     verdicts = {}
+    duplicated: set[int] = set()
     malformed = 0
     for item in data:
         if not isinstance(item, dict):
@@ -479,6 +480,15 @@ def _apply_verification(
         if not 0 <= idx < len(comments):
             malformed += 1
             continue
+        if idx in verdicts or idx in duplicated:
+            # Duplicate indices are malformed (#148): the earlier
+            # last-win dict assignment silently kept whichever verdict
+            # came last. Drop the index's verdict so its finding fails
+            # open (kept, flagged) instead of trusting either copy.
+            duplicated.add(idx)
+            verdicts.pop(idx, None)
+            malformed += 1
+            continue
         v = item.get("verdict")
         ev = item.get("evidence")
         v = v.strip().lower() if isinstance(v, str) else v
@@ -501,10 +511,14 @@ def _apply_verification(
         if verdict is None or verdict[0] == "confirmed":
             kept.append(c)
     if not kept:
-        # Every finding explicitly refuted (or none uncovered and
-        # none confirmed): fail open as before (#148) — an
-        # all-refuted pass returning [] hid a broken verifier.
-        return fail("all findings refuted")
+        # Every finding explicitly refuted with evidence and none
+        # uncovered: a correct outcome (verify.py documents
+        # all-refuted), not a verifier failure — return [] without
+        # flagging (#148). Uncovered/malformed indices keep their
+        # findings above, so kept is non-empty whenever coverage is
+        # incomplete; fail-open remains for those cases only.
+        logger.info("verification refuted all %d finding(s)", len(comments))
+        return []
     return kept
 
 
