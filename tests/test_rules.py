@@ -719,3 +719,89 @@ def test_context_files_invalid_entries_do_not_evict_valid_tail():
         '"dup.yaml", "dup.yaml", "dup.yaml", "tail.yaml"]\n'
     )
     assert parse_repo_config(toml2).context_files == ("dup.yaml", "tail.yaml")
+
+
+class _HttpError(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+class _RaisingGitHub:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def get_file_contents(self, repo, path, ref, installation_id):
+        raise self.exc
+
+    def list_directory(self, repo, path, ref, installation_id):
+        raise self.exc
+
+
+def test_config_fetch_failures_classified_at_warning_1674(caplog):
+    """Regression #1674: non-404 fetch failures (401/500/auth) must
+    WARNING at production level (visible at INFO), not debug-swallow
+    indistinguishable from 'no config'; 404 stays debug; defaults
+    unchanged; only status/type logged, never the body."""
+    import logging
+
+    from engine.rules import fetch_repo_config
+
+    with caplog.at_level(logging.DEBUG, logger="engine.rules"):
+        # 404 -> debug only
+        caplog.clear()
+        assert fetch_repo_config(
+            _RaisingGitHub(_HttpError(404)), "o/r", BASE_SHA, 3
+        ) == RepoConfig()
+        assert any(r.levelno == logging.DEBUG and "skipped (404)" in r.getMessage() for r in caplog.records)
+        assert not any(r.levelno == logging.WARNING for r in caplog.records)
+        assert "fetch failed" not in caplog.text
+        # 401/500 -> warning with code
+        for code in (401, 500):
+            caplog.clear()
+            assert fetch_repo_config(
+                _RaisingGitHub(_HttpError(code)), "o/r", BASE_SHA, 3
+            ) == RepoConfig()
+            assert any(r.levelno == logging.WARNING and f"HTTP {code}" in r.getMessage() for r in caplog.records)
+        # Non-HTTP exception -> warning with type only
+        caplog.clear()
+        assert fetch_repo_config(
+            _RaisingGitHub(RuntimeError("secret-token-body")), "o/r", BASE_SHA, 3
+        ) == RepoConfig()
+        assert any(r.levelno == logging.WARNING and "RuntimeError" in r.getMessage() for r in caplog.records)
+        assert "secret-token-body" not in caplog.text
+        # Invalid ref -> debug log (previously silent), defaults
+        caplog.clear()
+        assert fetch_repo_config(_RaisingGitHub(RuntimeError("x")), "o/r", "main", 3) == RepoConfig()
+        assert any(r.levelno == logging.DEBUG and "invalid ref" in r.getMessage() for r in caplog.records)
+
+
+def test_malformed_toml_warns_1674(caplog):
+    """Regression #1674: malformed review.toml warns (was debug-only,
+    invisible at production INFO) and still yields defaults."""
+    import logging
+
+    with caplog.at_level(logging.DEBUG, logger="engine.rules"):
+        assert parse_repo_config("min_confidence = [unterminated") == RepoConfig()
+        assert any(r.levelno == logging.WARNING and 'not valid TOML' in r.getMessage() for r in caplog.records)
+
+
+def test_rules_fetch_failures_warn_1674(caplog):
+    """Regression #1674: rules listing + per-file failures classify
+    the same way (404 debug, 401 warning), defaults unchanged."""
+    import logging
+
+    with caplog.at_level(logging.DEBUG, logger="engine.rules"):
+        caplog.clear()
+        config, rules, contracts = fetch_repo_rules(
+            _RaisingGitHub(_HttpError(401)), "o/r", BASE_SHA, 3
+        )
+        assert (config, rules, contracts) == (RepoConfig(), [], [])
+        assert any(r.levelno == logging.WARNING and "HTTP 401" in r.getMessage() for r in caplog.records)
+        caplog.clear()
+        config, rules, contracts = fetch_repo_rules(
+            _RaisingGitHub(_HttpError(404)), "o/r", BASE_SHA, 3
+        )
+        assert (config, rules, contracts) == (RepoConfig(), [], [])
+        assert any(r.levelno == logging.DEBUG and "skipped (404)" in r.getMessage() for r in caplog.records)
+        assert not any(r.levelno == logging.WARNING for r in caplog.records)
+        assert "fetch failed" not in caplog.text
