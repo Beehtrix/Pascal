@@ -538,6 +538,7 @@ def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
 
     monkeypatch.delenv("REVIEW_MODEL", raising=False)
     monkeypatch.delenv("OTHER", raising=False)
+    monkeypatch.delenv("B", raising=False)
     try:
         for sep in ["\n", "\r\n", "\u2028", "\x0c", "\x85"]:
             os.environ.pop("REVIEW_MODEL", None)
@@ -555,9 +556,11 @@ def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
             load_dotenv(env_path)
             assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
             os.environ.pop("REVIEW_MODEL", None)
+            os.environ.pop("B", None)
     finally:
         os.environ.pop("REVIEW_MODEL", None)
         os.environ.pop("OTHER", None)
+        os.environ.pop("B", None)
 
 
 def test_set_env_model_fsyncs_file_before_replace_and_dir_after(tmp_path, monkeypatch):
