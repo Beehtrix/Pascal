@@ -16,6 +16,7 @@ from urllib.parse import quote, urlencode
 import jwt
 
 from engine.gate import path_skipped
+from engine.git_path import unquote_git_path
 
 GITHUB_API = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
@@ -394,11 +395,11 @@ class GitHubApp:
     def _diff_target_path(target: str, prefix: str) -> str:
         """Path from a '+++ b/<path>' / '--- a/<path>' diff header.
 
-        Git C-quotes unusual paths ('"b/sp ace"'); only the plain
-        ASCII escapes are unwound here — a path this cannot reproduce
-        simply misses its files-API row and stays patch_omitted
-        (fail-closed in the worker). A trailing tab+timestamp after
-        the path is dropped."""
+        Git C-quotes unusual paths ('"b/sp ace"', octal escapes for
+        non-ASCII bytes, \\t/\\n for control characters, #1868); a
+        path this cannot reproduce simply misses its files-API row
+        and stays patch_omitted (fail-closed in the worker). A
+        trailing tab+timestamp after the path is dropped."""
         # Split at the first tab only (#1872, #352): git tab-terminates
         # paths containing a space, and the filename's own
         # leading/trailing spaces are significant -- .strip() would
@@ -408,8 +409,7 @@ class GitHubApp:
         target = target.split("\t", 1)[0]
         if target.endswith("\r"):
             target = target[:-1]
-        if len(target) >= 2 and target.startswith('"') and target.endswith('"'):
-            target = target[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        target = unquote_git_path(target)
         if target.startswith(prefix):
             target = target[len(prefix) :]
         return target

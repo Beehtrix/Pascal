@@ -46,6 +46,7 @@ import threading
 from pathlib import Path
 
 from engine.config import Settings
+from engine.git_path import unquote_git_path
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
 from engine.schema import SEVERITIES, Comment
@@ -73,41 +74,6 @@ def _cli_settings() -> Settings:
     )
 
 
-def _unquote_git_path(raw: str) -> str:
-    """Unescape a git C-style quoted path (`"b/\\303\\251.txt"` → `b/é.txt`).
-
-    Git quotes non-ASCII paths as octal byte escapes under the default
-    core.quotepath; json.loads rejects those, so decode octal escapes
-    to bytes and UTF-8-decode the result instead.
-    """
-    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
-        return raw
-    body = raw[1:-1]
-    out = bytearray()
-    i = 0
-    simple = {"a": 7, "b": 8, "n": 10, "t": 9, "v": 11, "f": 12, "r": 13}
-    while i < len(body):
-        ch = body[i]
-        if ch == "\\" and i + 1 < len(body):
-            nxt = body[i + 1]
-            if nxt in "01234567":
-                j = i + 1
-                while j < len(body) and j < i + 4 and body[j] in "01234567":
-                    j += 1
-                out.append(int(body[i + 1 : j], 8))
-                i = j
-            elif nxt in simple:
-                out.append(simple[nxt])
-                i += 2
-            else:  # \" and \\ (and any other escaped char, taken literally)
-                out.extend(nxt.encode("utf-8"))
-                i += 2
-        else:
-            out.extend(ch.encode("utf-8"))
-            i += 1
-    return out.decode("utf-8", errors="replace")
-
-
 def _diff_target_path(line: str, fallback: str) -> str:
     """Path from a `+++ b/<path>` / `--- a/<path>` header line.
 
@@ -126,7 +92,7 @@ def _diff_target_path(line: str, fallback: str) -> str:
     raw = raw.removesuffix("\r")
     if raw == "/dev/null":
         return fallback
-    raw = _unquote_git_path(raw)
+    raw = unquote_git_path(raw)
     for prefix in ("a/", "b/"):
         if raw.startswith(prefix):
             return raw[len(prefix) :]
@@ -159,7 +125,7 @@ def parse_unified_diff(diff: str) -> list[dict]:
             rest = line.split(" ", 2)[2] if line.count(" ") >= 2 else ""
             rest = rest.removesuffix("\r")  # CRLF line ending (#696)
             fallback = (
-                _unquote_git_path(rest) if rest.startswith('"') else rest.strip('"')
+                unquote_git_path(rest) if rest.startswith('"') else rest.strip('"')
             )
             current = {"filename": fallback, "patch": ""}
             files.append(current)
@@ -180,7 +146,7 @@ def parse_unified_diff(diff: str) -> list[dict]:
             def _quoted_token(s: str) -> tuple[str, str]:
                 m = re.match(r'"(?:\\.|[^"\\])*"', s)
                 if m:
-                    return _unquote_git_path(m.group(0)), s[m.end() :].lstrip(" ")
+                    return unquote_git_path(m.group(0)), s[m.end() :].lstrip(" ")
                 return "", s
 
             def _bare_name(s: str) -> str:
