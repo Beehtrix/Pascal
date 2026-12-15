@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -35,14 +36,37 @@ def _load_pr(path: Path) -> dict:
             return pr
     raise ValueError(f"PR file {path} contains no JSON data")
 
+def _bounded_number(value):
+    # #1739: a huge-int line/confidence (10**5000) crashes json.dumps
+    # with the raw 4300-digit ValueError after the billed review.
+    # Degrade past-sane magnitudes instead (mirrors the worker's
+    # _bounded_int / _finite_or_none); ordinary values pass verbatim.
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and abs(value) >= 10**18:
+        return None
+    if isinstance(value, float):
+        # Non-finite floats pass through: allow_nan=False still
+        # raises loudly for them (#1725); only finite-huge degrades.
+        if math.isfinite(value) and abs(value) >= 10**18:
+            return None
+    return value
+
+
 def _serialize_comments(comments: list[Comment]) -> str:
     # allow_nan=False (#1725, twin of #1712): a directly-constructed
     # Comment can carry non-finite confidence (to_comment guards the
     # model path, dataclasses.replace/rehydration bypass it) -- bare
     # NaN/Infinity literals are invalid strict JSON. Raising loudly
     # mirrors scripts/review.py prompt_only; finite output is unchanged.
+    rows = []
+    for c in comments:
+        row = dict(c.__dict__)
+        row["line"] = _bounded_number(row.get("line"))
+        row["confidence"] = _bounded_number(row.get("confidence"))
+        rows.append(row)
     return json.dumps(
-        [c.__dict__ for c in comments], ensure_ascii=False, indent=2, allow_nan=False
+        rows, ensure_ascii=False, indent=2, allow_nan=False
     )
 
 def main(argv: list[str] | None = None) -> int:

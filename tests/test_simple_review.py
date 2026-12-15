@@ -211,3 +211,46 @@ def test_simple_review_uses_the_worker_prompt_unless_overridden(monkeypatch, ove
         monkeypatch.setenv("REVIEW_PROMPT_VERSION", override)
 
     assert simple_review._settings().prompt_version == expected
+
+
+def test_serialize_comments_degrades_huge_int_line_and_confidence():
+    """#1739: huge-int line/confidence crashed json.dumps with the
+    raw 4300-digit ValueError after the billed review. The
+    serializer degrades them to None (worker _bounded_int twin);
+    ordinary findings serialize byte-identically."""
+    from engine.schema import Comment
+
+    def comment(**kw):
+        base = dict(path="a.py", line=1, severity="major",
+                    category="correctness", title="t", body="b",
+                    confidence=0.9)
+        base.update(kw)
+        return Comment(**base)
+
+    huge = 10**5000
+    out = json.loads(simple_review._serialize_comments(
+        [comment(line=huge), comment(confidence=huge)]))
+    assert out[0]["line"] is None and out[0]["confidence"] == 0.9
+    assert out[1]["line"] == 1 and out[1]["confidence"] is None
+    finite = json.loads(simple_review._serialize_comments([comment()]))
+    assert finite[0]["line"] == 1 and finite[0]["confidence"] == 0.9
+
+
+def test_main_huge_int_line_is_clean_not_traceback(tmp_path, monkeypatch, capsys):
+    """#1739: findings must print (degraded) instead of dying with
+    a post-billing traceback at the serialize/print site."""
+    from engine.schema import Comment
+
+    pr_file = tmp_path / "pr.jsonl"
+    pr_file.write_text('{"title": "t", "files": []}\n')
+    bad = Comment(path="a.py", line=10**5000, severity="major",
+                  category="correctness", title="t", body="b",
+                  confidence=0.9)
+    monkeypatch.setattr(simple_review, "review_pr", lambda pr, settings: [bad])
+    monkeypatch.setattr(
+        simple_review.Settings, "from_env", staticmethod(lambda **kw: object())
+    )
+    assert simple_review.main([str(pr_file)]) == 0
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert json.loads(captured.out)[0]["line"] is None
