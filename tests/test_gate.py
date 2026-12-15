@@ -408,6 +408,23 @@ def test_added_line_filter_rejects_non_int_lines_without_raising():
     assert all(r["reason"] == "line_not_added" for r in rejected)
 
 
+def test_dedupe_identical_titles_across_files_both_survive():
+    """Regression #154: the identical-title clause must require the
+    same path (mirroring filter_expert_agreement.agrees). "Add tests"
+    on a.py:10 (0.9) and b.py:20 (0.85) are distinct findings; the old
+    cross-file title clause silently dropped the b.py one."""
+    from engine.gate import dedupe
+
+    a = _c(path="a.py", line=10, confidence=0.9, title="Add tests")
+    b = _c(path="b.py", line=20, confidence=0.85, title="Add tests")
+    out = dedupe([a, b])
+    assert {c.path for c in out} == {"a.py", "b.py"}
+    # Control: identical title in the SAME file at a distant line
+    # still collapses to the most confident (#750 intended behavior).
+    a2 = _c(path="a.py", line=200, confidence=0.8, title="add tests")
+    assert dedupe([a, a2]) == [a]
+
+
 def test_missing_title_findings_do_not_collapse_or_forge_agreement():
     """Regression #866: title-less findings (title="") on distant
     lines of the same file must neither collapse in dedupe via

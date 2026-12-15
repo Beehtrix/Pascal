@@ -206,7 +206,7 @@ def passes_gate(
 
 
 def dedupe(comments: Iterable[Comment]) -> list[Comment]:
-    """Same file + line within ±3, or identical title: keep the most severe, then the most confident.
+    """Same file + (line within ±3 or identical title): keep the most severe, then the most confident.
 
     Severity leads (#1229): a minor remark two lines above a blocker is a
     different problem, and keeping the more confident one alone hid the
@@ -215,15 +215,20 @@ def dedupe(comments: Iterable[Comment]) -> list[Comment]:
     """
     kept: list[Comment] = []
     for c in sorted(comments, key=lambda c: c.sort_key()):
-        # Identical-title clause (#866): empty titles never clash —
-        # "" == "" is not a shared title. (Cross-file identical real
-        # titles are #154's surface, untouched here.)
+        # Identical-title clause (#866 + #154): empty titles never
+        # clash ("" == "" is not a shared title), and the title must
+        # be on the SAME file — mirroring filter_expert_agreement
+        # .agrees. A generic title ("Add tests") in another file is a
+        # distinct finding, not a duplicate.
         c_title = c.title.strip().lower()
         clash = any(
             o.path == c.path and abs(o.line - c.line) <= 3 for o in kept
         ) or (
             bool(c_title)
-            and any(o.title.strip().lower() == c_title for o in kept)
+            and any(
+                o.path == c.path and o.title.strip().lower() == c_title
+                for o in kept
+            )
         )
         if not clash:
             kept.append(c)
