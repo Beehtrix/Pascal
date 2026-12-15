@@ -900,3 +900,50 @@ def test_payload_pathless_patched_file_dropped():
     ]
     out = build_payload_files(files)
     assert [e["path"] for e in out] == ["ok.py"]
+def test_rules_payload_skips_malformed_non_dict_entries():
+    """Regression #153 arm: entries that are neither dicts nor Rule
+    objects (plain string/int/None, or an object whose as_payload
+    raises or returns a non-dict) are skipped — the old else-branch
+    called rule.as_payload() unguarded and AttributeError/TypeError
+    propagated out of build_messages, killing the review."""
+    from engine.prompt import _rules_payload
+
+    class Boom:
+        def as_payload(self):
+            raise RuntimeError("junk")
+
+    class NotADict:
+        def as_payload(self):
+            return ["not-a-dict"]
+
+    good = {"source": "r.md", "text": "be nice"}
+    out = _rules_payload(["plain string", 123, None, Boom(), NotADict(), good])
+    assert out == [{"source": "r.md", "text": "be nice"}]
+
+
+def test_rules_payload_caps_text_per_entry_and_total():
+    """Regression #153 arm: rule text is unbounded at the prompt
+    boundary (the fetch-side 8k cap covers only fetched rules, not
+    pr["rules"] records). Texts are capped per-entry and in total,
+# mirroring _contracts_payload's sequential fill."""
+    from engine.prompt import MAX_RULES_TOTAL_CHARS, MAX_RULE_TEXT_CHARS, _rules_payload
+
+    huge = {"source": "a.md", "text": "x" * 50_000}
+    out = _rules_payload([huge])
+    assert len(out[0]["text"]) == MAX_RULE_TEXT_CHARS
+
+    many = [{"source": f"r{i}.md", "text": "y" * MAX_RULE_TEXT_CHARS} for i in range(6)]
+    out = _rules_payload(many)
+    total = sum(len(e["text"]) for e in out)
+    assert total <= MAX_RULES_TOTAL_CHARS
+    assert out[0]["text"] == "y" * MAX_RULE_TEXT_CHARS  # earlier entries keep full text
+
+
+def test_rules_payload_caps_rule_object_text():
+    """#153 arm: a real Rule object with huge text (constructed
+    directly, bypassing the fetch cap) is capped identically."""
+    from engine.prompt import MAX_RULE_TEXT_CHARS, _rules_payload
+    from engine.rules import Rule
+
+    out = _rules_payload([Rule(source="a.md", text="z" * 50_000)])
+    assert len(out[0]["text"]) == MAX_RULE_TEXT_CHARS
