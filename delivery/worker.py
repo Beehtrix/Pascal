@@ -2381,7 +2381,7 @@ def run_worker_loop(
 
 
 def main() -> int:
-    """Run the dry-run worker; live posting is not exposed by this CLI."""
+    """Run the delivery worker (live posting by default; set REVIEW_DRY_RUN=true for dry-run)."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--once",
