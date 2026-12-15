@@ -943,3 +943,36 @@ def test_main_occupied_port_exits_cleanly_not_traceback(tmp_path, monkeypatch):
     message = str(excinfo.value)
     assert "127.0.0.1:65341" in message, message
     assert "Address already in use" in message, message
+
+
+def test_main_loads_dotenv_before_resolving_log_file(tmp_path, monkeypatch):
+    """REVIEW_DELIVERY_DB may be defined only in .env: resolving
+    log_file() before load_dotenv() anchored server.log beside the
+    default DB path instead of the configured ledger's directory."""
+    import pytest
+
+    import delivery.server as server_module
+
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "test-secret-for-main")
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "delivery.sqlite3"))
+    seen = {}
+
+    def fake_load_dotenv():
+        monkeypatch.setenv(
+            "REVIEW_DELIVERY_DB", str(tmp_path / "envdb" / "delivery.sqlite3")
+        )
+
+    monkeypatch.setattr(server_module, "load_dotenv", fake_load_dotenv)
+    monkeypatch.setattr(
+        server_module,
+        "configure_logging",
+        lambda log_to=None: seen.__setitem__("log_to", log_to),
+    )
+
+    def occupied(**kwargs):
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(server_module, "create_server", occupied)
+    with pytest.raises(SystemExit):
+        server_module.main()
+    assert seen["log_to"] == tmp_path / "envdb" / "logs" / "server.log"

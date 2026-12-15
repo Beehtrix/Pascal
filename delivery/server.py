@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from engine.config import Settings, configure_logging, load_dotenv
+from engine.config import Settings, configure_logging, load_dotenv, log_file
 
 from .store import DeliveryStore
 from .webhook import MAX_BODY_BYTES, handle_webhook
@@ -754,8 +754,8 @@ def create_server(
 
 
 def main() -> int:
-    configure_logging()
     load_dotenv()
+    configure_logging(log_to=log_file("server"))
     secret = (os.environ.get("GITHUB_WEBHOOK_SECRET") or "").strip()
     if not secret:
         raise SystemExit("GITHUB_WEBHOOK_SECRET is required")

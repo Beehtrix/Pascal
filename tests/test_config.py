@@ -586,6 +586,40 @@ def test_configure_logging_enables_info():
         root.setLevel(old_level)
 
 
+def test_configure_logging_writes_the_log_file(tmp_path, monkeypatch):
+    """A blocked review must leave a trace on disk, not only on a stdout
+    that died with the terminal: the file handler has to exist and be
+    flushed by the same record path INFO logs use."""
+    import logging
+
+    from engine.config import configure_logging, log_file
+
+    opened = []
+    root = logging.getLogger()
+    old_level, old_handlers = root.level, root.handlers[:]
+    root.handlers.clear()
+    try:
+        configure_logging(log_to=tmp_path / "logs" / "worker.log")
+        opened = list(root.handlers)
+        logging.getLogger("delivery.worker").warning("blocked review trace")
+        for handler in root.handlers:
+            handler.flush()
+    finally:
+        root.handlers[:] = old_handlers
+        root.setLevel(old_level)
+        for handler in opened:
+            handler.close()
+
+    assert (tmp_path / "logs" / "worker.log").is_file()
+    assert "blocked review trace" in (tmp_path / "logs" / "worker.log").read_text()
+
+    # Both processes log beside the ledger, so a deployment needs no
+    # second knob for rotation: REVIEW_DELIVERY_DB names the data dir.
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", str(tmp_path / "db" / "delivery.sqlite3"))
+    assert log_file("worker") == tmp_path / "db" / "logs" / "worker.log"
+    assert log_file("server") == tmp_path / "db" / "logs" / "server.log"
+
+
 def test_batch_wait_s_default_env_and_arg(tmp_path, monkeypatch):
     _clear_route_env(monkeypatch)
     monkeypatch.chdir(tmp_path)

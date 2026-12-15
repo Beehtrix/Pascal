@@ -21,7 +21,7 @@ from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError
 
 from engine.gate import file_path_key, path_skipped
-from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv
+from engine.config import KNOWN_PASS_MODES, Settings, configure_logging, load_dotenv, log_file
 from engine.prompt import PROMPT_VERSION
 from engine.reviewer import review_pr
 from engine.linked_issues import fetch_linked_issues, parse_linked_issue_numbers
@@ -52,6 +52,18 @@ _MAX_SANE_BUDGET_USD = Decimal("1e308")
 # 2**31 completion tokens: above every provider-advertised limit,
 # below absurd 10^20 values that poison reserve math.
 _MAX_SANE_COMPLETION_TOKENS = 2**31
+
+
+class _StalePullRequest(ValueError):
+    """The PR is permanently no longer the queued open head.
+
+    Raised only by DeliveryWorker._current_pr's shape guard, never by
+    the fetch itself: the GitHub client raises plain ValueError for a
+    malformed transport response, and conflating the two terminally
+    blocked jobs on a transient API failure instead of preserving
+    retry_later. Subclassing ValueError keeps existing handlers that
+    catch the guard's old type working.
+    """
 
 def _validate_stored_limit(stored_limit) -> Decimal:
     """Parse a persisted budget limit for reclaim (#1727).
@@ -1095,7 +1107,7 @@ class DeliveryWorker:
             or not isinstance(head, dict)
             or head.get("sha") != claim.head_sha
         ):
-            raise ValueError("pull request is no longer the queued open head")
+            raise _StalePullRequest("pull request is no longer the queued open head")
         return pull
 
     def _post_review_status(self, claim: JobClaim, state: str, description: str) -> None:
@@ -1182,7 +1194,7 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
-        except ValueError:
+        except _StalePullRequest:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {
@@ -1882,12 +1894,28 @@ class DeliveryWorker:
             }
         try:
             pull = self._current_pr(claim)
+        except _StalePullRequest:
+            # A PR that is no longer the queued open head (closed, merged,
+            # drafted, or the head moved) can never accept this POST: it is
+            # a permanent condition, not a transient API failure. Retrying
+            # only burns every attempt until the job dead-letters and posts
+            # a misleading "attempts exhausted" status on a dead PR. Mirror
+            # the identical guard at the head of _review.
+            self.store.block_review_result(
+                claim.job_id, marker, "PR head changed or no longer open"
+            )
+            if not self._finish(claim, now=now, state="blocked"):
+                return {"job_id": claim.job_id, "status": "lease_lost"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "PR head changed or no longer open",
+            }
+        try:
             remote_reviews = self.github.list_reviews(
                 claim.repo, claim.number, claim.installation_id
             )
-        except (
-            Exception
-        ) as exc:  # noqa: BLE001 — retry read-only reconciliation after lease expiry
+        except Exception as exc:  # noqa: BLE001 — a read-only fetch can retry safely
             logger.warning("review post preflight deferred (%s)", type(exc).__name__)
             return {"job_id": claim.job_id, "status": "retry_later"}
         # A missing/non-str stored head_sha can never equal the
@@ -2126,8 +2154,8 @@ def main() -> int:
     args = parser.parse_args()
     if not _poll_seconds_plausible(args.poll_seconds):
         parser.error("--poll-seconds must be finite, positive, and <= 3600")
-    configure_logging()  # without this every worker INFO log is dropped (#386)
     load_dotenv()
+    configure_logging(log_to=log_file("worker"))  # without this every worker INFO log is dropped (#386); after dotenv so REVIEW_DELIVERY_DB from .env anchors the log dir
     platform = os.environ.get("PASCAL_PLATFORM", "github").lower()
     if platform not in ("github", "gitlab"):
         raise SystemExit("PASCAL_PLATFORM must be 'github' or 'gitlab'")
