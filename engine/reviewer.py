@@ -72,7 +72,7 @@ def _group_files_for_review(
       reserve (never negative: a giant single file still batches
       alone rather than vanishing).
     """
-    files_with_patch = [f for f in files if f.get("patch")]
+    files_with_patch = [f for f in files or [] if isinstance(f, dict) and f.get("patch")]  # None tolerated (#163)
     if not files_with_patch:
         return []
 
@@ -192,7 +192,7 @@ def _review_files_batch(
         if c is not None
     ]
     comments, _ = filter_added_line_comments(
-        comments, [f for f in files if f.get("patch")]
+        comments, [f for f in files or [] if isinstance(f, dict) and f.get("patch")]
     )
     comments = apply_gate(
         comments,
@@ -253,7 +253,9 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
 
     # Build source blobs from diff + context for verbatim check
     source_blobs = []
-    for f in pr.get("files", []):
+    for f in pr.get("files") or []:  # "files": null tolerated (#163)
+        if not isinstance(f, dict):  # junk entries skipped, never crash (#163)
+            continue
         if f.get("patch"):
             source_blobs.append(f["patch"])
         if f.get("context"):
@@ -302,7 +304,7 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
         return []
 
     source_blobs = []
-    for f in pr.get("files", []):
+    for f in pr.get("files") or []:  # "files": null tolerated (#163)
         if isinstance(f, dict):
             if f.get("patch"):
                 source_blobs.append(f["patch"])
@@ -491,7 +493,9 @@ def _exec_evidence(pr: dict, settings: Settings) -> str:
         logger.warning("verify exec command unparseable (%s); skipping", exc)
         return ""
     files = {}
-    for f in pr.get("files", []):
+    for f in pr.get("files") or []:  # "files": null tolerated (#163)
+        if not isinstance(f, dict):
+            continue
         # Canonical identity (#152): same filename-first resolution
         # the gate applies, via file_path_key (#1040).
         path = file_path_key(f)
@@ -525,7 +529,7 @@ def _apply_verification(
         }
         for i, c in enumerate(comments)
     ]
-    pr_for_verify = {"title": pr.get("title") or "", "files": pr.get("files", [])}
+    pr_for_verify = {"title": pr.get("title") or "", "files": pr.get("files") or []}
     messages = build_verify_messages(
         pr_for_verify, findings, exec_evidence=_exec_evidence(pr, settings)
     )
@@ -711,7 +715,7 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     messages = build(
         pr.get("title", ""),
         pr.get("body") or "",
-        pr.get("files", []),
+        pr.get("files") or [],
         rules=pr.get("rules"),
         linked_issues=pr.get("linked_issues"),
         memory=pr.get("feedback_memory"),
@@ -764,7 +768,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
     agreement quorum, the first failure propagates instead of
     silently returning a false-clean empty review.
     """
-    files = [f for f in pr.get("files", []) if f.get("patch")]
+    files = [f for f in pr.get("files") or [] if isinstance(f, dict) and f.get("patch")]
     if not files:
         return []
     categories = _expert_categories(settings)
@@ -833,7 +837,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
 
 def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """Review PR by processing files in focused batches, then union + dedupe."""
-    all_files = [f for f in pr.get("files", []) if f.get("patch")]
+    all_files = [f for f in pr.get("files") or [] if isinstance(f, dict) and f.get("patch")]
     if not all_files:
         return []
 
