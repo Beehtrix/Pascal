@@ -544,6 +544,32 @@ def _apply_verification(
     return kept
 
 
+def _maybe_verify(comments, pr, settings, budget):
+    """Run verification when requested (#150).
+
+    With a budget, delegate to _apply_verification. Without one,
+    flag + log that verification never ran so callers can tell
+    "verified clean" from "verification never ran" — silently
+    skipping hid the gap in per_file mode entirely and in
+    single/experts mode whenever no budget was supplied. A no-op
+    when verify is off or there is nothing to verify.
+    """
+    if not getattr(settings, "verify", False):
+        return comments
+    # Nothing to verify: no-op even without a budget (Pascal review
+    # on PR#1754) — a clean result must not be flagged/logged as
+    # "unverified findings".
+    if not comments:
+        return comments
+    if budget is None:
+        pr["verify_skipped"] = True
+        logger.warning(
+            "verification skipped (no budget); returning unverified findings"
+        )
+        return comments
+    return _apply_verification(comments, pr, settings, budget)
+
+
 def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """pr: one record from data/prs.jsonl (title, body, files)."""
     pass_mode = getattr(settings, "pass_mode", "single")
@@ -579,9 +605,7 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         apply_gate(comments, settings.min_confidence, settings.allow_nits, settings.category_thresholds, max_comments=getattr(settings, "max_comments", None)),
         key=lambda c: c.sort_key(),
     )
-    if getattr(settings, "verify", False) and comments and budget is not None:
-        comments = _apply_verification(comments, pr, settings, budget)
-    return comments
+    return _maybe_verify(comments, pr, settings, budget)
 
 
 def _expert_categories(settings: Settings) -> list[str]:
@@ -668,9 +692,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
         ),
         key=lambda c: c.sort_key(),
     )
-    if getattr(settings, "verify", False) and comments and budget is not None:
-        comments = _apply_verification(comments, pr, settings, budget)
-    return comments
+    return _maybe_verify(comments, pr, settings, budget)
 
 
 def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
@@ -695,9 +717,12 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         all_comments.extend(batch_comments)
     
     # Union + dedupe by (path, line), keeping highest confidence,
-    # then re-apply the per-PR cap (#149): the cap ran per batch in
-    # _review_files_batch, so without this the union multiplies it
-    # by the batch count.
+    # then re-apply the per-PR cap (#149), then verify the capped
+    # union (#150): the cap ran per batch in _review_files_batch, so
+    # without the re-cap the union multiplies it by the batch count;
+    # per_file mode previously never verified at all. The verify pass
+    # gets its own budget share -- batches+1 equal shares -- when the
+    # budget supports splitting.
     comments = _dedupe_comments(all_comments)
     max_comments = getattr(settings, "max_comments", None)
     if max_comments is not None:
@@ -709,4 +734,8 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
             raise ValueError("max_comments must be a positive integer or None")
         if len(comments) > max_comments:
             comments = sorted(comments, key=lambda c: c.sort_key())[:max_comments]
-    return comments
+    if budget is not None and hasattr(budget, "for_batch"):
+        verify_budget = budget.for_batch(len(batches) + 1)
+    else:
+        verify_budget = budget
+    return _maybe_verify(comments, pr, settings, verify_budget)

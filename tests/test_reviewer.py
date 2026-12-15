@@ -1134,3 +1134,102 @@ def test_to_comment_suggestion_keeps_leading_indentation():
     c2 = reviewer.to_comment({"path": "a.py", "line": 10, "confidence": 0.9,
                               "suggestion": "return x"})
     assert c2.suggestion == "return x"
+def test_per_file_verify_refutes_after_union(monkeypatch):
+    """Regression #150 (per_file arm): verification must run after the
+    per-file union/dedupe — a refuted union finding is dropped, a
+    confirmed one kept — instead of never running."""
+    payload = json.dumps([{"path": "a.py", "line": 10, "severity": "major",
+                           "category": "correctness", "title": "Bug",
+                           "body": "b", "confidence": 0.9}])
+    responses = iter([
+        payload,
+        '[{"index": 0, "verdict": "refuted", "evidence": "guard exists"}]',
+    ])
+    calls = {"n": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        calls["n"] += 1
+        return next(responses)
+
+    # per_file splits the budget per batch up front, so the double
+    # needs for_batch; record shares to prove verify got its own (#150).
+    shares = []
+
+    class FakeBudget:
+        def for_batch(self, n):
+            shares.append(n)
+            return f"share-{n}"
+
+    seen_budgets = []
+    orig_fake = fake_chat
+
+    def fake_chat2(messages, settings, prompt_version, **kwargs):
+        seen_budgets.append(kwargs.get("budget"))
+        return orig_fake(messages, settings, prompt_version, **kwargs)
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat2)
+    out = reviewer.review_pr(
+        _pr(), _settings(verify=True, pass_mode="per_file"), budget=FakeBudget()
+    )
+    assert shares and shares[-1] == 2  # 1 batch + verify share
+    assert seen_budgets[-1] == "share-2"
+    assert calls["n"] == 2  # review + verify
+    assert out == []
+
+
+@pytest.mark.parametrize("pass_mode", ["single", "per_file", "experts"])
+def test_verify_skipped_without_budget_sets_flag_and_logs(monkeypatch, caplog, pass_mode):
+    """Regression #150 (no-budget arm): verify=True with budget=None must
+    flag + log that verification never ran, in every mode that can
+    produce findings — 'verified clean' must be distinguishable from
+    'verification never ran'."""
+    import logging
+    payload = json.dumps([{"path": "a.py", "line": 10, "severity": "major",
+                           "category": "correctness", "title": "Bug",
+                           "body": "b", "confidence": 0.9}])
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: payload)
+    pr = _pr()
+    pr["files"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+x"}]
+    if pass_mode == "experts":
+        kw = dict(pass_mode="experts")
+    elif pass_mode == "per_file":
+        kw = dict(pass_mode="per_file")
+    else:
+        kw = {}
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        out = reviewer.review_pr(pr, _settings(verify=True, **kw), budget=None)
+    assert [c.title for c in out] == ["Bug"]
+    assert pr.get("verify_skipped") is True
+    assert "verification skipped" in caplog.text and "no budget" in caplog.text
+
+
+@pytest.mark.parametrize("pass_mode", ["single", "per_file"])
+def test_verify_not_requested_no_flag_no_log(monkeypatch, caplog, pass_mode):
+    """Control for #150: verify=False (default) sets no flag and logs
+    nothing about verification, with or without a budget."""
+    import logging
+    payload = json.dumps([{"path": "a.py", "line": 10, "severity": "major",
+                           "category": "correctness", "title": "Bug",
+                           "body": "b", "confidence": 0.9}])
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: payload)
+    pr = _pr()
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        out = reviewer.review_pr(pr, _settings(pass_mode=pass_mode), budget=None)
+    assert [c.title for c in out] == ["Bug"]
+    assert not pr.get("verify_skipped")
+    assert "verification skipped" not in caplog.text
+
+def test_maybe_verify_empty_comments_never_flagged_skipped(caplog):
+    """Regression for Pascal review on PR#1754: with verify=True,
+    budget=None and NO comments, _maybe_verify must be a no-op —
+    no verify_skipped flag, no 'returning unverified findings'
+    warning (a clean result is not 'unverified findings')."""
+    import logging
+
+    pr = _pr()
+    pr["files"] = [{"path": "a.py", "patch": "@@ -1 +1 @@\n+x"}]
+    with caplog.at_level(logging.WARNING, logger=reviewer.logger.name):
+        out = reviewer._maybe_verify([], pr, _settings(verify=True), None)
+    assert out == []
+    assert "verify_skipped" not in pr
+    assert not any("unverified" in r.message for r in caplog.records)
