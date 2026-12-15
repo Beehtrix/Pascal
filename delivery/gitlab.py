@@ -176,7 +176,16 @@ class GitLabClient:
                     f"{diff.get('new_path') or diff.get('old_path')!r} "
                     "(too_large/collapsed): refusing empty patch"
                 )
-            filename = diff.get("new_path") or diff.get("old_path") or ""
+            # #1731 (#1685 _project_file twin): only a non-empty str
+            # filename may pass; a truthy non-str would vanish (or,
+            # for a list, crash unhashable consumers) downstream.
+            new_path = diff.get("new_path")
+            old_path = diff.get("old_path")
+            filename = (
+                new_path if isinstance(new_path, str) and new_path
+                else old_path if isinstance(old_path, str) and old_path
+                else ""
+            )
             patch = diff.get("diff")
             if isinstance(patch, str):
                 # GitLab diffs include ---/+++ file headers; the protocol

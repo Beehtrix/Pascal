@@ -158,6 +158,22 @@ def test_list_pull_files_maps_diffs():
     ]
 
 
+def test_diffs_to_files_normalizes_non_string_filename():
+    """Regression #1731 (#1685 GitLab twin): non-str/empty new_path
+    falls back to a usable old_path, else "" — never passed through
+    verbatim (int/list filenames vanished or crashed downstream)."""
+    from delivery.gitlab import GitLabClient
+
+    files = GitLabClient._diffs_to_files([
+        {"new_path": 123, "old_path": "old.py", "diff": "@@ -1 +1 @@\n+x"},
+        {"new_path": ["x"], "diff": "@@ -1 +1 @@\n+x"},
+        {"new_path": "", "old_path": "gone.py", "diff": "@@ -1 +1 @@\n+x"},
+        {"new_path": "new.py", "old_path": "old.py", "diff": "@@ -1 +1 @@\n+x"},
+    ])
+    assert [f["filename"] for f in files] == ["old.py", "", "gone.py", "new.py"]
+    assert all(f["patch"] == "@@ -1 +1 @@\n+x" for f in files)
+
+
 def test_list_pull_files_keeps_combined_diff_hunks():
     """Regression #1473: a combined (diff --cc / @@@) GitLab diff
     must map to its hunks, not an empty patch reviewed as clean.
