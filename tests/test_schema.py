@@ -29,3 +29,12 @@ def test_unknown_severity_sorts_last():
     weird = _c(severity="whatever", confidence=1.0)
     minor = _c(severity="minor", confidence=0.5)
     assert sorted([weird, minor], key=lambda c: c.sort_key()) == [minor, weird]
+
+
+def test_non_finite_confidence_sorts_as_zero():
+    """A NaN or inf confidence sorts as 0.0 instead of reaching -confidence."""
+    nan = _c(confidence=float("nan"))
+    inf = _c(confidence=float("inf"))
+    zero = _c(confidence=0.0)
+    assert nan.sort_key() == zero.sort_key()
+    assert inf.sort_key() == zero.sort_key()

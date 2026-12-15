@@ -15,6 +15,7 @@ from .gate import (
     file_path_key,
     filter_added_line_comments,
     filter_expert_agreement,
+    is_well_formed,
 )
 from .prompt import (
     EXPERT_SYSTEMS,
@@ -208,7 +209,7 @@ def _review_files_batch(
 def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
     """Union of findings, deduped by (path, line) keeping highest confidence."""
     seen: dict[tuple[str, int], Comment] = {}
-    for c in comments:
+    for c in (c for c in comments if is_well_formed(c)):
         key = (c.path, c.line)
         existing = seen.get(key)
         if existing is None or c.confidence > existing.confidence:

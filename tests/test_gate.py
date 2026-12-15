@@ -7,6 +7,7 @@ from engine.gate import (
     changed_right_lines,
     dedupe,
     filter_added_line_comments,
+    filter_expert_agreement,
     passes_gate,
 )
 from engine.schema import Comment
@@ -600,3 +601,91 @@ def test_nit_gate_applies_per_category_threshold():
     assert passes_gate(weak_nit, 0.7, True, {"correctness": 0.5}) is False
     # allow_nits=False still blocks regardless of thresholds.
     assert passes_gate(nit, 0.7, False, {"correctness": 0.9}) is False
+
+
+# ── #1294: a malformed Comment is dropped, never raised out of the gate ──
+
+
+def _comment(**fields):
+    base = dict(
+        path="a.py",
+        line=4,
+        severity="minor",
+        category="bug",
+        title="a title",
+        body="b",
+        confidence=0.9,
+    )
+    base.update(fields)
+    return Comment(**base)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"confidence": "x"},
+        {"confidence": float("nan")},
+        {"confidence": True},
+        {"line": None},
+        {"line": "1"},
+        {"title": 123},
+        {"path": 5},
+        {"category": []},
+        {"category": {}},
+    ],
+)
+def test_dedupe_drops_a_comment_with_a_malformed_field(bad):
+    good = _comment()
+    assert dedupe([_comment(**bad), good]) == [good]
+
+
+@pytest.mark.parametrize("bad", [[], {}])
+def test_passes_gate_rejects_an_unhashable_category(bad):
+    junk = _comment(category=bad)
+    assert passes_gate(junk, 0.5, True, {"style": 0.5}) is False
+    assert apply_gate([junk], 0.5, True, {"style": 0.5}) == []
+
+
+def test_filter_expert_agreement_drops_malformed_comments():
+    assert filter_expert_agreement([_comment(line=None, expert_origin="x")]) == []
+
+
+def test_filter_expert_agreement_drops_malformed_comments_at_one_expert():
+    """min_experts=1 is a pass-through for well-formed comments only."""
+    assert (
+        filter_expert_agreement([_comment(line=None, expert_origin="x")], min_experts=1)
+        == []
+    )
+
+
+@pytest.mark.parametrize("bad", [{"confidence": "x"}, {"line": None}, {"title": 123}, {"category": []}])
+def test_sort_key_never_raises_on_a_malformed_field(bad):
+    key = _comment(**bad).sort_key()
+    assert len(key) == 4
+
+
+def test_apply_gate_survives_a_malformed_comment():
+    good = _comment()
+    assert apply_gate([_comment(confidence="x"), good], 0.5, True) == [good]
+
+
+# --- a confidence too large for a float (#1294 follow-up) -------------------
+
+
+def test_a_huge_int_confidence_is_dropped_not_raised():
+    """math.isfinite raises OverflowError on 10**400, so the guard converts first."""
+    junk = Comment("db.py", 10, "minor", "security", "sql injection", "body", 10**400)
+    assert passes_gate(junk, 0.5, False) is False
+    assert dedupe([junk]) == []
+    assert apply_gate([junk], 0.5, False) == []
+    assert junk.sort_key()[1] == 0.0
+
+
+def test_reviewer_dedupe_drops_a_malformed_comment_before_comparing():
+    """The unguarded `c.confidence > existing.confidence` raised TypeError here."""
+    from engine.reviewer import _dedupe_comments
+
+    good = Comment("db.py", 10, "major", "security", "sql injection", "b", 0.9)
+    bad = Comment("db.py", 10, "major", "security", "sql injection", "b", "0.95")
+    huge = Comment("db.py", 12, "major", "security", "x", "b", 10**400)
+    assert _dedupe_comments([bad, good, huge]) == [good]

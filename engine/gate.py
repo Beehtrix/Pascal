@@ -23,7 +23,7 @@ import re
 from collections.abc import Iterable
 from pathlib import PurePosixPath
 
-from .schema import Comment
+from .schema import Comment, is_finite_number
 
 NIT_CATEGORIES = {"style"}
 
@@ -189,13 +189,33 @@ def filter_added_line_comments(
     return valid, rejected
 
 
+def is_well_formed(comment: object) -> bool:
+    """True when every field the gate compares has the type it should.
+
+    ``Comment`` is a plain frozen dataclass, so a hand-built one, a
+    ``dataclasses.replace`` in experts mode, or a future producer can carry a
+    string confidence, a ``None`` line or a non-string title. The gate is the
+    last line of defense: such a comment is dropped as junk instead of raising
+    out of ``sort_key``, ``dedupe`` or ``agrees`` (#1294).
+    """
+    return (
+        isinstance(comment, Comment)
+        and isinstance(comment.path, str)
+        and isinstance(comment.title, str)
+        and isinstance(comment.category, str)
+        and isinstance(comment.line, int)
+        and not isinstance(comment.line, bool)
+        and is_finite_number(comment.confidence)
+    )
+
+
 def passes_gate(
     comment: Comment,
     min_confidence: float,
     allow_nits: bool,
     category_thresholds: dict[str, float] | None = None,
 ) -> bool:
-    if comment.confidence < min_confidence:
+    if not is_well_formed(comment) or comment.confidence < min_confidence:
         return False
     # Per-category confidence thresholds (e.g., style/formatting can
     # be lower) — applied BEFORE the nit branch below (#156): the nit
@@ -231,7 +251,9 @@ def dedupe(comments: Iterable[Comment]) -> list[Comment]:
     kept: list[Comment] = []
     kept_lines_by_path: dict[str, list[int]] = {}
     kept_titles: set[tuple[str, str]] = set()
-    for c in sorted(comments, key=lambda c: c.sort_key()):
+    for c in sorted(
+        (c for c in comments if is_well_formed(c)), key=lambda c: c.sort_key()
+    ):
         # Identical-title clause (#866 + #154): empty titles never
         # clash ("" == "" is not a shared title), and the title must
         # be on the SAME file — mirroring filter_expert_agreement
@@ -315,6 +337,7 @@ def filter_expert_agreement(
         raise ValueError("min_experts must be a positive integer")
     if min_experts < 1:
         raise ValueError("min_experts must be a positive integer")
+    comments = [c for c in comments if is_well_formed(c)]
     if min_experts == 1:
         return list(comments)
 
