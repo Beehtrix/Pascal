@@ -1004,3 +1004,51 @@ def test_verify_duplicate_with_invalid_copy_still_malformed(monkeypatch, caplog,
     assert titles == ["KeepMe", "RefutedOne"]
     assert pr.get("verify_failed") is True
     assert "malformed" in caplog.text
+def test_per_file_mode_re_caps_union_at_max_comments(monkeypatch):
+    """Regression #149: per_file mode applied max_comments per batch
+    but never re-capped the union, so two batches each returning their
+    cap-1 top finding yielded 2 comments for a per-PR cap of 1."""
+    batch_count = {"n": 0}
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        # Batch order follows _group_files_for_review: [[a,b],[c]].
+        # Each batch returns exactly its own cap-1 top finding, valid
+        # against that batch's added lines, so per-batch filtering
+        # cannot collapse them — only the missing union re-cap can.
+        batch_count["n"] += 1
+        if batch_count["n"] == 1:
+            return json.dumps([{"path": "b.py", "line": 20,
+                                "severity": "blocker", "category": "correctness",
+                                "title": "B-blocker", "body": "b", "confidence": 0.8}])
+        return json.dumps([{"path": "c.py", "line": 30,
+                            "severity": "major", "category": "correctness",
+                            "title": "C-major", "body": "b", "confidence": 0.99}])
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _pr()
+    pr["files"] = [
+        {"path": "a.py", "patch": "@@ -9 +10 @@\n+x"},
+        {"path": "b.py", "patch": "@@ -19 +20 @@\n+y"},
+        {"path": "c.py", "patch": "@@ -29 +30 @@\n+z"},
+    ]
+    batches = reviewer._group_files_for_review(pr["files"])
+    assert len(batches) >= 2  # premise: >1 batch, else cap multiplies nothing
+    out = reviewer.review_pr(
+        pr, _settings(pass_mode="per_file", max_comments=1)
+    )
+    assert batch_count["n"] == len(batches)
+    # Per-PR cap enforced on the union; blocker outranks major.
+    assert [c.title for c in out] == ["B-blocker"]
+
+
+def test_per_file_mode_invalid_max_comments_raises(monkeypatch):
+    """#149 validation arm: a degenerate max_comments (Settings bypassed)
+    must raise the same ValueError single mode raises via apply_gate,
+    not silently return an uncapped union."""
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: _finding(10, "x", 0.9))
+    pr = _pr()
+    pr["files"] = [{"path": "a.py", "patch": "@@ -9 +10 @@\n+x"}]
+    settings = _settings(pass_mode="per_file")
+    object.__setattr__(settings, "max_comments", "3") if hasattr(settings, "__dict__") else setattr(settings, "max_comments", "3")
+    with pytest.raises(ValueError, match="max_comments"):
+        reviewer.review_pr(pr, settings)
