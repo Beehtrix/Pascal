@@ -2619,3 +2619,31 @@ def test_recent_posted_numbers_handles_ties_at_the_window_boundary(tmp_path):
         + [("owner/repo", 301, 12, "posted"), ("owner/repo", 300, 5, "posted")],
     )
     assert store.recent_posted_numbers("owner/repo", limit=4) == [301, 1, 2, 3]
+
+
+def test_money_write_validator_bounds_magnitude_1764(tmp_path):
+    """Regression #1764: _money (write side) accepted >=1e308, writing
+    rows the #1740 read guard then refuses forever — register_spend_cap
+    and set_review_budget wedged, unrepairable through the API. The
+    same 1e308 bound now applies on write; ordinary amounts and the
+    just-below-bound control still pass."""
+    from delivery.store import _money
+
+    for huge in ("1e308", "1e999"):
+        with pytest.raises(ValueError):
+            _money(huge)
+    assert _money("1e307")  # control: below the bound passes
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError):
+        store.register_spend_cap("campaign", "1e999")
+    job = store.enqueue_review(
+        delivery_id="d1764", payload_sha256="a" * 64, repo="owner/repo",
+        number=1, head_sha="a" * 40, installation_id=3,
+        prompt_version="v15", pass_mode="single",
+    )
+    with pytest.raises(ValueError):
+        store.set_review_budget(job.job_id, "1e999")
+    # Nothing poisoned: sane writes still work afterwards.
+    assert store.register_spend_cap("campaign", "5") is True
+    assert store.set_review_budget(job.job_id, "5") is True
