@@ -1158,3 +1158,23 @@ def test_cap_patch_chars_tiny_cap_no_blank_line_151():
     assert not out.startswith("\n")
     assert out.count("\n") == 0
     assert len(out) <= 10
+
+
+
+def test_cap_line_chars_never_exceeds_max_1826():
+    """Regression #1826: _cap_line_chars appended the ellipsis after
+    slicing to MAX_LINE_CHARS, emitting 2001-char lines. The result
+    must stay <= MAX_LINE_CHARS, ellipsis included, and
+    build_payload_files must not emit overlong lines either."""
+    from engine.prompt import MAX_LINE_CHARS, _cap_line_chars, build_payload_files
+
+    out = _cap_line_chars("x" * 5000)
+    assert max(len(line) for line in out.splitlines()) <= MAX_LINE_CHARS
+    assert out.endswith("…")
+    assert len(out) == MAX_LINE_CHARS
+    short = "y" * 10
+    assert _cap_line_chars(short) == short
+    exactly = "z" * MAX_LINE_CHARS
+    assert _cap_line_chars(exactly) == exactly
+    payload = build_payload_files([{"path": "a.py", "patch": "+" + "x" * 5000}])
+    assert all(len(line) <= MAX_LINE_CHARS for line in payload[0]["patch"].splitlines())
