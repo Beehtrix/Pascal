@@ -529,8 +529,10 @@ def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
     inside values stay value content (loader contract #1814).
 
     load_dotenv writes os.environ directly (setdefault), so the
-    loaded keys are removed in a finally: leaking REVIEW_MODEL
-    would poison later tests that build Settings (CI-caught)."""
+    loaded keys are popped directly (never via monkeypatch.delenv
+    after a load, whose recorded undo would restore the loaded
+    value at teardown) and removed in a finally: leaking
+    REVIEW_MODEL would poison later tests that build Settings."""
     from delivery.server import _set_env_model
     from engine.config import load_dotenv
 
@@ -538,7 +540,7 @@ def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
     monkeypatch.delenv("OTHER", raising=False)
     try:
         for sep in ["\n", "\r\n", "\u2028", "\x0c", "\x85"]:
-            monkeypatch.delenv("REVIEW_MODEL", raising=False)
+            os.environ.pop("REVIEW_MODEL", None)
             env_path = tmp_path / "env.ini"
             env_path.write_bytes(
                 f"OTHER=ok{sep}REVIEW_MODEL=old-model{sep}".encode("utf-8")
@@ -546,13 +548,13 @@ def test_set_env_model_round_trips_through_load_dotenv(tmp_path, monkeypatch):
             _set_env_model(env_path, "chosen-model")
             load_dotenv(env_path)
             assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
-            monkeypatch.delenv("REVIEW_MODEL", raising=False)
+            os.environ.pop("REVIEW_MODEL", None)
             # Append path: no active REVIEW_MODEL line for the loader.
             env_path.write_bytes(f"OTHER=ok{sep}B=2".encode("utf-8"))
             _set_env_model(env_path, "chosen-model")
             load_dotenv(env_path)
             assert os.environ.get("REVIEW_MODEL") == "chosen-model", repr(sep)
-            monkeypatch.delenv("REVIEW_MODEL", raising=False)
+            os.environ.pop("REVIEW_MODEL", None)
     finally:
         os.environ.pop("REVIEW_MODEL", None)
         os.environ.pop("OTHER", None)
