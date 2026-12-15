@@ -17,6 +17,7 @@ Everything downstream (eval, reports) sees only gated comments.
 
 from __future__ import annotations
 
+import bisect
 import fnmatch
 import re
 from collections.abc import Iterable
@@ -218,8 +219,17 @@ def dedupe(comments: Iterable[Comment]) -> list[Comment]:
     different problem, and keeping the more confident one alone hid the
     blocker from the reader. ``Comment.sort_key`` is that order (severity,
     then confidence, then location).
+
+    Bucketed (#160): kept lines per path stay sorted for a bisect
+    window check, and normalized titles live in a set, so the scan is
+    ~O(n log n) instead of O(n^2). Semantics are clause-identical to
+    the naive scan (incl. the #154 same-file title clause): insertion
+    happens in the same sort order and the ±3 / identical-title tests
+    read the same kept set.
     """
     kept: list[Comment] = []
+    kept_lines_by_path: dict[str, list[int]] = {}
+    kept_titles: set[tuple[str, str]] = set()
     for c in sorted(comments, key=lambda c: c.sort_key()):
         # Identical-title clause (#866 + #154): empty titles never
         # clash ("" == "" is not a shared title), and the title must
@@ -227,17 +237,22 @@ def dedupe(comments: Iterable[Comment]) -> list[Comment]:
         # .agrees. A generic title ("Add tests") in another file is a
         # distinct finding, not a duplicate.
         c_title = c.title.strip().lower()
-        clash = any(
-            o.path == c.path and abs(o.line - c.line) <= 3 for o in kept
-        ) or (
-            bool(c_title)
-            and any(
-                o.path == c.path and o.title.strip().lower() == c_title
-                for o in kept
-            )
-        )
-        if not clash:
-            kept.append(c)
+        lines = kept_lines_by_path.get(c.path)
+        line_clash = False
+        if lines:
+            i = bisect.bisect_left(lines, c.line - 3)
+            line_clash = i < len(lines) and lines[i] <= c.line + 3
+        # Title bucket is keyed by (path, title) (#154): an identical
+        # generic title in a DIFFERENT file is a distinct finding.
+        if line_clash or (bool(c_title) and (c.path, c_title) in kept_titles):
+            continue
+        kept.append(c)
+        if lines is None:
+            kept_lines_by_path[c.path] = [c.line]
+        else:
+            bisect.insort(lines, c.line)
+        if c_title:
+            kept_titles.add((c.path, c_title))
     return kept
 
 
@@ -279,6 +294,11 @@ def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> li
     pairwise agreements does not carry a finding over the threshold.
     Only comments with non-empty expert_origin are counted; unattributed
     comments pass through.
+
+    Bucketed (#160): per-path sorted (line, expert) lists plus a
+    (path, title) -> experts map replace the O(n^2) pairwise scan;
+    the agreeing-expert set per comment is identical to the naive
+    definition (direct agreement only, no transitivity).
     """
     # Named ValueError for every non-int / non-positive threshold,
     # mirroring apply_gate's max_comments validation (#1724): a str or
@@ -293,20 +313,36 @@ def filter_expert_agreement(comments: list[Comment], min_experts: int = 2) -> li
 
     attributed = [c for c in comments if c.expert_origin]
 
-    def agrees(a: Comment, b: Comment) -> bool:
-        if a.path != b.path:
-            return False
-        if abs(a.line - b.line) <= 3:
-            return True
-        title_a = a.title.strip().lower()
-        return bool(title_a) and title_a == b.title.strip().lower()
+    by_path: dict[str, list[tuple[int, str]]] = {}
+    by_title: dict[tuple[str, str], set[str]] = {}
+    for o in attributed:
+        by_path.setdefault(o.path, []).append((o.line, o.expert_origin))
+        t = o.title.strip().lower()
+        if t:
+            by_title.setdefault((o.path, t), set()).add(o.expert_origin)
+    path_lines: dict[str, list[int]] = {}
+    for path, pairs in by_path.items():
+        pairs.sort()
+        path_lines[path] = [ln for ln, _ in pairs]
+
+    def agreeing_experts(c: Comment) -> set[str]:
+        experts: set[str] = set()
+        pairs = by_path.get(c.path)
+        if pairs:
+            lines = path_lines[c.path]
+            lo = bisect.bisect_left(lines, c.line - 3)
+            hi = bisect.bisect_right(lines, c.line + 3)
+            experts.update(exp for _, exp in pairs[lo:hi])
+        t = c.title.strip().lower()
+        if t:
+            experts.update(by_title.get((c.path, t), ()))
+        return experts
 
     result = [
-        c
-        for c in attributed
-        if len({o.expert_origin for o in attributed if agrees(c, o)}) >= min_experts
+        c for c in attributed if len(agreeing_experts(c)) >= min_experts
     ]
     # Also keep comments without expert_origin (single-expert fallback)
     result.extend(c for c in comments if not c.expert_origin)
     # Dedupe result
     return dedupe(result)
+

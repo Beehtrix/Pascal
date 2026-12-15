@@ -485,3 +485,61 @@ def test_duplicate_file_entries_union_added_lines():
     valid, rejected = filter_added_line_comments([c1, c10, c5], files)
     assert valid == [c1, c10]
     assert rejected == [{"title": "never added", "reason": "line_not_added"}]
+def test_dedupe_and_agreement_match_naive_reference_on_random_inputs():
+    """Regression #160 (equivalence): bucketed dedupe /
+    filter_expert_agreement must match the naive O(n^2) reference
+    clause-for-clause on seeded random inputs (line-window ±3 and
+    identical-title clauses, same-file title agreement)."""
+    import random
+
+    from engine.gate import dedupe, filter_expert_agreement
+
+    def naive_dedupe(comments):
+        kept = []
+        for c in sorted(comments, key=lambda c: c.sort_key()):
+            c_title = c.title.strip().lower()
+            clash = any(o.path == c.path and abs(o.line - c.line) <= 3 for o in kept) or (
+                bool(c_title) and any(o.path == c.path and o.title.strip().lower() == c_title for o in kept)
+            )
+            if not clash:
+                kept.append(c)
+        return kept
+
+    rng = random.Random(160)
+    titles = ["", "Add tests", "fix bug", "Same", "x"]
+    for trial in range(6):
+        cs = [
+            _c(path=f"f{rng.randint(1, 3)}.py", line=rng.randint(1, 40),
+               title=rng.choice(titles), confidence=rng.choice([0.7, 0.8, 0.9, 0.95]),
+               expert_origin=rng.choice(["", "correctness", "security"]))
+            for _ in range(60)
+        ]
+        assert dedupe(cs) == naive_dedupe(cs), f"dedupe mismatch trial {trial}"
+        # Expert agreement: bucketed result must equal naive quorum.
+        attr = [c for c in cs if c.expert_origin]
+        def agrees(a, b):
+            if a.path != b.path:
+                return False
+            if abs(a.line - b.line) <= 3:
+                return True
+            ta = a.title.strip().lower()
+            return bool(ta) and ta == b.title.strip().lower()
+        naive = [c for c in attr if len({o.expert_origin for o in attr if agrees(c, o)}) >= 2]
+        naive += [c for c in cs if not c.expert_origin]
+        assert filter_expert_agreement(cs, min_experts=2) == dedupe(naive)
+
+
+def test_dedupe_large_input_completes_quickly():
+    """#160 arm: 5000 distinct findings dedupe fast (the quadratic
+    scan took ~1.9s); a generous bound keeps CI non-flaky while
+    still failing the old algorithm class on slow runners."""
+    import time
+
+    from engine.gate import dedupe
+
+    cs = [_c(path=f"f{i % 50}.py", line=10 + i * 7, title=f"t{i}", confidence=0.8)
+          for i in range(5000)]
+    t0 = time.perf_counter()
+    out = dedupe(cs)
+    assert time.perf_counter() - t0 < 1.0
+    assert len(out) == 5000
