@@ -111,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     clusters = fetched[: args.limit]
     truncated = len(fetched) > args.limit
 
-    out_dir = Path(args.out_dir)
+    out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     for cluster in clusters:
         target = out_dir / _slug(cluster)
