@@ -223,9 +223,15 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
 def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     """Parse v8 findings with optional evidence_quote validation (most permissive).
 
-    v8 accepts findings with or without evidence_quote. If a quote is provided,
-    it is validated verbatim against source; if it fails, the finding is still
-    accepted (warning logged). Findings without quotes are always accepted.
+    v8 accepts findings with or without evidence_quote. If a quote is
+    provided, it is checked verbatim against source for diagnostics
+    only (#159): a mismatch is debug-logged and the finding is still
+    accepted — v8 never discards (contrast parse_findings_v7, which
+    discards on mismatch). Findings without quotes are always accepted,
+    and with no files there is no source to check against, so nothing
+    is joined or logged. The old code built the joined source text and
+    then ``pass``ed on mismatch despite promising a warning — dead work
+    plus a false docstring.
     """
     start, end = text.find("["), text.rfind("]")
     if start == -1 or end <= start:
@@ -237,28 +243,27 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     if not isinstance(data, list):
         return []
 
-    # Build source blobs from diff + context for verbatim check
     source_blobs = []
     for f in pr.get("files", []):
-        if f.get("patch"):
-            source_blobs.append(f["patch"])
-        if f.get("context"):
-            source_blobs.append(f["context"])
-    source_text = "\n".join(source_blobs)
+        if isinstance(f, dict):
+            if f.get("patch"):
+                source_blobs.append(f["patch"])
+            if f.get("context"):
+                source_blobs.append(f["context"])
+    source_text = "\n".join(source_blobs) if source_blobs else None
 
     valid = []
     for d in data:
         if not isinstance(d, dict):
             continue
         ev = d.get("evidence_quote")
-        # If quote provided, validate it verbatim but don't discard on failure
-        if isinstance(ev, str) and ev.strip():
+        if source_text is not None and isinstance(ev, str) and ev.strip():
             if ev not in source_text:
-                # Quote provided but not in source - log warning but accept anyway
-                pass  # Accept anyway, just log warning
+                logger.debug(
+                    "v8 evidence_quote not found verbatim in source; accepting anyway"
+                )
         valid.append(d)
     return valid
-
 
 def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     """v15: object envelope {"summary", "effort"?, "merge_risk"?, "findings"}.
