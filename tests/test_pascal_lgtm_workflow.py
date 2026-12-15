@@ -93,6 +93,7 @@ def _run_gate(
     get_fail: bool = False,
     null_user_approved: bool = False,
     reviews_pages: list | None = None,
+    head_sha: str = HEAD_SHA,
 ) -> tuple[int, str]:
     if reviews_pages is not None:
         pages = reviews_pages
@@ -132,7 +133,7 @@ def _run_gate(
             "PATH": f"{bin_dir}:{env.get('PATH', '')}",
             "GH_TOKEN": "test-token",
             "PR_NUMBER": PR_NUMBER,
-            "HEAD_SHA": HEAD_SHA,
+            "HEAD_SHA": head_sha,
             "HEAD_REPO": head_repo,
             "REPO": REPO,
             "GH_CALLS": str(calls),
@@ -319,3 +320,29 @@ def test_verdict_changes_requested_then_approved_passes_across_pages(
     code, calls = _run_gate(tmp_path, head_repo=REPO, reviews_pages=pages)
     assert code == 0
     assert _posted_state(calls) == "success"
+
+
+def test_same_repo_sha256_head_approved_posts_success_status(tmp_path: Path) -> None:
+    """#1807: a 64-hex SHA (SHA-256 repo) marker matches the gate."""
+    sha256 = "a" * 64
+    code, calls = _run_gate(
+        tmp_path,
+        head_repo=REPO,
+        reviews_pages=[[_review("APPROVED", commit_id=sha256)]],
+        head_sha=sha256,
+    )
+    assert code == 0
+    assert _posted_state(calls) == "success"
+
+
+def test_same_repo_partial_longer_marker_does_not_match_40_hex_head(
+    tmp_path: Path,
+) -> None:
+    """#1807: a 41-63 hex fragment must not partial-match a 40-hex
+    approval marker."""
+    body = f"LGTM <!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{'a' * 41} -->"
+    code, calls = _run_gate(
+        tmp_path, head_repo=REPO, reviews_pages=[[_review("APPROVED", body=body)]]
+    )
+    assert code == 0
+    assert _posted_state(calls) == "failure"

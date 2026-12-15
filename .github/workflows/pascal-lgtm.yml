@@ -83,7 +83,7 @@ jobs:
           ok = False
           decisive = [r for r in reviews if r.get("commit_id") == head and r.get("state") in ("APPROVED", "CHANGES_REQUESTED")]
           if decisive and decisive[-1].get("state") == "APPROVED":
-              m = re.search(r"pascal:lgtm:[^\s#]+#(\d+):([0-9a-f]{40})", decisive[-1].get("body") or "")
+              m = re.search(r"pascal:lgtm:[^\s#]+#(\d+):([0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-f])", decisive[-1].get("body") or "")
               ok = bool(m and m.group(1) == pr and m.group(2) == head)
           print("pass" if ok else "fail")
           ')
