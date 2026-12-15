@@ -1001,3 +1001,54 @@ def test_build_messages_equivalence_and_shared_assembly():
     for builder in (build_messages_v15, build_messages_v16):
         msgs = builder("t", "b", files, rules=rules, update_diff=ud)
         assert json.loads(msgs[1]["content"].split("\n", 1)[1]) == payload
+
+
+def test_payload_caps_huge_single_line_patch_chars():
+    """Regression #151: line caps don't bound characters — a 200k-char
+    single-line patch (minified/generated) must be character-capped
+    at the prompt boundary, per-line and in total."""
+    from engine.prompt import MAX_TOTAL_PATCH_CHARS, build_payload_files
+
+    files = [{"path": "big.js", "patch": "+" + "x" * 200_000}]
+    out = build_payload_files(files)
+    total = sum(len(e["patch"]) for e in out)
+    assert total <= MAX_TOTAL_PATCH_CHARS
+    assert len(out[0]["patch"]) < 200_000
+
+
+def test_payload_caps_huge_single_line_context_chars():
+    """Regression #151 (context arm): a 200k-char single-line source
+    context is character-capped the same way patches are."""
+    from engine.prompt import MAX_CONTEXT_CHARS, build_payload_files
+
+    files = [{"path": "big.js", "patch": "@@ -1 +1 @@\n+x",
+              "context": "y = " + "z" * 200_000}]
+    out = build_payload_files(files)
+    ctx = out[0].get("source_context", "")
+    assert len(ctx) <= MAX_CONTEXT_CHARS
+
+
+def test_payload_total_patch_chars_bounded_across_files():
+    """Regression #151 (total arm): many moderately-huge files cannot
+    sum past the overall character budget even when each file is
+    under the per-file line cap."""
+    from engine.prompt import MAX_TOTAL_PATCH_CHARS, build_payload_files
+
+    files = [
+        {"path": f"f{i}.js", "patch": ("+" + "x" * 5000 + "\n") * 30}
+        for i in range(6)
+    ]
+    out = build_payload_files(files)
+    total = sum(len(e["patch"]) for e in out)
+    assert total <= MAX_TOTAL_PATCH_CHARS
+    assert len(out) == 6  # files capped, not dropped
+
+
+def test_payload_normal_patch_unchanged_by_char_caps():
+    """Control for #151: ordinary patches pass through byte-identical
+    (char caps bite only over-long lines/files)."""
+    from engine.prompt import build_payload_files
+
+    patch = "@@ -1,2 +1,2 @@\n-old line\n+new line here\n ctx"
+    out = build_payload_files([{"path": "a.py", "patch": patch}])
+    assert out[0]["patch"] == patch
