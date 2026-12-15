@@ -643,13 +643,12 @@ def _contracts_payload(contracts: list | None) -> list[dict]:
         if not kept:
             continue
         remaining -= len(kept)
-        contract: dict[str, str | bool] = {
-            "source": source[:MAX_CONTRACT_SOURCE_CHARS],
-            "text": kept,
-        }
-        if len(kept) < len(text) or entry.get("truncated") is True:
-            contract["truncated"] = True
-        payload.append(contract)
+        payload.append(
+            {
+                "source": source[:MAX_CONTRACT_SOURCE_CHARS],
+                "text": kept,
+            }
+        )
     return payload
 
 

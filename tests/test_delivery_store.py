@@ -2647,3 +2647,5 @@ def test_money_write_validator_bounds_magnitude_1764(tmp_path):
     # Nothing poisoned: sane writes still work afterwards.
     assert store.register_spend_cap("campaign", "5") is True
     assert store.set_review_budget(job.job_id, "5") is True
+
+

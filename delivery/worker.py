@@ -100,6 +100,7 @@ _RETENTION_INTERVAL_S = 3600.0
 # retention sweep — minutes, not a poll interval — so a sick API
 # degrades to webhook-only behavior instead of a hot loop.
 _RECONCILE_INTERVAL_S = 300.0
+_RECONCILE_FAILURE_RETRY_S = 60.0
 # Per-sweep bounds: repos rescanned and PRs enqueued per pass, so a
 # huge install cannot monopolize a tick (the next pass continues).
 _RECONCILE_MAX_REPOS = 20
@@ -500,6 +501,7 @@ class DeliveryWorker:
         self.retention_days = retention_days
         self._last_retention_at: float | None = None
         self._last_reconcile_at: float | None = None
+        self._reconcile_cursor: int = 0
 
     @staticmethod
     def _validate_budget(budget_usd) -> Decimal:
@@ -629,7 +631,18 @@ class DeliveryWorker:
             return
         enqueued = 0
         failed = False
-        for repo, installation_id in known[:_RECONCILE_MAX_REPOS]:
+        # Rotating window (Pascal, PR #1774): the scan bound is
+        # per-pass, not a permanent cut-off — advance a cursor over
+        # the known-repo ordering so successive passes cover
+        # different repos and a dormant repo past the first window
+        # is still eventually scanned. Wraps when the tail is done.
+        total = len(known)
+        window = known[:_RECONCILE_MAX_REPOS]
+        if total > _RECONCILE_MAX_REPOS:
+            offset = self._reconcile_cursor % total
+            window = (known[offset:] + known[:offset])[:_RECONCILE_MAX_REPOS]
+            self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
+        for repo, installation_id in window:
             try:
                 pulls = list_open(repo, installation_id)
             except Exception as exc:  # noqa: BLE001 — per-repo degrade
@@ -640,6 +653,7 @@ class DeliveryWorker:
                 )
                 continue
             if not isinstance(pulls, list):
+                failed = True  # malformed response = failed pass (Pascal, PR #1774)
                 logger.warning("reconciliation list for %s was not a list; skipping", repo)
                 continue
             for pull in pulls:
@@ -647,9 +661,16 @@ class DeliveryWorker:
                     break
                 if self._enqueue_reconciled(repo, installation_id, pull):
                     enqueued += 1
-        # Only a clean pass advances the timestamp: a repo whose list
-        # failed must be retried next tick, not after a full interval.
-        if not failed:
+        # Cadence on every pass, failure or not (Pascal, PR #1774):
+        # a clean pass waits the full interval; a pass with a
+        # failing repo waits a bounded retry delay instead of being
+        # stale (= every-tick rescan of up to 20 repos against a
+        # permanently sick API, e.g. a revoked installation).
+        if failed:
+            self._last_reconcile_at = now - (
+                _RECONCILE_INTERVAL_S - _RECONCILE_FAILURE_RETRY_S
+            )
+        else:
             self._last_reconcile_at = now
         if enqueued:
             logger.info("reconciliation enqueued %s missed review(s)", enqueued)
