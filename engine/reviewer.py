@@ -842,10 +842,17 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
     if not batches:
         return []
 
-    # Determine budget per batch
+    # Determine budget per batch. The verify pass (#150) runs as one
+    # more RPC on top of the batches, so when verification is on the
+    # review budget is split into batches+1 equal shares for BOTH the
+    # batches and the verify pass (#1825). Splitting the batches by N
+    # while verify took C/(N+1) let the per-RPC caps sum to more than
+    # the review budget, so early batches could consume the share the
+    # verification reservation needed.
+    shares = len(batches) + 1 if getattr(settings, "verify", False) else len(batches)
     batch_budget = None
     if budget is not None:
-        batch_budget = budget.for_batch(len(batches))
+        batch_budget = budget.for_batch(shares)
 
     all_comments = []
     for batch in batches:
@@ -871,7 +878,7 @@ def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Com
         if len(comments) > max_comments:
             comments = sorted(comments, key=lambda c: c.sort_key())[:max_comments]
     if budget is not None and hasattr(budget, "for_batch"):
-        verify_budget = budget.for_batch(len(batches) + 1)
+        verify_budget = budget.for_batch(shares)
     else:
         verify_budget = budget
     return _maybe_verify(comments, pr, settings, verify_budget)
