@@ -1311,10 +1311,15 @@ def test_parse_findings_v8_mismatched_quote_debug_logged_not_joined(caplog):
 
 def test_parse_findings_v8_no_files_no_join_crash(caplog):
     """#159 arm: v8 with absent/empty files accepts findings and
-    logs nothing (no source to quote-check against)."""
+    logs nothing (no source to quote-check against). The finding
+    carries an evidence_quote so the no-source path actually runs
+    the quote guard (Pascal, PR #1765): without it the test would
+    pass even if the `source_text is not None` guard were removed
+    and the code crashed on `ev not in None`."""
     import logging
 
+    finding = '[{"path": "a.py", "line": 1, "evidence_quote": "some code"}]'
     with caplog.at_level(logging.DEBUG, logger=reviewer.logger.name):
-        out = reviewer.parse_findings_v8('[{"x": 1}]', {"files": []})
-    assert out == [{"x": 1}]
+        out = reviewer.parse_findings_v8(finding, {"files": []})
+    assert out == [{"path": "a.py", "line": 1, "evidence_quote": "some code"}]
     assert [r for r in caplog.records if r.levelno == logging.DEBUG] == []
