@@ -813,6 +813,16 @@ def test_non_hermes_pin_without_local_key_still_refuses(tmp_path, monkeypatch):
         Settings.from_env(model="model-a")
 
 
+def test_readme_docker_example_has_restart_policy_1555():
+    """Regression #1555: the one-command docker run example must carry
+    --restart unless-stopped, matching the supervision section's advice,
+    or a copy-paste deploy stays dead after the first child crash."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    assert "docker run -d --restart unless-stopped" in text
+
+
 def test_readme_config_table_lists_live_delivery_vars():
     """Regression #811: the README Configuration table omitted nine
     live vars — the GitHub App creds, provider keys, PASCAL_PLATFORM,
