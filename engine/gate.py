@@ -200,15 +200,19 @@ def passes_gate(
 ) -> bool:
     if comment.confidence < min_confidence:
         return False
-    if comment.severity == "nit":
-        return allow_nits and comment.confidence >= 0.9
-    if comment.category in NIT_CATEGORIES and comment.confidence < 0.9:
-        return False
-    # Per-category confidence thresholds (e.g., style/formatting can be lower)
+    # Per-category confidence thresholds (e.g., style/formatting can
+    # be lower) — applied BEFORE the nit branch below (#156): the nit
+    # early-return used to skip this check, so an operator's stricter
+    # category bar silently did not apply to nits. A threshold stricter
+    # than the fixed bars rejects; a looser one never lowers them.
     if category_thresholds is not None:
         cat_thresh = category_thresholds.get(comment.category)
         if cat_thresh is not None and comment.confidence < cat_thresh:
             return False
+    if comment.severity == "nit":
+        return allow_nits and comment.confidence >= 0.9
+    if comment.category in NIT_CATEGORIES and comment.confidence < 0.9:
+        return False
     return True
 
 

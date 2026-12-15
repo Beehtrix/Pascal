@@ -543,3 +543,22 @@ def test_dedupe_large_input_completes_quickly():
     out = dedupe(cs)
     assert time.perf_counter() - t0 < 1.0
     assert len(out) == 5000
+
+
+def test_nit_gate_applies_per_category_threshold():
+    """Regression #156: the nit early-return bypassed
+    category_thresholds — nit/correctness/0.95 with threshold
+    {correctness: 0.99} passed. The stricter category bar must
+    apply to nits too, without lowering the fixed 0.9 nit floor."""
+    from engine.gate import passes_gate
+
+    nit = _c(severity="nit", category="correctness", confidence=0.95)
+    assert passes_gate(nit, 0.7, True, {"correctness": 0.99}) is False
+    # Control: threshold satisfied -> nit passes as before.
+    assert passes_gate(nit, 0.7, True, {"correctness": 0.9}) is True
+    assert passes_gate(nit, 0.7, True, None) is True
+    # A LOWER category threshold does not admit a sub-0.9 nit.
+    weak_nit = _c(severity="nit", category="correctness", confidence=0.85)
+    assert passes_gate(weak_nit, 0.7, True, {"correctness": 0.5}) is False
+    # allow_nits=False still blocks regardless of thresholds.
+    assert passes_gate(nit, 0.7, False, {"correctness": 0.9}) is False
