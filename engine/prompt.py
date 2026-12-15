@@ -445,7 +445,7 @@ def _cap_line_chars(text: str, source: str = "patch") -> str:
         if len(line) <= MAX_LINE_CHARS:
             out.append(line)
         else:
-            out.append(line[:MAX_LINE_CHARS] + "…")
+            out.append(line[: MAX_LINE_CHARS - 1] + "…")
     result = "\n".join(out)
     return result + "\n" if text.endswith("\n") else result
 
