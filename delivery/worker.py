@@ -2285,6 +2285,13 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
         if self.dry_run:
+            # Keep the stored result consistent with the blocked job,
+            # mirroring _resume's ready+dry_run guard (#1973): never
+            # finish blocked while leaving the result in ready.
+            if state in {"ready", "posting"}:
+                self.store.block_review_result(
+                    claim.job_id, marker, "live posting disabled on recovery"
+                )
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
