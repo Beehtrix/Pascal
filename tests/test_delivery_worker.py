@@ -5438,6 +5438,46 @@ def test_reconcile_keeps_legacy_delivery_id_for_short_repo_names(tmp_path):
     assert store.claim_next(worker_id="b", now=t0) is None
 
 
+def test_reconcile_skips_head_reviewed_under_older_prompt_version(tmp_path):
+    """Regression #1785: a PROMPT_VERSION bump must not turn the sweep
+    into a mass paid re-review — a head with a completed review job
+    under an earlier prompt version is skipped, no current-version job
+    is enqueued."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "b" * 40
+    old = store.enqueue_review(
+        delivery_id="seed-old-version",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=2,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version="v15",
+        pass_mode="single",
+    )
+    github = ReconcilingGitHub([_open_pull(2, sha)])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert github.list_calls == [("owner/repo", 3)]
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT job_id, prompt_version FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 2 AND head_sha = ?",
+            (sha,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [(old.job_id, "v15")]
+
+
 def test_reconcile_is_idempotent_and_skips_draft_closed_and_junk(tmp_path):
     """Re-scanning an already-queued head is a no-op (enqueue dedupe);
     draft/closed/malformed records are skipped, never enqueued."""

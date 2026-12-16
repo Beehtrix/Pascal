@@ -821,6 +821,15 @@ class DeliveryWorker:
             or not _SHA_RE.fullmatch(head["sha"])
         ):
             return False
+        # #1785: a head already reviewed under an earlier prompt
+        # version is a prior review, not a missed webhook — a routine
+        # PROMPT_VERSION bump must not make the sweep re-review every
+        # open head. Heads with a job at the current version still
+        # flow through (dedupe + #2031 resurrection).
+        if self.store.has_other_prompt_version_jobs(
+            repo, number, head["sha"], PROMPT_VERSION
+        ):
+            return False
         # Keep the legacy identity whenever it fits the store's 128-char
         # delivery-id cap so pre-deploy reconcile rows still dedupe at the
         # delivery row (#1786 review); only long repo names that could
