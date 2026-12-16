@@ -331,6 +331,12 @@ CREATE TABLE IF NOT EXISTS spend_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_spend_attempts_job_state
     ON spend_attempts(job_id, state);
+-- Startup repair looks for legacy rows left 'reserved' with an actual
+-- cost (#1976); a partial index keeps that check from full-scanning
+-- the ledger on every open when no rows need repair.
+CREATE INDEX IF NOT EXISTS idx_spend_attempts_reserved_actual
+    ON spend_attempts(state)
+    WHERE state = 'reserved' AND actual_usd IS NOT NULL;
 CREATE TABLE IF NOT EXISTS review_results (
     job_id       TEXT PRIMARY KEY REFERENCES review_jobs(job_id),
     marker       TEXT NOT NULL UNIQUE,
@@ -474,9 +480,11 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
             try:
                 if _finite_money_text(actual_usd) > _finite_money_text(reserved_usd):
                     state = "breach"
-            except Exception:  # noqa: BLE001 — corrupt stored money must not wedge startup
-                # Corrupt stored money is a separate reader concern;
-                # settlement state is still known from actual_usd.
+            except (SpendError, InvalidOperation, ValueError):
+                # Corrupt stored money raises SpendError (InvalidOperation
+                # is wrapped there; ValueError covers non-str shapes).
+                # Keep the catch narrow so a real bug in the comparison
+                # is not hidden during the startup migration.
                 pass
             conn.execute(
                 "UPDATE spend_attempts SET state = ? WHERE rowid = ?",

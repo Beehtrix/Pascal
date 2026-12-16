@@ -3750,6 +3750,54 @@ def test_already_rescued_legacy_rows_are_repaired_on_reopen(tmp_path):
         conn.close()
 
 
+def test_spend_attempt_repair_scan_uses_partial_index(tmp_path):
+    """Regression #1976 review: the startup repair query for legacy
+    'reserved' rows with actual_usd must be index-backed so healthy
+    opens do not full-scan spend_attempts every start."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = sqlite3.connect(store.path)
+    try:
+        plan = "\n".join(
+            row[-1]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT rowid, reserved_usd, actual_usd "
+                "FROM spend_attempts WHERE state = 'reserved' "
+                "AND actual_usd IS NOT NULL"
+            )
+        )
+    finally:
+        conn.close()
+    assert "SCAN spend_attempts" not in plan
+    assert "idx_spend_attempts_reserved_actual" in plan
+
+
+def test_spend_repair_does_not_swallow_unexpected_errors(tmp_path, monkeypatch):
+    """Regression #1976 review: the corrupt-money guard must stay
+    narrow — an unexpected exception from the money parser is a defect,
+    not corrupt input to silently coerce to 'settled'."""
+    from delivery import store as store_module
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO spend_attempts (job_id, attempt_id, reserved_usd, "
+        "actual_usd, state, details_json, created_at, settled_at) "
+        "VALUES (?, 'att', '0.10', '0.07', 'reserved', '{}', 1.0, 2.0)",
+        (job.job_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    def boom(_text):
+        raise TypeError("unexpected parser bug")
+
+    monkeypatch.setattr(store_module, "_finite_money_text", boom)
+    with pytest.raises(TypeError, match="unexpected parser bug"):
+        DeliveryStore(path)
+
+
 def test_legacy_narrow_review_results_check_converges(tmp_path):
     """Regression #1637: a legacy review_results CHECK lacking
     'posting'/'blocked' wedged begin_review_post (and claim_next's
