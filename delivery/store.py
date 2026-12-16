@@ -701,7 +701,7 @@ def _finite_money_text(text) -> Decimal:
 
 
 def _safe_repr(value, limit: int = 120) -> str:
-    """Bounded repr() for validation messages (#1957).
+    """Bounded repr() for validation messages (#1950, #1957).
 
     A huge int exceeds CPython's int_max_str_digits, a deep container
     raises RecursionError, and a rambling value should not bloat the
@@ -1489,9 +1489,9 @@ class DeliveryStore:
         branch (#189).
         """
         self._ensure_writable()
-        if pass_mode not in KNOWN_PASS_MODES:
+        if not isinstance(pass_mode, str) or pass_mode not in KNOWN_PASS_MODES:
             raise ValueError(
-                f"unknown pass_mode {pass_mode!r}: expected one of "
+                f"unknown pass_mode {_safe_repr(pass_mode)}: expected one of "
                 f"{sorted(KNOWN_PASS_MODES)}"
             )
         if not isinstance(allow_draft, bool):
