@@ -426,7 +426,10 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
         # The job was enqueued when this delivery arrived, so its
         # created_at is the closest known age. Without this, the
         # retention sweep saw received_at=0 on every legacy row and
-        # deleted them all on the first pass.
+        # deleted them all on the first pass. A legacy row whose job is
+        # genuinely older than the retention window is still pruned on
+        # the next sweep — that is normal retention semantics; only the
+        # false age of 0 is repaired.
         has_review_jobs = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_jobs'"
         ).fetchone()

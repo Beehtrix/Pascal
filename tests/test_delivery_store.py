@@ -3579,7 +3579,9 @@ def test_legacy_spend_attempts_without_state_backfills_settled_rows(tmp_path):
         [
             (job.job_id, "att-settled", "0.10", "0.07", 1.0, 2.0),
             (job.job_id, "att-breach", "0.10", "0.15", 3.0, 4.0),
-            (job.job_id, "att-open", "0.10", None, 5.0, None),
+            (job.job_id, "att-equal-decimals", "0.20", "0.2", 5.0, 6.0),
+            (job.job_id, "att-breach-digit-order", "9.00", "10.00", 7.0, 8.0),
+            (job.job_id, "att-open", "0.10", None, 9.0, None),
         ],
     )
     conn.commit()
@@ -3592,10 +3594,12 @@ def test_legacy_spend_attempts_without_state_backfills_settled_rows(tmp_path):
     assert states == {
         "att-settled": "settled",
         "att-breach": "breach",
+        "att-equal-decimals": "settled",
+        "att-breach-digit-order": "breach",
         "att-open": "reserved",
     }
     summary = store.spend_state(job.job_id)
-    assert summary["charged_usd"] == "0.22"
+    assert summary["charged_usd"] == "10.42"
     assert summary["reserved_usd"] == "0.10"
     assert summary["blocked"] is True
 
@@ -3608,6 +3612,9 @@ def test_legacy_webhook_delivery_received_at_backfilled_from_job(tmp_path):
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
     job = _enqueue(store)
+    old_job = _enqueue(
+        store, delivery_id="d-old", digest="b" * 64, head_sha="b" * 40
+    )
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA foreign_keys=OFF")
     conn.executescript(
@@ -3617,14 +3624,21 @@ def test_legacy_webhook_delivery_received_at_backfilled_from_job(tmp_path):
         "DROP TABLE webhook_deliveries;"
         "ALTER TABLE webhook_deliveries_legacy RENAME TO webhook_deliveries;"
     )
-    conn.execute(
+    conn.executemany(
         "INSERT INTO webhook_deliveries (delivery_id, payload_sha256, job_id) "
-        "VALUES ('d1', ?, ?)",
-        ("a" * 64, job.job_id),
+        "VALUES (?, ?, ?)",
+        [
+            ("d1", "a" * 64, job.job_id),
+            ("d-old", "b" * 64, old_job.job_id),
+        ],
     )
+    # Both jobs are terminal, and the old one's created_at predates the
+    # retention window: its legacy dedupe row is genuinely old and is
+    # intentionally pruned, while the fresh row survives.
+    conn.execute("UPDATE review_jobs SET state = 'complete'")
     conn.execute(
-        "UPDATE review_jobs SET state = 'complete' WHERE job_id = ?",
-        (job.job_id,),
+        "UPDATE review_jobs SET created_at = 1.0 WHERE job_id = ?",
+        (old_job.job_id,),
     )
     conn.commit()
     conn.close()
@@ -3635,13 +3649,25 @@ def test_legacy_webhook_delivery_received_at_backfilled_from_job(tmp_path):
         job_created = conn.execute(
             "SELECT created_at FROM review_jobs WHERE job_id = ?", (job.job_id,)
         ).fetchone()[0]
-        received = conn.execute(
-            "SELECT received_at FROM webhook_deliveries WHERE delivery_id = 'd1'"
-        ).fetchone()[0]
+        received = dict(
+            conn.execute(
+                "SELECT delivery_id, received_at FROM webhook_deliveries"
+            ).fetchall()
+        )
     finally:
         conn.close()
-    assert received == job_created
-    assert store.prune_retention(max_age_seconds=3600)["webhook_deliveries"] == 0
+    assert received == {"d1": job_created, "d-old": 1.0}
+    pruned = store.prune_retention(max_age_seconds=3600)
+    assert pruned["webhook_deliveries"] == 1
+    conn = sqlite3.connect(path)
+    try:
+        remaining = [
+            row[0]
+            for row in conn.execute("SELECT delivery_id FROM webhook_deliveries")
+        ]
+    finally:
+        conn.close()
+    assert remaining == ["d1"]
 
 
 def test_legacy_narrow_review_results_check_converges(tmp_path):
