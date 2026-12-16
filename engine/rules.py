@@ -23,6 +23,7 @@ way; valid sibling fields still apply.
 from __future__ import annotations
 
 import fnmatch
+import json
 import logging
 import math
 import os.path
@@ -340,6 +341,24 @@ def effective_settings(settings, config: RepoConfig):
     return replace(settings, **changes) if changes else settings
 
 
+def _parse_path_item(raw: str) -> str:
+    """Parse one ``paths`` frontmatter item (#1940).
+
+    Double-quoted items are JSON strings (``draft_rules`` emits them
+    via ``json.dumps``), so decode backslash/control escapes instead of
+    keeping them verbatim; malformed JSON falls back to the raw inner
+    text. Single-quoted and bare items keep the historical quote strip.
+    """
+    item = raw.strip()
+    if len(item) >= 2 and item[0] == item[-1] == '"':
+        try:
+            decoded = json.loads(item)
+        except (ValueError, RecursionError):
+            return item[1:-1]
+        return decoded if isinstance(decoded, str) else item[1:-1]
+    return item.strip("'\"")
+
+
 def parse_rule_file(source: str, text: str) -> Rule:
     """Split optional frontmatter (``paths`` / ``severity``) from the body.
 
@@ -370,7 +389,7 @@ def parse_rule_file(source: str, text: str) -> Rule:
             for line in fm:
                 stripped = line.strip()
                 if current_key == "paths" and stripped.startswith("-"):
-                    item = stripped[1:].strip().strip("'\"")
+                    item = _parse_path_item(stripped[1:])
                     if item:
                         collected.append(item)
                     continue
@@ -391,14 +410,16 @@ def parse_rule_file(source: str, text: str) -> Rule:
                 if key == "paths":
                     current_key = "paths"
                     if value.startswith("[") and value.endswith("]"):
-                        collected = [
-                            v.strip().strip("'\"")
-                            for v in value[1:-1].split(",")
-                            if v.strip()
-                        ]
+                        collected = []
+                        for raw in value[1:-1].split(","):
+                            item = _parse_path_item(raw)
+                            if item:
+                                collected.append(item)
                         current_key = None
                     elif value:
-                        collected = [value.strip("'\"")]
+                        item = _parse_path_item(value)
+                        if item:
+                            collected = [item]
                 elif key == "severity":
                     candidate = value.strip().strip("'\"").lower()
                     severity = candidate if candidate in _SEVERITIES else None
