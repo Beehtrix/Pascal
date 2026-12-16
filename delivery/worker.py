@@ -48,6 +48,7 @@ from engine.budget import (
 from .github import GitHubApp
 from .gitlab import GitLabClient
 from .platform import DeliveryClient
+from .webhook import allowed_installations
 from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
 from .store import (
@@ -691,6 +692,20 @@ class DeliveryWorker:
             self._last_reconcile_at = self._reconcile_failed_at(now)
             logger.warning("reconciliation sweep skipped (%s)", exc)
             return
+        # #1783: PASCAL_ALLOWED_INSTALLATIONS is enforced at webhook intake,
+        # and the sweep must honor the same boundary — a de-listed
+        # installation's repos are skipped before listing/enqueueing so the
+        # sweep never bills reviews for an installation the operator removed.
+        allowed = allowed_installations()
+        if allowed is not None:
+            kept = [pair for pair in known if pair[1] in allowed]
+            skipped = {pair[1] for pair in known if pair[1] not in allowed}
+            if skipped:
+                logger.warning(
+                    "reconciliation skipped de-listed installation(s): %s",
+                    ", ".join(str(i) for i in sorted(skipped)),
+                )
+            known = kept
         enqueued = 0
         failed = False
         # Rotating window (Pascal, PR #1774): the scan bound is
