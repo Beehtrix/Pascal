@@ -3871,6 +3871,29 @@ def test_spend_attempt_repair_scan_uses_partial_index(tmp_path):
     assert "idx_spend_attempts_reserved_actual" in plan
 
 
+def test_webhook_received_at_repair_uses_received_index(tmp_path):
+    """Regression #1976 review: the startup received_at=0 repair is
+    already backed by idx_webhook_deliveries_received on healthy/already
+    rescued DBs — it must plan as an index SEARCH, not a full scan."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = sqlite3.connect(store.path)
+    try:
+        plan = "\n".join(
+            row[-1]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN UPDATE webhook_deliveries "
+                "SET received_at = COALESCE("
+                "(SELECT j.created_at FROM review_jobs j "
+                "WHERE j.job_id = webhook_deliveries.job_id), 1.0) "
+                "WHERE received_at = 0"
+            )
+        )
+    finally:
+        conn.close()
+    assert "SCAN webhook_deliveries" not in plan
+    assert "idx_webhook_deliveries_received" in plan
+
+
 def test_spend_repair_does_not_swallow_unexpected_errors(tmp_path, monkeypatch):
     """Regression #1976 review: the corrupt-money guard must stay
     narrow — an unexpected exception from the money parser is a defect,
