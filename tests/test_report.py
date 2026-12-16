@@ -298,6 +298,17 @@ def test_report_cli_missing_db_is_clean_error(tmp_path, capsys):
     assert "Error opening delivery ledger" in capsys.readouterr().err
 
 
+def test_report_cli_empty_ledger_is_clean_error(tmp_path, capsys):
+    """Regression #204: a 0-byte ledger is a clean exit-1 error, not a
+    sqlite3.OperationalError traceback."""
+    empty = tmp_path / "empty.sqlite3"
+    empty.write_bytes(b"")
+    assert report_mod.main(["--db", str(empty)]) == 1
+    err = capsys.readouterr().err
+    assert "Error reading delivery ledger" in err
+    assert "Traceback" not in err
+
+
 def test_report_cli_since_days_filter(tmp_path, capsys):
     db_path = _seed(tmp_path)
     assert report_mod.main(["--db", str(db_path), "--since-days", "10"]) == 0
