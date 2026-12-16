@@ -350,6 +350,11 @@ def format_findings(comments: list[Comment], *, prompt_only: bool) -> str:
 
 MAX_FIX_SUGGESTIONS_PER_ITERATION = 20
 HARD_MAX_FIX_ITERATIONS = 5
+# Upper bound for a file the --fix applier reads into memory (#1964).
+# Mirrors engine.providers.MAX_FETCH_BYTES (4 MiB): a larger target is
+# inapplicable at selection time instead of reading and line-splitting
+# the whole file (~3x memory) into file_cache.
+MAX_FIX_FILE_BYTES = 4 * 1024 * 1024
 
 
 def apply_suggestions(
@@ -443,11 +448,17 @@ def apply_suggestions(
             target = lexical.resolve()
             if target.is_relative_to(root_path) and target.is_file():
                 try:
-                    # newline="" keeps CRLF endings intact so untouched
-                    # bytes survive the round-trip (no whole-file diff
-                    # rewrite).
-                    with target.open("r", encoding="utf-8", newline="") as fh:
-                        text = fh.read()
+                    # Refuse oversized targets at selection time (#1964):
+                    # st_size bounds the read before opening, so a huge
+                    # file named by a suggestion cannot OOM --fix.
+                    if target.stat().st_size > MAX_FIX_FILE_BYTES:
+                        text = None
+                    else:
+                        # newline="" keeps CRLF endings intact so untouched
+                        # bytes survive the round-trip (no whole-file diff
+                        # rewrite).
+                        with target.open("r", encoding="utf-8", newline="") as fh:
+                            text = fh.read()
                 except (OSError, UnicodeDecodeError):
                     text = None
                 if text is not None and not (
