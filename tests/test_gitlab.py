@@ -1287,6 +1287,45 @@ def test_list_open_pull_requests_maps_opened_mrs():
     assert "state=opened" in client._opener.requests[0].full_url
 
 
+def test_list_open_pull_requests_rejects_partial_probe_page():
+    """Regression #1806: 3001-3099 opened MRs returned a partial page 31
+    that used to be appended past the 3000-record bound; only an empty
+    probe page succeeds at exactly 3000."""
+    from urllib.parse import parse_qs, urlsplit
+
+    def responder(total):
+        def respond(request):
+            page = int(parse_qs(urlsplit(request.full_url).query)["page"][0])
+            start = (page - 1) * 100
+            return [
+                {
+                    "iid": i,
+                    "title": "t",
+                    "state": "opened",
+                    "draft": False,
+                    "diff_refs": {"head_sha": "a" * 40},
+                    "target_branch": "main",
+                    "labels": [],
+                }
+                for i in range(start + 1, min(start + 100, total) + 1)
+            ]
+
+        return respond
+
+    for total, should_raise in (
+        (3000, False),
+        (3050, True),
+        (3099, True),
+        (3100, True),
+    ):
+        client = _client([("/merge_requests", responder(total))])
+        if should_raise:
+            with pytest.raises(ValueError, match="page bound"):
+                client.list_open_pull_requests("g/p", 1)
+        else:
+            assert len(client.list_open_pull_requests("g/p", 1)) == 3000
+
+
 def test_create_review_uses_real_old_path_for_renamed_file():
     """Regression #214: discussion positions for a renamed file must
     carry old_path=old.py, new_path=new.py (GitLab requires the real
