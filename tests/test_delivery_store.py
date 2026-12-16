@@ -3392,3 +3392,10 @@ def test_feedback_memory_drops_no_net_signal_before_limit(tmp_path):
     memory = store.feedback_memory("owner/repo")
     assert [m["finding_key"] for m in memory] == ["useful", "lean"]
     assert memory[0]["positive"] == 3 and memory[0]["negative"] == 0
+
+
+def test_memory_path_is_rejected_with_clear_value_error():
+    """Regression #193: :memory: cannot satisfy the WAL/durable-queue
+    contract; reject it explicitly instead of RuntimeError mid-init."""
+    with pytest.raises(ValueError, match="in-memory"):
+        DeliveryStore(":memory:")
