@@ -192,6 +192,20 @@ def test_added_line_can_contain_leading_plus_characters():
     assert rejected == []
 
 
+def test_added_line_filter_skips_non_comment_entries():
+    """#1891: malformed non-Comment entries are dropped like the other
+    gate stages' is_well_formed guard instead of raising AttributeError."""
+    files = [{"filename": "a.py", "patch": "@@ -1 +1 @@\n+x\n"}]
+    good = _c(path="a.py", line=1, title="ok")
+
+    kept, rejected = filter_added_line_comments(
+        [None, "str", {"path": "a.py"}, 7, good], files
+    )
+
+    assert kept == [good]
+    assert rejected == []
+
+
 def test_expert_agreement_keeps_only_multi_expert_findings():
     """Two experts on the same line/title survive; a lone expert does not."""
     from engine.gate import filter_expert_agreement
