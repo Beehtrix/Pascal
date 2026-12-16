@@ -1255,16 +1255,16 @@ def test_create_review_uses_real_old_path_for_renamed_file():
     def note(request):
         return {"id": 5}
 
-    mr = {
-        **MR,
-        "changes": [
-            {"old_path": "old.py", "new_path": "new.py", "diff": "@@ -1 +1 @@\n-a\n+b"},
-            {"old_path": "same.py", "new_path": "same.py", "diff": "@@ -1 +1 @@\n-a\n+b"},
-        ],
-    }
+    mr = MR
     client = _client([
         ("merge_requests/7/discussions", discussion),
         ("merge_requests/7/notes", note),
+        ("merge_requests/7/changes", {
+            "changes": [
+                {"old_path": "old.py", "new_path": "new.py", "diff": "@@ -1 +1 @@\n-a\n+b"},
+                {"old_path": "same.py", "new_path": "same.py", "diff": "@@ -1 +1 @@\n-a\n+b"},
+            ],
+        }),
         ("merge_requests/7", mr),
     ])
     client.create_review(
@@ -1278,3 +1278,5 @@ def test_create_review_uses_real_old_path_for_renamed_file():
     assert seen[0]["position"]["new_path"] == "new.py"
     assert seen[1]["position"]["old_path"] == "same.py"
     assert seen[1]["position"]["new_path"] == "same.py"
+    urls = [r.full_url for r in client._opener.requests]
+    assert any(u.endswith("/merge_requests/7/changes") for u in urls)
