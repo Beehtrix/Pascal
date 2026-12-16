@@ -127,6 +127,9 @@ _RECONCILE_FAILURE_RETRY_S = 60.0
 # huge install cannot monopolize a tick (the next pass continues).
 _RECONCILE_MAX_REPOS = 20
 _RECONCILE_MAX_ENQUEUES = 100
+# Ceiling for per-pair exponential backoff on a dead (repo, installation)
+# pair (#1791), so a stale row does not trigger a list call every pass.
+_RECONCILE_PAIR_MAX_BACKOFF_S = 3600.0
 # Heartbeat refresh slice inside the lease-renewal thread (#568 review):
 # half the store's 60s staleness threshold, so a worker busy on a long
 # review stays visibly alive instead of flapping worker_alive=false.
@@ -557,6 +560,8 @@ class DeliveryWorker:
         self._last_retention_at: float | None = None
         self._last_reconcile_at: float | None = None
         self._reconcile_cursor: int = 0
+        self._reconcile_pair_failures: dict[tuple[str, int], int] = {}
+        self._reconcile_pair_next_try: dict[tuple[str, int], float] = {}
 
     @staticmethod
     def _validate_budget(budget_usd) -> Decimal:
@@ -709,22 +714,39 @@ class DeliveryWorker:
             # just enqueueing from them (each list_open is paginated).
             if enqueued >= _RECONCILE_MAX_ENQUEUES:
                 break
+            pair = (repo, installation_id)
+            # #1791: a permanently dead (repo, installation_id) pair (e.g.
+            # a stale ledger row from an old installation after a
+            # reinstall) must not pin the sweep into its 60s retry
+            # cadence forever. Back off per pair: after each failure the
+            # pair is skipped until its exponential retry time, and a
+            # pass with only skipped pairs is clean (full interval).
+            next_try = self._reconcile_pair_next_try.get(pair)
+            if next_try is not None and now < next_try:
+                continue
             try:
                 pulls = list_open(repo, installation_id)
             except Exception as exc:  # noqa: BLE001 — per-repo degrade
                 failed = True
+                self._record_reconcile_pair_failure(pair, now)
                 logger.warning(
-                    "reconciliation list failed for %s (%s); skipping repo",
+                    "reconciliation list failed for %s (installation %s: %s);"
+                    " backing off pair",
                     repo,
+                    installation_id,
                     exc,
                 )
                 continue
             if not isinstance(pulls, list):
                 failed = True  # malformed response = failed pass (Pascal, PR #1774)
+                self._record_reconcile_pair_failure(pair, now)
                 logger.warning(
-                    "reconciliation list for %s was not a list; skipping", repo
+                    "reconciliation list for %s was not a list; backing off pair",
+                    repo,
                 )
                 continue
+            self._reconcile_pair_failures.pop(pair, None)
+            self._reconcile_pair_next_try.pop(pair, None)
             for pull in pulls:
                 if enqueued >= _RECONCILE_MAX_ENQUEUES:
                     break
@@ -741,6 +763,18 @@ class DeliveryWorker:
             self._last_reconcile_at = now
         if enqueued:
             logger.info("reconciliation enqueued %s missed review(s)", enqueued)
+
+    def _record_reconcile_pair_failure(
+        self, pair: tuple[str, int], now: float
+    ) -> None:
+        """Exponentially back off a failing (repo, installation_id) pair (#1791)."""
+        count = self._reconcile_pair_failures.get(pair, 0) + 1
+        self._reconcile_pair_failures[pair] = count
+        delay = min(
+            _RECONCILE_FAILURE_RETRY_S * (2 ** min(count - 1, 10)),
+            _RECONCILE_PAIR_MAX_BACKOFF_S,
+        )
+        self._reconcile_pair_next_try[pair] = now + delay
 
     @staticmethod
     def _reconcile_failed_at(now: float) -> float:

@@ -5521,6 +5521,69 @@ class _ListFakeGitHub(ReconcilingGitHub):
         return pulls
 
 
+def test_reconcile_dead_installation_pair_backs_off(tmp_path):
+    """Regression #1791: a dead (repo, installation_id) pair in known_repos
+    (stale row from an old install after a reinstall) must not pin the
+    reconcile sweep into its 60s retry cadence forever — it backs off
+    exponentially and a pass with only skipped pairs is a clean full-interval
+    pass, while the live pair keeps being swept."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for inst in (7, 3):
+        store.enqueue_review(
+            delivery_id=f"seed-{inst}",
+            payload_sha256="a" * 64,
+            repo="owner/repo",
+            number=inst,
+            head_sha="a" * 40,
+            installation_id=inst,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
+    github = _ListFakeGitHub({})  # pulls empty; we key errors separately below
+    calls = []
+
+    def list_open(repo, installation_id):
+        calls.append((repo, installation_id))
+        if installation_id == 3:
+            raise RuntimeError("installation token 404")
+        return []
+
+    github.list_open_pull_requests = list_open
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert set(calls) == {("owner/repo", 7), ("owner/repo", 3)}
+    # Failed pass still schedules the bounded 60s retry.
+    assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
+    # At the first 60s retry boundary both pairs are retried (the dead one
+    # is due); it fails again and backs off for 120s.
+    calls.clear()
+    worker._maybe_reconcile(t0 + 60.0)
+    assert set(calls) == {("owner/repo", 7), ("owner/repo", 3)}
+    assert worker._last_reconcile_at == t0 + 60.0 - (300.0 - 60.0)
+    # At the next 60s retry the dead pair is still backed off and skipped:
+    # only the live pair is listed, the pass is clean, and the full 300s
+    # interval resumes instead of pinning the 60s cadence forever.
+    calls.clear()
+    worker._maybe_reconcile(t0 + 120.0)
+    assert calls == [("owner/repo", 7)]
+    assert worker._last_reconcile_at == t0 + 120.0
+    # Within the full interval, no rescan.
+    calls.clear()
+    worker._maybe_reconcile(t0 + 200.0)
+    assert calls == []
+    # After the dead pair's backoff expires it is retried once more.
+    calls.clear()
+    worker._maybe_reconcile(t0 + 120.0 + 300.0)
+    assert ("owner/repo", 3) in calls
+
+
 def test_reconcile_rotates_window_beyond_first_twenty(tmp_path):
     """Pascal on #1774: the 20-repo scan bound must ROTATE across
     passes, not permanently cut off repos past the first window —
