@@ -3449,6 +3449,44 @@ def test_enqueue_webhook_deliveries_ignores_extra_or_reordered_columns(tmp_path,
     assert isinstance(row[3], float)
 
 
+@pytest.mark.parametrize("shape", ["extra_column", "reordered"])
+def test_set_review_budget_spend_cap_ignores_extra_or_reordered_columns(
+    tmp_path, shape
+):
+    """Regression #1961: set_review_budget wrote review_spend_caps
+    positionally, so a legacy table with an appended column or cap_id
+    before job_id crashed budgeted runs while init stayed silent."""
+    path = tmp_path / "delivery.sqlite3"
+    conn = sqlite3.connect(path)
+    if shape == "extra_column":
+        conn.execute(
+            "CREATE TABLE review_spend_caps ("
+            "job_id TEXT PRIMARY KEY REFERENCES review_budgets(job_id), "
+            "cap_id TEXT NOT NULL REFERENCES spend_caps(cap_id), "
+            "note TEXT)"
+        )
+    else:
+        conn.execute(
+            "CREATE TABLE review_spend_caps ("
+            "cap_id TEXT NOT NULL REFERENCES spend_caps(cap_id), "
+            "job_id TEXT PRIMARY KEY REFERENCES review_budgets(job_id))"
+        )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    store.register_spend_cap("cap-1", "1.00")
+    job = _enqueue(store, delivery_id=f"delivery-{shape}")
+    assert store.set_review_budget(job.job_id, "0.50", spend_cap_id="cap-1") is True
+
+    conn = sqlite3.connect(path)
+    try:
+        row = conn.execute("SELECT job_id, cap_id FROM review_spend_caps").fetchone()
+    finally:
+        conn.close()
+    assert row == (job.job_id, "cap-1")
+
+
 def test_legacy_review_results_without_unique_regains_marker_uniqueness(tmp_path):
     """Regression #1635: a pre-UNIQUE review_results table never regained
     marker uniqueness, so two jobs could save the same marker and both
