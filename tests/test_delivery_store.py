@@ -3548,3 +3548,65 @@ def test_schema_indexes_rescue_legacy_tables_missing_indexed_column(
         conn.close()
     # Reopening after convergence is a stable no-op.
     DeliveryStore(path)
+
+
+def test_legacy_narrow_review_results_check_converges(tmp_path):
+    """Regression #1637: a legacy review_results CHECK lacking
+    'posting'/'blocked' wedged begin_review_post (and claim_next's
+    dead-letter UPDATE). Init must rebuild the table with the widened
+    CHECK."""
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE review_results_legacy ("
+        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
+        "marker TEXT NOT NULL UNIQUE, "
+        "result_json TEXT NOT NULL, "
+        "state TEXT NOT NULL CHECK (state IN ('dry_run', 'ready', 'posted')), "
+        "review_id INTEGER, reason TEXT, "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+        "DROP TABLE review_results;"
+        "ALTER TABLE review_results_legacy RENAME TO review_results;"
+    )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    assert store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    assert store.begin_review_post(job.job_id, "marker-1") is True
+
+
+def test_legacy_narrow_spend_attempts_check_converges(tmp_path):
+    """Regression #1637: a legacy spend_attempts CHECK lacking 'breach'
+    turned an overrun settle into a raw IntegrityError and left the
+    attempt reserved forever (every retry UnresolvedSpendAttempt).
+    Init must rebuild the table with the widened CHECK."""
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE spend_attempts_legacy ("
+        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+        "attempt_id TEXT NOT NULL, reserved_usd TEXT NOT NULL, "
+        "actual_usd TEXT, "
+        "state TEXT NOT NULL CHECK (state IN ('reserved', 'settled', 'not_sent')), "
+        "details_json TEXT NOT NULL, created_at REAL NOT NULL, settled_at REAL, "
+        "PRIMARY KEY (job_id, attempt_id));"
+        "DROP TABLE spend_attempts;"
+        "ALTER TABLE spend_attempts_legacy RENAME TO spend_attempts;"
+    )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    store.reserve_attempt(job.job_id, "attempt-1", "0.40")
+    details = {"actual_cost_usd": "0.60", "model": "m"}
+    with pytest.raises(BudgetExceeded):
+        store.settle_attempt(job.job_id, "attempt-1", "0.60", details=details)
+    assert store.spend_state(job.job_id)["blocked"] is True
