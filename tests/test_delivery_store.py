@@ -3676,6 +3676,277 @@ def test_schema_indexes_rescue_legacy_tables_missing_indexed_column(
     DeliveryStore(path)
 
 
+def test_legacy_spend_attempts_without_state_backfills_settled_rows(tmp_path):
+    """Regression #1976: _rescue_indexed_columns added a pre-state
+    spend_attempts.state as NOT NULL DEFAULT 'reserved', turning every
+    already-settled historical charge into an open reservation. Init
+    must backfill state from actual_usd: present -> settled (or breach
+    when actual exceeds reserved), absent -> reserved."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "1.00")
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE spend_attempts_legacy ("
+        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+        "attempt_id TEXT NOT NULL, reserved_usd TEXT NOT NULL, "
+        "actual_usd TEXT, details_json TEXT NOT NULL, "
+        "created_at REAL NOT NULL, settled_at REAL, "
+        "PRIMARY KEY (job_id, attempt_id));"
+        "DROP TABLE spend_attempts;"
+        "ALTER TABLE spend_attempts_legacy RENAME TO spend_attempts;"
+    )
+    conn.executemany(
+        "INSERT INTO spend_attempts (job_id, attempt_id, reserved_usd, "
+        "actual_usd, details_json, created_at, settled_at) "
+        "VALUES (?, ?, ?, ?, '{}', ?, ?)",
+        [
+            (job.job_id, "att-settled", "0.10", "0.07", 1.0, 2.0),
+            (job.job_id, "att-breach", "0.10", "0.15", 3.0, 4.0),
+            (job.job_id, "att-equal-decimals", "0.20", "0.2", 5.0, 6.0),
+            (job.job_id, "att-breach-digit-order", "9.00", "10.00", 7.0, 8.0),
+            (job.job_id, "att-open", "0.10", None, 9.0, None),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    states = {
+        a["attempt_id"]: a["state"] for a in store.spend_attempts(job.job_id)
+    }
+    assert states == {
+        "att-settled": "settled",
+        "att-breach": "breach",
+        "att-equal-decimals": "settled",
+        "att-breach-digit-order": "breach",
+        "att-open": "reserved",
+    }
+    summary = store.spend_state(job.job_id)
+    assert summary["charged_usd"] == "10.42"
+    assert summary["reserved_usd"] == "0.10"
+    assert summary["blocked"] is True
+
+
+def test_legacy_webhook_delivery_received_at_backfilled_from_job(tmp_path):
+    """Regression #1976: a pre-received_at webhook_deliveries table got
+    DEFAULT 0, so the retention sweep treated every legacy dedupe row as
+    ancient and deleted it on the first pass. Init must backfill
+    received_at from the job's created_at (falling back to now)."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    old_job = _enqueue(
+        store, delivery_id="d-old", digest="b" * 64, head_sha="b" * 40
+    )
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE webhook_deliveries_legacy ("
+        "delivery_id TEXT PRIMARY KEY, payload_sha256 TEXT NOT NULL, "
+        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id));"
+        "DROP TABLE webhook_deliveries;"
+        "ALTER TABLE webhook_deliveries_legacy RENAME TO webhook_deliveries;"
+    )
+    conn.executemany(
+        "INSERT INTO webhook_deliveries (delivery_id, payload_sha256, job_id) "
+        "VALUES (?, ?, ?)",
+        [
+            ("d1", "a" * 64, job.job_id),
+            ("d-old", "b" * 64, old_job.job_id),
+        ],
+    )
+    # Both jobs are terminal, and the old one's created_at predates the
+    # retention window: its legacy dedupe row is genuinely old and is
+    # intentionally pruned, while the fresh row survives.
+    conn.execute("UPDATE review_jobs SET state = 'complete'")
+    conn.execute(
+        "UPDATE review_jobs SET created_at = 1.0 WHERE job_id = ?",
+        (old_job.job_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        job_created = conn.execute(
+            "SELECT created_at FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+        received = dict(
+            conn.execute(
+                "SELECT delivery_id, received_at FROM webhook_deliveries"
+            ).fetchall()
+        )
+    finally:
+        conn.close()
+    assert received == {"d1": job_created, "d-old": 1.0}
+    pruned = store.prune_retention(max_age_seconds=3600)
+    assert pruned["webhook_deliveries"] == 1
+    conn = sqlite3.connect(path)
+    try:
+        remaining = [
+            row[0]
+            for row in conn.execute("SELECT delivery_id FROM webhook_deliveries")
+        ]
+    finally:
+        conn.close()
+    assert remaining == ["d1"]
+
+
+def test_already_rescued_legacy_rows_are_repaired_on_reopen(tmp_path):
+    """Regression #1976 review: a DB already opened by the buggy #1636
+    rescue has the columns present but wrong values — spend_attempts.state
+    'reserved' on settled rows and webhook_deliveries.received_at 0.
+    Reopening must repair those rows even though no ALTER is needed, and
+    corrupt stored money must not wedge startup."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    job_created = conn.execute(
+        "SELECT created_at FROM review_jobs WHERE job_id = ?", (job.job_id,)
+    ).fetchone()[0]
+    conn.execute(
+        "UPDATE webhook_deliveries SET received_at = 0 WHERE job_id = ?",
+        (job.job_id,),
+    )
+    conn.executemany(
+        "INSERT INTO spend_attempts (job_id, attempt_id, reserved_usd, "
+        "actual_usd, state, details_json, created_at, settled_at) "
+        "VALUES (?, ?, ?, ?, 'reserved', '{}', ?, ?)",
+        [
+            (job.job_id, "att-settled", "0.10", "0.07", 1.0, 2.0),
+            (job.job_id, "att-breach", "9.00", "10.00", 3.0, 4.0),
+            (job.job_id, "att-open", "0.10", None, 5.0, None),
+            (job.job_id, "att-corrupt", "0.10", "not-money", 7.0, 8.0),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        states = dict(
+            conn.execute(
+                "SELECT attempt_id, state FROM spend_attempts WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchall()
+        )
+        received = conn.execute(
+            "SELECT received_at FROM webhook_deliveries WHERE job_id = ?",
+            (job.job_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert states == {
+        "att-settled": "settled",
+        "att-breach": "breach",
+        "att-open": "reserved",
+        "att-corrupt": "settled",
+    }
+    assert received == job_created
+    # Reopening after repair is a stable no-op.
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        assert (
+            dict(
+                conn.execute(
+                    "SELECT attempt_id, state FROM spend_attempts "
+                    "WHERE job_id = ?",
+                    (job.job_id,),
+                ).fetchall()
+            )
+            == states
+        )
+        assert (
+            conn.execute(
+                "SELECT received_at FROM webhook_deliveries WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()[0]
+            == job_created
+        )
+    finally:
+        conn.close()
+
+
+def test_spend_attempt_repair_scan_uses_partial_index(tmp_path):
+    """Regression #1976 review: the startup repair query for legacy
+    'reserved' rows with actual_usd must be index-backed so healthy
+    opens do not full-scan spend_attempts every start."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = sqlite3.connect(store.path)
+    try:
+        plan = "\n".join(
+            row[-1]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT rowid, reserved_usd, actual_usd "
+                "FROM spend_attempts WHERE state = 'reserved' "
+                "AND actual_usd IS NOT NULL"
+            )
+        )
+    finally:
+        conn.close()
+    assert "SCAN spend_attempts" not in plan
+    assert "idx_spend_attempts_reserved_actual" in plan
+
+
+def test_webhook_received_at_repair_uses_received_index(tmp_path):
+    """Regression #1976 review: the startup received_at=0 repair is
+    already backed by idx_webhook_deliveries_received on healthy/already
+    rescued DBs — it must plan as an index SEARCH, not a full scan."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    conn = sqlite3.connect(store.path)
+    try:
+        plan = "\n".join(
+            row[-1]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN UPDATE webhook_deliveries "
+                "SET received_at = COALESCE("
+                "(SELECT j.created_at FROM review_jobs j "
+                "WHERE j.job_id = webhook_deliveries.job_id), 1.0) "
+                "WHERE received_at = 0"
+            )
+        )
+    finally:
+        conn.close()
+    assert "SCAN webhook_deliveries" not in plan
+    assert "idx_webhook_deliveries_received" in plan
+
+
+def test_spend_repair_does_not_swallow_unexpected_errors(tmp_path, monkeypatch):
+    """Regression #1976 review: the corrupt-money guard must stay
+    narrow — an unexpected exception from the money parser is a defect,
+    not corrupt input to silently coerce to 'settled'."""
+    from delivery import store as store_module
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "INSERT INTO spend_attempts (job_id, attempt_id, reserved_usd, "
+        "actual_usd, state, details_json, created_at, settled_at) "
+        "VALUES (?, 'att', '0.10', '0.07', 'reserved', '{}', 1.0, 2.0)",
+        (job.job_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    def boom(_text):
+        raise TypeError("unexpected parser bug")
+
+    monkeypatch.setattr(store_module, "_finite_money_text", boom)
+    with pytest.raises(TypeError, match="unexpected parser bug"):
+        DeliveryStore(path)
+
+
 def test_legacy_narrow_review_results_check_converges(tmp_path):
     """Regression #1637: a legacy review_results CHECK lacking
     'posting'/'blocked' wedged begin_review_post (and claim_next's
