@@ -645,17 +645,17 @@ def test_char_caps_remainder_fallback_fills_budget_largest_deficit_first():
 
 
 def test_context_allocation_over_budget_water_fill_and_remainder_fallback():
-    """Regression #1982: _context_allocation's over-budget water-fill
-    loop (previously unexecuted in the suite) enforces the total char
-    budget and distributes its no-progress remainder largest-deficit-
-    first."""
-    from engine.prompt import _context_allocation
+    """Regression #1982: _context_allocation_with_texts' over-budget
+    water-fill loop (previously unexecuted in the suite) enforces the
+    total char budget and distributes its no-progress remainder
+    largest-deficit-first."""
+    from engine.prompt import _context_allocation_with_texts
 
     counts = [1034, 1209, 696, 1143, 922, 1331]
     files = [
         {"path": f"f{i}.py", "context": "c" * n} for i, n in enumerate(counts)
     ]
-    line_caps, caps = _context_allocation(files, 6000)
+    line_caps, caps, _texts = _context_allocation_with_texts(files, 6000)
     assert line_caps == [1] * len(counts)
     # Pre-fallback caps are [1021, 1110, 696, 1077, 922, 1172] with 2
     # chars freed; the two largest deficits (index 5:159, index 1:99)
@@ -668,12 +668,12 @@ def test_context_allocation_over_budget_water_fill_and_remainder_fallback():
 def test_context_allocation_over_budget_redistributes_from_tiny_context():
     """Regression #1982: over-budget context allocation water-fills the
     budget freed by a tiny context into the larger context files."""
-    from engine.prompt import _context_allocation
+    from engine.prompt import _context_allocation_with_texts
 
     files = [{"path": "tiny.py", "context": "c" * 10}] + [
         {"path": f"big{i}.py", "context": "c" * 1990} for i in range(5)
     ]
-    line_caps, caps = _context_allocation(files, 5000)
+    line_caps, caps, _texts = _context_allocation_with_texts(files, 5000)
     assert line_caps == [1] * len(files)
     assert caps == [10, 998, 998, 998, 998, 998]
     assert sum(caps) == 5000
