@@ -195,6 +195,31 @@ def test_diffs_to_files_normalizes_non_string_filename():
     assert all(f["patch"] == "@@ -1 +1 @@\n+x" for f in files)
 
 
+def test_diffs_to_files_withheld_refusal_formats_sanitized_filename():
+    """Regression #1951: the withheld-diff refusal used raw
+    new_path/old_path with !r, so huge-int/deep-container paths escaped
+    as digit-limit ValueError/RecursionError instead of the named
+    incomplete-diff error."""
+    from delivery.gitlab import GitLabClient
+
+    deep = ["x"]
+    for _ in range(3000):
+        deep = [deep]
+    for new_path in (10**5000, deep):
+        with pytest.raises(ValueError, match="GitLab diff incomplete for 'old.py'"):
+            GitLabClient._diffs_to_files(
+                [
+                    {
+                        "new_path": new_path,
+                        "old_path": "old.py",
+                        "diff": None,
+                        "too_large": True,
+                    }
+                ],
+                mark_omitted=False,
+            )
+
+
 def test_list_pull_files_keeps_combined_diff_hunks():
     """Regression #1473: a combined (diff --cc / @@@) GitLab diff
     must map to its hunks, not an empty patch reviewed as clean.
