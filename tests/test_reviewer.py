@@ -482,10 +482,14 @@ def test_to_comment_keeps_suggestion_and_drops_injection():
         {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "```\nrm -rf /"}
     )
     assert fenced is not None and fenced.suggestion == ""
-    huge = reviewer.to_comment(
-        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "x" * 501}
+    # Regression #1633: the v15/v16 builders ask for a bare replacement
+    # of the anchored line with no length bound; a faithful replacement
+    # for a long line must not be silently dropped at the trust boundary.
+    long_suggestion = "long = '" + "y" * 600 + "'"
+    long = reviewer.to_comment(
+        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": long_suggestion}
     )
-    assert huge is not None and huge.suggestion == ""
+    assert long is not None and long.suggestion == long_suggestion
 
 
 @pytest.mark.parametrize("field", ["title", "body", "category", "reasoning"])
