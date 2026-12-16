@@ -556,7 +556,11 @@ def main(argv=None) -> int:
     if route is None:
         print("no keyed OpenRouter route — nothing to reconcile")
         return 0
-    filed = reconcile(route.base_url, route.api_key)
+    try:
+        filed = reconcile(route.base_url, route.api_key)
+    except OSError as exc:
+        print(f"Error reconciling batches: {exc}", file=sys.stderr)
+        return 1
     print(f"reconciled: {len(filed)} answer(s) filed into the response cache")
     for k in filed:
         print(f"  filed {k}")

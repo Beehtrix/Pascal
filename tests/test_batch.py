@@ -670,6 +670,29 @@ def test_main_settings_failure_is_clean_error(monkeypatch, capsys):
     assert "REVIEW_TIMEOUT_S must be a number" in err
 
 
+def test_main_reconcile_failure_is_clean_error(tmp_path, monkeypatch, capsys):
+    """Regression #1624: a ledger dir that cannot be created (a regular
+    file sits at data/batch) is a clean exit-1 error, not a traceback."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "batch").write_text("blocker")
+
+    class _S:
+        routes = (
+            Route(provider="openrouter", base_url=OR, models=("m/x",), api_key="k"),
+        )
+
+        @staticmethod
+        def from_env():
+            return _S()
+
+    monkeypatch.setattr(batch, "Settings", _S)  # type: ignore[misc]
+    assert batch.main() == 1
+    err = capsys.readouterr().err
+    assert "Error reconciling batches" in err
+    assert "Traceback" not in err
+
+
 def test_record_failure_after_submit_preserves_batch_id(tmp_path, monkeypatch, caplog):
     """Regression #657: _record failing after a successful 202 must
     not escape as a raw OSError with the batch id lost. The id is
