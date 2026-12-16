@@ -387,10 +387,13 @@ MAX_CONTEXT_LINES = 600
 MIN_FILE_LINES = 15  # every changed file keeps at least this much review surface
 # Character budgets (#151): line caps alone let one 200k-char line
 # (minified/generated) sail through a 1500-line budget. Per-line,
-# per-file, and total character caps sit alongside the line caps in
+# per-file, and total caps sit alongside the line caps in
 # build_payload_files; MAX_TOTAL_PATCH_CHARS keeps the whole diff
 # near the ~10k-token intent of MAX_TOTAL_LINES for typical lines
-# while bounding pathological ones.
+# while bounding pathological ones. Every budget is measured in
+# UTF-8 bytes, not code points (#1827): non-ASCII text costs 2-4
+# bytes per code point, so a code-point cap let CJK diffs ship ~3x
+# the intended byte/token budget. Slicing stays code-point safe.
 MAX_LINE_CHARS = 2000
 MAX_PATCH_CHARS = 60_000
 MAX_TOTAL_PATCH_CHARS = 150_000
@@ -430,28 +433,52 @@ def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
     return marker if keep == 0 else "\n".join(lines[:keep]) + "\n" + marker
 
 
+def _utf8_len(text: str) -> int:
+    """UTF-8 byte length of text (#1827 budgets are byte-based)."""
+    return len(text.encode("utf-8"))
+
+
+def _utf8_prefix(text: str, max_bytes: int) -> str:
+    """Longest prefix of text within max_bytes UTF-8 bytes (#1827).
+
+    Truncates on a code-point boundary: decoding the byte prefix with
+    errors ignored drops only an incomplete trailing sequence, so no
+    surrogate half or broken character ever reaches the payload.
+    """
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", "ignore")
+
+
 def _cap_line_chars(text: str) -> str:
-    """Truncate over-long lines to MAX_LINE_CHARS chars (#151).
+    """Truncate over-long lines to MAX_LINE_CHARS UTF-8 bytes (#151/#1827).
 
     The leading diff marker (+/-/space) is preserved; a marker line
     is signalled with a trailing ellipsis instead of a line marker
     (it displaced no lines). Normal lines pass through untouched,
-    so ordinary payloads stay byte-identical.
+    so ordinary payloads stay byte-identical. The byte cap includes
+    the ellipsis and never splits a code point.
     """
-    if not any(len(line) > MAX_LINE_CHARS for line in text.splitlines()):
+    lines = text.splitlines()
+    if not any(_utf8_len(line) > MAX_LINE_CHARS for line in lines):
         return text  # fast path: ordinary text byte-identical
+    ellipsis = "…"
+    head_budget = MAX_LINE_CHARS - _utf8_len(ellipsis)
     out = []
-    for line in text.splitlines():
-        if len(line) <= MAX_LINE_CHARS:
+    for line in lines:
+        if _utf8_len(line) <= MAX_LINE_CHARS:
             out.append(line)
         else:
-            out.append(line[: MAX_LINE_CHARS - 1] + "…")
+            out.append(_utf8_prefix(line, head_budget) + ellipsis)
     result = "\n".join(out)
     return result + "\n" if text.endswith("\n") else result
 
 
 def _cap_patch_chars(patch: str, char_cap: int) -> str:
-    """Bound one patch to char_cap chars (#151).
+    """Bound one patch to char_cap UTF-8 bytes (#151/#1827).
 
     Whole lines are kept while they fit; the first over-budget line
     is cut mid-line (tail cut, so its diff marker survives) instead
@@ -464,20 +491,21 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
     because the marker replaces the dropped/cut content rather
     than adding lines beyond what _truncate may have emitted.
     """
-    if len(patch) <= char_cap:
+    if _utf8_len(patch) <= char_cap:
         return patch
     lines = patch.splitlines()
     if not lines:
         return ""
     dropped_marker = "... [truncated %d more lines]"
     # Marker length depends on the dropped count (1-2 digits change
-    # it by a char); estimate with the full line count so the
+    # it by a byte); estimate with the full line count so the
     # reservation is always sufficient, then recompute exactly.
-    reserve = 1 + len(dropped_marker % len(lines))
+    reserve = 1 + _utf8_len(dropped_marker % len(lines))
     kept: list[str] = []
     used = 0
     for line in lines:
-        need = len(line) + (1 if kept else 0)
+        line_bytes = _utf8_len(line)
+        need = line_bytes + (1 if kept else 0)
         if used + need <= char_cap - reserve:
             kept.append(line)
             used += need
@@ -487,8 +515,9 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
         # is left, then stop — later lines are dropped.
         remaining = char_cap - reserve - used - (1 if kept else 0)
         if remaining > 0:
-            kept.append(line[:remaining])
-            used += remaining + (1 if kept[:-1] else 0)
+            cut = _utf8_prefix(line, remaining)
+            kept.append(cut)
+            used += _utf8_len(cut) + (1 if kept[:-1] else 0)
         break
     dropped = len(lines) - len(kept)
     # The cut line counts as partially dropped content: if we cut a
@@ -500,35 +529,40 @@ def _cap_patch_chars(patch: str, char_cap: int) -> str:
     if not kept:
         # Single line longer than the whole cap: head + marker.
         head_len = max(char_cap - reserve, 0)
-        head = lines[0][:head_len]
+        head = _utf8_prefix(lines[0], head_len)
         marker = dropped_marker % max(len(lines) - 1, 1)
-        return (head + marker)[:char_cap]  # tiny cap: head is "" — no leading blank line (#1755 Pascal)
+        return _utf8_prefix(
+            head + marker, char_cap
+        )  # tiny cap: head is "" — no leading blank line (#1755 Pascal)
     result = "\n".join(kept)
     marker = dropped_marker % max(dropped, 1)
+    marker_bytes = _utf8_len(marker)
     if dropped == 0:
         # Cut line is the last line and was kept whole-ish: adding a
         # marker LINE would exceed the line cap the caller budgeted
         # for (Pascal #1755). Signal on the same line instead.
-        room = char_cap - len(result) - len(marker)
+        room = char_cap - _utf8_len(result) - marker_bytes
         if room < 0:
-            result = result[: max(char_cap - len(marker), 0)]
+            result = _utf8_prefix(result, max(char_cap - marker_bytes, 0))
         return result + marker
-    if len(result) + 1 + len(marker) > char_cap:
+    if _utf8_len(result) + 1 + marker_bytes > char_cap:
         # Marker larger than the estimate (digit-count edge): trim
         # the last kept line's tail so the marker still fits.
-        result = result[: max(char_cap - 1 - len(marker), 0)].rstrip("\n")
+        result = _utf8_prefix(
+            result, max(char_cap - 1 - marker_bytes, 0)
+        ).rstrip("\n")
     return result + "\n" + marker
 
 
 def _char_caps(files: list[dict], total_chars: int) -> list[int]:
-    """Per-file char caps summing to at most total_chars (#151).
+    """Per-file caps in UTF-8 bytes summing to at most total_chars (#151/#1827).
 
     Mirrors _compute_caps: every file gets the full per-file cap
-    when the total fits; over budget, a proportional share by char
+    when the total fits; over budget, a proportional share by byte
     count with water-filling (a small file's unused share flows to
-    larger files). Counts are post-line-cap char counts.
+    larger files). Counts are post-line-cap UTF-8 byte counts.
     """
-    counts = [len(f["patch"]) for f in files]
+    counts = [_utf8_len(f["patch"]) for f in files]
     total = sum(counts)
     if total <= total_chars:
         return [min(MAX_PATCH_CHARS, n) for n in counts]
@@ -582,7 +616,7 @@ def _context_allocation_with_texts(files: list[dict], total_chars: int):
         "\n".join(_cap_line_chars(f["context"]).splitlines()[:cap])
         for f, cap in zip(files, line_caps)
     ]
-    counts = [len(t) for t in texts]
+    counts = [_utf8_len(t) for t in texts]
     if sum(counts) <= total_chars:
         return line_caps, [min(MAX_CONTEXT_CHARS, n) for n in counts], texts
     global_cap = total_chars
@@ -1354,10 +1388,11 @@ def build_payload_files(files: list[dict]) -> list[dict]:
         if f.get("context"):
             line_cap, char_cap, ctx = next(context_caps)
             if line_cap and char_cap:
-                # Char cap second (total-context budget, #1755): the
-                # total across files stays within
-                # MAX_TOTAL_CONTEXT_CHARS, each file within its cap.
-                entry["source_context"] = ctx[:char_cap]
+                # Byte cap second (total-context budget, #1755/#1827):
+                # the total across files stays within
+                # MAX_TOTAL_CONTEXT_CHARS bytes, each file within its
+                # cap, cut on a code-point boundary.
+                entry["source_context"] = _utf8_prefix(ctx, char_cap)
         payload_files.append(entry)
     return payload_files
 
