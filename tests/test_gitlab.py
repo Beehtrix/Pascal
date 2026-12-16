@@ -992,6 +992,36 @@ def test_gitlab_webhook_unsupported_kind_no_uuid_is_ignored(tmp_path):
     assert claim is not None and claim.head_sha == "a" * 40
 
 
+def test_gitlab_webhook_whitespace_event_uuid_missing_not_collision(tmp_path):
+    """Regression #1790: a whitespace-only X-Gitlab-Event-UUID is truthy
+    and used to pass the missing-id check, poisoning delivery dedupe so
+    distinct MR events collided as 409. Strip before the check (GitHub
+    #1565 twin): whitespace-only is missing_delivery_id, padded valid ids
+    normalize to the same key."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    headers = {"X-Gitlab-Token": "secret", "X-Gitlab-Event-UUID": "   "}
+    first = _mr_payload()
+    first["object_attributes"]["iid"] = 1
+    second = _mr_payload()
+    second["object_attributes"]["iid"] = 2
+    for payload in (first, second):
+        assert handle_gitlab_webhook(
+            headers, json.dumps(payload).encode(), "secret", store
+        ) == (400, {"status": "missing_delivery_id"})
+    assert store.claim_next(worker_id="w") is None
+
+    padded = {"X-Gitlab-Token": "secret", "X-Gitlab-Event-UUID": " evt-9 "}
+    body = json.dumps(first).encode()
+    assert handle_gitlab_webhook(padded, body, "secret", store) == (
+        202,
+        {"status": "queued"},
+    )
+    assert handle_gitlab_webhook(padded, body, "secret", store) == (
+        202,
+        {"status": "duplicate"},
+    )
+
+
 def test_list_review_comments_normalizes_nonstring_bodies():
     """Regression #805: truthy non-string note bodies (a list, an int)
     must not pass through list_review_comments raw — the platform
