@@ -5358,6 +5358,54 @@ def test_reconcile_enqueues_long_repo_name_with_bounded_delivery_id(tmp_path):
     assert store.claim_next(worker_id="c", now=t0) is None
 
 
+def test_reconcile_keeps_legacy_delivery_id_for_short_repo_names(tmp_path):
+    """Regression #1786 review: a short repo name keeps the legacy
+    reconcile:{repo}#{number}:{sha}:{version} delivery id so pre-deploy
+    reconcile rows still dedupe at the delivery row instead of the first
+    sweep after deploy re-enqueueing and re-reviewing every head."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    repo = "owner/repo"
+    sha = "c" * 40
+    legacy_id = f"reconcile:{repo}#99:{sha}:{PROMPT_VERSION}"
+    seeded = store.enqueue_review(
+        delivery_id=legacy_id,
+        payload_sha256=hashlib.sha256(legacy_id.encode("utf-8")).hexdigest(),
+        repo=repo,
+        number=99,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        pass_mode="single",
+    )
+    github = ReconcilingGitHub([_open_pull(99, sha)])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert github.list_calls == [(repo, 3)]
+    # Only the seeded job exists; the sweep deduped on the legacy id
+    # without writing a second (digest) delivery row.
+    conn = sqlite3.connect(store.path)
+    delivery_ids = [
+        row[0]
+        for row in conn.execute(
+            "SELECT delivery_id FROM webhook_deliveries WHERE job_id = ?",
+            (seeded.job_id,),
+        )
+    ]
+    conn.close()
+    assert delivery_ids == [legacy_id]
+    claim = store.claim_next(worker_id="a", now=t0)
+    assert claim is not None and claim.job_id == seeded.job_id
+    assert claim.number == 99 and claim.head_sha == sha
+    assert store.claim_next(worker_id="b", now=t0) is None
+
+
 def test_reconcile_is_idempotent_and_skips_draft_closed_and_junk(tmp_path):
     """Re-scanning an already-queued head is a no-op (enqueue dedupe);
     draft/closed/malformed records are skipped, never enqueued."""
