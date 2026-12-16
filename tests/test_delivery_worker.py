@@ -5667,6 +5667,43 @@ def test_reconcile_rotates_window_beyond_first_twenty(tmp_path):
     assert missing <= set(second)  # rotated window covered the tail
 
 
+def test_reconcile_retry_pass_relists_failed_repo(tmp_path):
+    """Regression #1787: a failed pass must not advance the rotating
+    cursor, so the 60s bounded retry re-lists the repo that failed
+    instead of scanning the next window and stranding it for the full
+    interval."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i in range(40):
+        store.enqueue_review(
+            delivery_id=f"seed-{i}",
+            payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}",
+            number=1,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v15",
+            pass_mode="single",
+        )
+    known = store.known_repos()
+    failing = known[0][0]
+    github = _ListFakeGitHub({failing: RuntimeError("boom")})
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
+    github.list_calls.clear()
+    github._pulls_by_repo = {}
+    worker._maybe_reconcile(t0 + 60.0)
+    assert failing in {r for r, _ in github.list_calls}
+    assert worker._last_reconcile_at == t0 + 60.0
+
+
 def test_reconcile_non_list_response_is_failed_pass(tmp_path):
     """Pascal on #1774: a non-list list_open response is a failed
     pass (bounded retry delay), not a clean pass that advances the

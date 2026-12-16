@@ -734,10 +734,11 @@ class DeliveryWorker:
         # is still eventually scanned. Wraps when the tail is done.
         total = len(known)
         window = known[:_RECONCILE_MAX_REPOS]
-        if total > _RECONCILE_MAX_REPOS:
+        offset = 0
+        rotated = total > _RECONCILE_MAX_REPOS
+        if rotated:
             offset = self._reconcile_cursor % total
             window = (known[offset:] + known[:offset])[:_RECONCILE_MAX_REPOS]
-            self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
         for repo, installation_id in window:
             # Enqueue budget spent: stop listing further repos too, not
             # just enqueueing from them (each list_open is paginated).
@@ -788,7 +789,12 @@ class DeliveryWorker:
         # permanently sick API, e.g. a revoked installation).
         if failed:
             self._last_reconcile_at = self._reconcile_failed_at(now)
+            # #1787: keep the cursor where it was on a failed pass so
+            # the bounded 60s retry re-lists the failed repo instead
+            # of skipping ahead to the next window.
         else:
+            if rotated:
+                self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
             self._last_reconcile_at = now
         if enqueued:
             logger.info("reconciliation enqueued %s missed review(s)", enqueued)
