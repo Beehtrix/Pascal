@@ -565,8 +565,8 @@ def _char_caps(files: list[dict], total_chars: int) -> list[int]:
     return caps
 
 
-def _context_allocation(files: list[dict], total_chars: int):
-    """(line_caps, char_caps) per context-bearing file.
+def _context_allocation_with_texts(files: list[dict], total_chars: int):
+    """(line_caps, char_caps, texts) per context-bearing file.
 
     Line caps come from _compute_context_caps (total <= MAX_CONTEXT_
     LINES); char caps sum to <= total_chars over the post-line-cap
@@ -574,6 +574,8 @@ def _context_allocation(files: list[dict], total_chars: int):
     with MAX_CONTEXT_CHARS as the per-file ceiling. Both caps are
     computed from the exact texts build_payload_files emits, so the
     shipped context honours the line and char budgets together.
+    The line-capped texts are materialized once and reused by the
+    caller instead of recomputing _cap_line_chars (#1955).
     """
     line_caps = _compute_context_caps(files)
     texts = [
@@ -582,7 +584,7 @@ def _context_allocation(files: list[dict], total_chars: int):
     ]
     counts = [len(t) for t in texts]
     if sum(counts) <= total_chars:
-        return line_caps, [min(MAX_CONTEXT_CHARS, n) for n in counts]
+        return line_caps, [min(MAX_CONTEXT_CHARS, n) for n in counts], texts
     global_cap = total_chars
     floor = min(MIN_FILE_CONTEXT_CHARS, global_cap // len(files)) if files else 0
     caps = [min(MAX_CONTEXT_CHARS, floor, n) for n in counts]
@@ -609,6 +611,12 @@ def _context_allocation(files: list[dict], total_chars: int):
                     continue
                 caps[i] += 1
             break
+    return line_caps, caps, texts
+
+
+def _context_allocation(files: list[dict], total_chars: int):
+    """(line_caps, char_caps) per context-bearing file."""
+    line_caps, caps, _ = _context_allocation_with_texts(files, total_chars)
     return line_caps, caps
 
 
@@ -1317,43 +1325,39 @@ def build_payload_files(files: list[dict]) -> list[dict]:
     entries = [_payload_entry(f) for f in files or []]
     with_patch = [e for e in entries if e is not None and e["patch"]]
     with_context = [e for e in with_patch if e["context"]]
-    _line_caps, _ctx_char_caps = _context_allocation(
+    _line_caps, _ctx_char_caps, _ctx_texts = _context_allocation_with_texts(
         with_context, MAX_TOTAL_CONTEXT_CHARS
     )
-    context_caps = iter(zip(_line_caps, _ctx_char_caps))
+    context_caps = iter(zip(_line_caps, _ctx_char_caps, _ctx_texts))
     # Character budgets (#151): per-line cap first (bounds any single
     # line), then the existing line caps, then per-file/total char
-    # caps over the line-capped text. Entries handed to _char_caps
-    # carry their line-capped patch so counts match what ships.
+    # caps over the line-capped text. Each deterministic shaping step
+    # (line cap, line truncation, _compute_caps) is computed once and
+    # reused for both sizing and emission (#1955).
     line_capped = [
         {**f, "patch": _cap_line_chars(f["patch"])} for f in with_patch
     ]
+    line_caps = _compute_caps(line_capped)
+    truncated = [
+        _truncate(f["patch"], cap) for f, cap in zip(line_capped, line_caps)
+    ]
     payload_files = []
     char_caps = _char_caps(
-        [
-            {"patch": _truncate(f["patch"], cap)}
-            for f, cap in zip(line_capped, _compute_caps(line_capped))
-        ],
+        [{"patch": patch} for patch in truncated],
         MAX_TOTAL_PATCH_CHARS,
     )
-    for f, cap, char_cap in zip(
-        line_capped, _compute_caps(line_capped), char_caps
-    ):
+    for f, patch, char_cap in zip(line_capped, truncated, char_caps):
         entry = {
             "path": f["path"],
-            "patch": _cap_patch_chars(_truncate(f["patch"], cap), char_cap),
+            "patch": _cap_patch_chars(patch, char_cap),
         }
         if f.get("context"):
-            line_cap, char_cap = next(context_caps)
+            line_cap, char_cap, ctx = next(context_caps)
             if line_cap and char_cap:
-                ctx = "\n".join(
-                    _cap_line_chars(f["context"]).splitlines()[:line_cap]
-                )
                 # Char cap second (total-context budget, #1755): the
                 # total across files stays within
                 # MAX_TOTAL_CONTEXT_CHARS, each file within its cap.
-                ctx = ctx[:char_cap]
-                entry["source_context"] = ctx
+                entry["source_context"] = ctx[:char_cap]
         payload_files.append(entry)
     return payload_files
 
