@@ -1475,3 +1475,23 @@ def test_log_file_expands_tilde_in_review_delivery_db(tmp_path, monkeypatch):
     )
     assert log_file("worker") == tmp_path / "pascal-data" / "logs" / "worker.log"
     assert log_file("server") == tmp_path / "pascal-data" / "logs" / "server.log"
+
+
+def test_settings_rejects_non_string_or_empty_category_threshold_keys():
+    """Regression #1507: non-string or blank category_thresholds keys were
+    stringified or kept verbatim, silently failing open in apply_gate."""
+    base = dict(
+        base_url="http://x",
+        api_key="k",
+        model="m",
+        min_confidence=0.7,
+        allow_nits=False,
+    )
+    for bad_key in (1, None, "", "   "):
+        with pytest.raises(
+            ValueError, match="category_thresholds keys must be non-empty strings"
+        ):
+            Settings(**base, category_thresholds={bad_key: 0.9})
+    assert Settings(
+        **base, category_thresholds={" Correctness ": 0.9}
+    ).category_thresholds == {"correctness": 0.9}

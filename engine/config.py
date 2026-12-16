@@ -742,6 +742,11 @@ class Settings:
                 raise ValueError("category_thresholds must be a dict or None")
             normalized_thresholds: dict[str, float] = {}
             for cat, thresh in self.category_thresholds.items():
+                if not isinstance(cat, str) or not cat.strip():
+                    raise ValueError(
+                        f"category_thresholds keys must be non-empty strings, "
+                        f"got {_safe_repr(cat)}"
+                    )
                 # float(10**400) raises OverflowError, not ValueError
                 # (#1348, #477/#608 shape) — guard the conversion the
                 # same way the numeric-fields loop above does.
