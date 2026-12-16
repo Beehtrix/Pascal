@@ -265,7 +265,13 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
         if not isinstance(r, dict) or r.get("custom_id") != custom_id:
             continue
         if r.get("error"):
-            raise BatchRequestError(f"batch {batch_id} request failed: {r['error']}")
+            try:
+                detail = str(r["error"])
+            except (ValueError, RecursionError):
+                # A digit-limit int (or deep value) must not escape the
+                # BatchError family its callers guard (#1899).
+                detail = "<unrepresentable error>"
+            raise BatchRequestError(f"batch {batch_id} request failed: {detail}")
         response = r.get("response")
         inner = response.get("body") if isinstance(response, dict) else None
         if not isinstance(inner, dict):
