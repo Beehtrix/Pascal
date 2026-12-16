@@ -1113,3 +1113,28 @@ def test_main_rejects_args_before_starting_server_1857(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "environment" in out.lower() or "usage" in out.lower()
     assert started == []
+
+
+def test_set_env_model_preserves_hardlinked_env_inode(tmp_path):
+    """Regression #1632: os.replace severed a hardlinked .env, so the
+    other link name kept the old REVIEW_MODEL while the save reported
+    success. A hardlinked file must be rewritten in place on the same
+    inode."""
+    import os as _os
+
+    from delivery.server import _set_env_model
+
+    env_path = tmp_path / ".env"
+    link_path = tmp_path / ".env.other"
+    env_path.write_text("REVIEW_MODEL=old\n")
+    _os.link(env_path, link_path)
+    inode_before = env_path.stat().st_ino
+    assert env_path.stat().st_nlink == 2
+
+    _set_env_model(env_path, "m_hard")
+
+    assert env_path.stat().st_ino == inode_before
+    assert link_path.stat().st_ino == inode_before
+    assert env_path.stat().st_nlink == 2
+    assert env_path.read_text() == "REVIEW_MODEL=m_hard\n"
+    assert link_path.read_text() == "REVIEW_MODEL=m_hard\n"

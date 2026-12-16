@@ -202,6 +202,21 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
             out[-1] += last_terminator
         out.append(f"REVIEW_MODEL={model}{last_terminator}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    # #1632: os.replace below severs hardlinks, so another link name to
+    # the same .env inode would silently keep the old REVIEW_MODEL
+    # while this save reported success. A hardlinked file cannot be
+    # swapped atomically without breaking the link, so overwrite the
+    # inode in place (truncate + write + fsync) to preserve the link.
+    try:
+        hardlinked = path.exists() and path.stat().st_nlink > 1
+    except OSError:
+        hardlinked = False
+    if hardlinked:
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(out))
+            fh.flush()
+            os.fsync(fh.fileno())
+        return
     # mkstemp creates 0600; preserve the existing file's mode so other
     # principals that read .env (e.g. the worker) keep working (#76 review).
     existing_mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
