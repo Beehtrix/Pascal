@@ -679,6 +679,52 @@ def test_context_allocation_over_budget_redistributes_from_tiny_context():
     assert sum(caps) == 5000
 
 
+def test_build_payload_files_shapes_each_patch_and_context_once(monkeypatch):
+    """Regression #1955: build_payload_files must compute line caps,
+    line truncation, _compute_caps and context line caps once per
+    payload build, not recompute them for sizing and emission."""
+    from engine import prompt as prompt_mod
+
+    calls = {"compute_caps": 0, "truncate": 0, "cap_line_chars": 0}
+    originals = {
+        "compute_caps": prompt_mod._compute_caps,
+        "truncate": prompt_mod._truncate,
+        "cap_line_chars": prompt_mod._cap_line_chars,
+    }
+
+    def counting(name, fn):
+        def wrapper(*args, **kwargs):
+            calls[name] += 1
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(
+        prompt_mod, "_compute_caps", counting("compute_caps", originals["compute_caps"])
+    )
+    monkeypatch.setattr(
+        prompt_mod, "_truncate", counting("truncate", originals["truncate"])
+    )
+    monkeypatch.setattr(
+        prompt_mod,
+        "_cap_line_chars",
+        counting("cap_line_chars", originals["cap_line_chars"]),
+    )
+
+    files = [
+        {
+            "path": "src/a.py",
+            "patch": "@@ -1 +1 @@\n-old\n+new",
+            "context": "def f():\n    return 'x' * 100",
+        }
+    ]
+    payload = build_payload_files(files)
+    assert payload[0]["path"] == "src/a.py"
+    assert payload[0]["patch"].count("+new") == 1
+    assert payload[0]["source_context"]
+    assert calls == {"compute_caps": 1, "truncate": 1, "cap_line_chars": 2}
+
+
 def test_v15_followup_summary_scoped_to_update_diff():
     """Regression #634: follow-up rounds summarize only the
     incremental diff since the last reviewed head, not the whole
@@ -1036,6 +1082,28 @@ def test_rules_payload_skips_malformed_non_dict_entries():
     good = {"source": "r.md", "text": "be nice"}
     out = _rules_payload(["plain string", 123, None, Boom(), NotADict(), good])
     assert out == [{"source": "r.md", "text": "be nice"}]
+
+
+def test_rules_payload_rejects_non_string_fields():
+    """Regression #1937: the dict branch must not str()-coerce
+    text/source/severity — containers were laundered into prompt text
+    and a huge-int raised the digit-limit ValueError past the prompt
+    boundary. Non-string text/source drop the rule; non-string
+    severity is skipped."""
+    from engine.prompt import _rules_payload
+
+    assert _rules_payload([{"source": "r.md", "text": 123}]) == []
+    assert _rules_payload([{"source": "r.md", "text": 10**5000}]) == []
+    assert _rules_payload([{"source": {"a": 1}, "text": "ok"}]) == []
+    assert _rules_payload([{"source": "r.md", "text": "ok"}]) == [
+        {"source": "r.md", "text": "ok"}
+    ]
+    assert _rules_payload([{"source": "r.md", "text": "ok", "severity": 5}]) == [
+        {"source": "r.md", "text": "ok"}
+    ]
+    assert _rules_payload(
+        [{"source": "r.md", "text": "ok", "severity": 10**5000}]
+    ) == [{"source": "r.md", "text": "ok"}]
 
 
 def test_rules_payload_caps_text_per_entry_and_total():

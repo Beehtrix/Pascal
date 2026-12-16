@@ -699,6 +699,22 @@ def _finite_money_text(text) -> Decimal:
     return amount
 
 
+def _safe_repr(value, limit: int = 120) -> str:
+    """Bounded repr() for validation messages (#1957).
+
+    A huge int exceeds CPython's int_max_str_digits, a deep container
+    raises RecursionError, and a rambling value should not bloat the
+    message; fall back to the type name and cap the rendered text.
+    """
+    try:
+        text = repr(value)
+    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
+        return f"<{type(value).__name__}>"
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
 def _validate_request_fingerprint(value: str) -> str:
     if (
         not isinstance(value, str)
@@ -1638,11 +1654,17 @@ class DeliveryStore:
                     # fail closed on it before any fresh send, so an
                     # explicit retrigger could never re-review the head.
                     # Supersede it the same way — but ONLY on the
-                    # explicit-retry gate above (blocked + explicit
+                    # explicit-retry gate above (blocked/failed + explicit
                     # command), never on webhook redelivery or the
                     # reconciliation sweep, which must not loop a
                     # deterministic refusal into repeat billed sends.
-                    if row[2] == "blocked" and (explicit_retry or allow_draft):
+                    # #1953: dead-lettered (failed) jobs resurrect on any
+                    # new delivery, but their settled-invalid attempt was
+                    # left behind because this gate only matched blocked,
+                    # so explicit retry re-blocked at cached_response.
+                    if row[2] in ("blocked", "failed") and (
+                        explicit_retry or allow_draft
+                    ):
                         settled_rows = conn.execute(
                             "SELECT attempt_id, details_json FROM spend_attempts "
                             "WHERE job_id = ? AND state = 'settled'",
@@ -2054,7 +2076,7 @@ class DeliveryStore:
         """Set an immutable review ceiling and optionally bind it to a shared cap."""
         limit = _money(limit_usd)
         if not isinstance(job_id, str):
-            raise KeyError(f"unknown review job {job_id}")
+            raise KeyError(f"unknown review job {_safe_repr(job_id)}")
         if spend_cap_id is not None and (
             not isinstance(spend_cap_id, str)
             or not spend_cap_id.strip()
@@ -3266,7 +3288,10 @@ class DeliveryStore:
                 rows = conn.execute(
                     "SELECT r.created_at, j.number, j.repo FROM review_results r "
                     "CROSS JOIN review_jobs j ON j.job_id = r.job_id "
-                    "WHERE r.state = 'posted' ORDER BY r.created_at DESC LIMIT ?",
+                    "WHERE r.state = 'posted' "
+                    "AND typeof(r.created_at) IN ('integer', 'real') "
+                    "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                    "ORDER BY r.created_at DESC LIMIT ?",
                     (walk_limit,),
                 )
                 newest: dict[int, float] = {}
@@ -3274,14 +3299,20 @@ class DeliveryStore:
                 scanned = 0
                 for created_at, number, result_repo in rows:
                     scanned += 1
+                    # Corrupt timestamps (TEXT/BLOB/non-finite) cannot
+                    # be compared or negated for the sort (#1969);
+                    # skip them instead of crashing the walk.
+                    timestamp = _json_number(created_at)
+                    if timestamp is None:
+                        continue
                     # Finish the full timestamp cohort before picking ties.
-                    if cutoff is not None and created_at < cutoff:
+                    if cutoff is not None and timestamp < cutoff:
                         window_complete = True
                         break
                     if result_repo == repo and number not in newest:
-                        newest[number] = created_at
+                        newest[number] = timestamp
                         if len(newest) == limit:
-                            cutoff = created_at
+                            cutoff = timestamp
                 else:
                     # At the cap, we may have missed either a PR or a tie.
                     window_complete = scanned < walk_limit
@@ -3292,6 +3323,8 @@ class DeliveryStore:
                 "SELECT j.number FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND r.state = 'posted' "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
                 "GROUP BY j.number ORDER BY MAX(r.created_at) DESC, j.number LIMIT ?",
                 (repo, limit),
             ).fetchall()

@@ -839,6 +839,61 @@ def test_resurrection_supersedes_settled_invalid_attempt(tmp_path):
     )
 
 
+def test_failed_resurrection_supersedes_settled_invalid_attempt(tmp_path):
+    """Regression #1953: a dead-lettered (failed) job with a
+    settled-invalid attempt is resurrected by explicit retry; the
+    supersede gate must cover failed as well as blocked or the
+    resurrected job re-blocks at cached_response before any send."""
+    from engine.budget import ReviewBudget
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    invalid_fp = "b" * 64
+    assert store.reserve_attempt(
+        first.job_id, "attempt-invalid", "0.10", request_fingerprint=invalid_fp
+    )
+    store.settle_attempt(
+        first.job_id,
+        "attempt-invalid",
+        "0.10",
+        details={
+            "request_fingerprint": invalid_fp,
+            "attestation_valid": False,
+            "response_content": "unattested",
+            "actual_cost_usd": "0.10",
+        },
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'failed', attempt_count = 5 WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    explicit = _explicit_resurrect(store)
+    assert explicit.job_id == first.job_id and explicit.created is False
+    conn = sqlite3.connect(store.path)
+    job_state = conn.execute(
+        "SELECT state, attempt_count FROM review_jobs WHERE job_id = ?",
+        (first.job_id,),
+    ).fetchone()
+    conn.close()
+    assert job_state == ("queued", 0)
+
+    attempt = store.spend_attempts(first.job_id)[0]
+    assert attempt["state"] == "settled"
+    assert attempt["actual_usd"] == "0.10"
+    assert attempt["details"]["resurrection_superseded"] is True
+    assert attempt["details"]["superseded_request_fingerprint"] == invalid_fp
+    assert "request_fingerprint" not in attempt["details"]
+    budget = ReviewBudget(
+        ledger=store, job_id=first.job_id, max_completion_tokens=100
+    )
+    assert budget.cached_response() is None
+
+
 def test_blocked_job_with_result_never_resurrects(tmp_path):
     """A blocked job with a stored result stays terminal even on an
     explicit retry: results are immutable and _resume would only
@@ -3292,6 +3347,55 @@ def test_recent_posted_numbers_handles_ties_at_the_window_boundary(tmp_path):
     assert store.recent_posted_numbers("owner/repo", limit=4) == [301, 1, 2, 3]
 
 
+def test_recent_posted_numbers_skips_corrupt_created_at(tmp_path):
+    """Regression #1969: the indexed walk compared and negated raw
+    review_results.created_at values, so one TEXT/BLOB timestamp row
+    raised a raw TypeError out of the store (and disabled reaction
+    feedback polling). Corrupt timestamps must be skipped without
+    poisoning the walk or its sort."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    _seed_posted_numbers(
+        store,
+        [
+            ("owner/repo", 1, 10, "posted"),
+            ("owner/repo", 2, 20, "posted"),
+            ("owner/repo", 3, 30, "posted"),
+        ],
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_results SET created_at = 'not-a-number' "
+            "WHERE job_id = '0'"
+        )
+        conn.commit()
+    assert store.recent_posted_numbers("owner/repo", limit=1) == [3]
+    assert store.recent_posted_numbers("owner/repo", limit=4) == [3, 2]
+
+
+def test_recent_posted_numbers_corrupt_window_does_not_poison_fallback(tmp_path):
+    """Review follow-up #1969: corrupt TEXT timestamps sort above numeric
+    ones, so a window full of them used to consume walk_limit, trigger the
+    GROUP BY fallback, and let those corrupt rows rank above real PRs.
+    Both SQL paths must exclude corrupt timestamps so the window counts
+    only valid rows."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    _seed_posted_numbers(
+        store,
+        [("owner/repo", 1000 + i, i, "posted") for i in range(300)]
+        + [("owner/repo", 1, 400, "posted"), ("owner/repo", 2, 410, "posted")],
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_results SET created_at = 'not-a-number' "
+            "WHERE created_at < 300"
+        )
+        conn.commit()
+    assert store.recent_posted_numbers("owner/repo", limit=1) == [2]
+    assert store.recent_posted_numbers("owner/repo", limit=4) == [2, 1]
+
+
 def test_money_write_validator_bounds_magnitude_1764(tmp_path):
     """Regression #1764: _money (write side) accepted >=1e308, writing
     rows the #1740 read guard then refuses forever — register_spend_cap
@@ -3485,6 +3589,19 @@ def test_set_review_budget_spend_cap_ignores_extra_or_reordered_columns(
     finally:
         conn.close()
     assert row == (job.job_id, "cap-1")
+
+
+def test_set_review_budget_non_str_job_id_raises_key_error(tmp_path):
+    """Regression #1957: huge-int / deep-list job ids must raise the
+    documented KeyError("unknown review job ..."), not digit-limit
+    ValueError or RecursionError from f-string formatting."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    deep = ["x"]
+    for _ in range(3000):
+        deep = [deep]
+    for job_id in (10**5000, deep, ["x"], None):
+        with pytest.raises(KeyError, match="unknown review job"):
+            store.set_review_budget(job_id, "1.00")
 
 
 def test_legacy_review_results_without_unique_regains_marker_uniqueness(tmp_path):

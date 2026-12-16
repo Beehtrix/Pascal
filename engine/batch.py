@@ -157,6 +157,20 @@ def _read_claim(key: str) -> dict | None:
         return None
 
 
+def _describe(value: object) -> str:
+    """A short repr, so a huge int does not put 400 digits in the message.
+
+    Mirrors executor._describe (#1902): repr() raises instead of printing
+    for an int past int_max_str_digits or deeply nested containers, and a
+    refusal message must stay inside the documented BatchError family.
+    """
+    try:
+        text = repr(value)
+    except Exception:
+        return "<unrepresentable value>"
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
 def _fsync_dir(directory: Path) -> None:
     """Best-effort directory fsync so a create/rename is durable (#1002)."""
     try:
@@ -350,8 +364,8 @@ def call(
         # #983: a claim made under a different provider pin/base_url
         # must not be adopted — polling it would bill the wrong route.
         raise BatchError(
-            f"batch claim for {custom_id} belongs to {claim.get('owner')!r}, "
-            f"not {owner!r} — refusing cross-pin adoption; delete "
+            f"batch claim for {custom_id} belongs to {_describe(claim.get('owner'))}, "
+            f"not {_describe(owner)} — refusing cross-pin adoption; delete "
             f"{_claim_path(custom_id)} to reset if intended"
         )
     if claim is not None and not claim.get("batch_id"):
@@ -480,12 +494,15 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
     id) are skipped — never resubmitted. A claim whose answer is already
     cached is dropped. Runs at chat() entry (answers land before the
     member sweep can use them) and via ``python -m engine.batch``.
+
+    Only ``*.json`` claims are scanned: ``_record`` writes its temp file
+    as ``<key>.tmp`` (line 216), which the glob already excludes, so a
+    crashed write leaves an orphan that this sweep deliberately neither
+    adopts nor cleans (#1918/#787).
     """
     filed = []
     LEDGER_DIR.mkdir(parents=True, exist_ok=True)
     for p in sorted(LEDGER_DIR.glob("*.json")):
-        if p.suffix == ".tmp":
-            continue
         try:
             claim = json.loads(p.read_text())
         except (OSError, ValueError):

@@ -3,6 +3,8 @@
 import json
 import time
 
+import pytest
+
 from delivery.store import DeliveryStore
 from scripts import report as report_mod
 
@@ -298,6 +300,15 @@ def test_report_cli_missing_db_is_clean_error(tmp_path, capsys):
     assert "Error opening delivery ledger" in capsys.readouterr().err
 
 
+def test_report_cli_memory_db_is_clean_error(capsys):
+    """Regression #1945: the store rejects :memory: with ValueError;
+    the CLI must print the clean ledger error and exit 1, not traceback."""
+    assert report_mod.main(["--db", ":memory:"]) == 1
+    err = capsys.readouterr().err
+    assert "Error opening delivery ledger" in err
+    assert "Traceback" not in err
+
+
 def test_report_cli_empty_ledger_is_clean_error(tmp_path, capsys):
     """Regression #204: a 0-byte ledger is a clean exit-1 error, not a
     sqlite3.OperationalError traceback."""
@@ -306,6 +317,19 @@ def test_report_cli_empty_ledger_is_clean_error(tmp_path, capsys):
     assert report_mod.main(["--db", str(empty)]) == 1
     err = capsys.readouterr().err
     assert "Error reading delivery ledger" in err
+    assert "Traceback" not in err
+
+
+def test_report_cli_huge_since_days_is_clean_error(tmp_path, capsys):
+    """Regression #1938: a 400-digit --since-days parsed fine but the
+    float multiplication raised a raw OverflowError traceback; it must
+    be rejected with a clean argparse error instead."""
+    db_path = _seed(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        report_mod.main(["--db", str(db_path), "--since-days", "9" * 400])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--since-days" in err
     assert "Traceback" not in err
 
 

@@ -1690,6 +1690,41 @@ def test_parse_findings_v8_no_files_no_join_crash(caplog):
     assert [r for r in caplog.records if r.levelno == logging.DEBUG] == []
 
 
+@pytest.mark.parametrize("parser_name", ["parse_findings_v7", "parse_findings_v8"])
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        {"filename": "a.py", "patch": 123},
+        {"filename": "a.py", "context": ["x"]},
+    ],
+)
+def test_parse_findings_ignores_non_string_patch_and_context(
+    parser_name, bad_entry
+):
+    """Regression #1916: non-string patch/context entries must be
+    skipped when building source blobs, not crash the join after the
+    billed call."""
+    parser = getattr(reviewer, parser_name)
+    finding = {
+        "path": "a.py",
+        "line": 1,
+        "severity": "major",
+        "category": "correctness",
+        "title": "t",
+        "body": "b",
+        "confidence": 0.9,
+        "evidence_quote": "real line",
+    }
+    text = json.dumps([finding])
+    pr = {
+        "files": [
+            bad_entry,
+            {"filename": "b.py", "patch": "real line"},
+        ]
+    }
+    assert parser(text, pr) == [finding]
+
+
 def test_estimate_tokens_lone_surrogate_never_raises_1799():
     """Regression #1799: a lone surrogate in patch/context must not
     crash per-file grouping with UnicodeEncodeError."""
