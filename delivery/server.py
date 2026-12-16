@@ -34,6 +34,14 @@ _MAX_ACTIVE_REQUESTS = 32
 # within this total budget; parse_request cancels it once the
 # headers are in.
 _HEADER_DEADLINE_S = 10.0
+# Total body-read deadline (#1933): the per-recv socket timeout is
+# reset by every byte, so a client dripping one byte every <10s kept
+# one of the _MAX_ACTIVE_REQUESTS slots (and a handler thread) held
+# for days. This watchdog starts right before the body read and is
+# cancelled once it returns; on expiry it shuts down only the read
+# half so the blocked recv unwinds and the handler can still answer
+# the existing structured 400 truncated_body.
+_BODY_DEADLINE_S = 10.0
 
 
 class _DeliveryHTTPServer(ThreadingHTTPServer):
@@ -565,6 +573,33 @@ def create_server(
                 if watchdog is not None:
                     watchdog.cancel()
 
+        def _expire_body_deadline(self) -> None:
+            try:
+                # Only the read half: the response still needs to be
+                # written once the blocked recv returns short/EOF.
+                self.connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass  # peer already gone
+
+        def _read_body(self, length: int) -> bytes | None:
+            """Read ``length`` bytes under a total deadline (#1933).
+
+            Returns None on an OSError (read timeout/reset); a short
+            read is returned as-is. Callers answer both with the
+            structured 400 truncated_body. Cancelling the watchdog in
+            finally keeps timed-out/aborted requests from leaving timer
+            threads behind.
+            """
+            watchdog = threading.Timer(_BODY_DEADLINE_S, self._expire_body_deadline)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                return self.rfile.read(length)
+            except OSError:
+                return None
+            finally:
+                watchdog.cancel()
+
         def _send(self, status: int, value: dict) -> None:
             try:
                 raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
@@ -658,20 +693,12 @@ def create_server(
                 self._send(413, {"status": "body_too_large"})
                 return
             length = int(raw_length)
-            try:
-                body = self.rfile.read(length)
-            except OSError:
-                # Stalled sender: the 10s read timeout raises
-                # TimeoutError (an OSError) instead of returning a
-                # short body. Answer the same structured 400 as the
-                # half-closed case rather than dropping the
-                # connection silently (#453).
-                self._send(400, {"status": "truncated_body"})
-                return
-            if len(body) != length:
-                # Same framing guard as the webhook route (#348): a
-                # mid-body disconnect must not parse as a valid short
-                # body and rewrite .env behind a 200.
+            body = self._read_body(length)
+            # Stalled sender (#453), body-deadline expiry (#1933), and
+            # half-closed framing (#348) all answer the same structured
+            # 400 instead of dropping the connection silently or
+            # parsing a short body and rewriting .env behind a 200.
+            if body is None or len(body) != length:
                 self._send(400, {"status": "truncated_body"})
                 return
             try:
@@ -717,15 +744,11 @@ def create_server(
             if length > MAX_BODY_BYTES:
                 self._send(413, {"status": "body_too_large"})
                 return
-            try:
-                body = self.rfile.read(length)
-            except OSError:
-                # Stalled sender (read timeout fires TimeoutError,
-                # an OSError): same structured 400 as half-closed
-                # truncation, not a silent empty close (#453).
-                self._send(400, {"status": "truncated_body"})
-                return
-            if len(body) != length:
+            body = self._read_body(length)
+            # Stalled sender (#453), body-deadline expiry (#1933), and
+            # half-closed truncation all answer the same structured 400,
+            # not a silent empty close.
+            if body is None or len(body) != length:
                 self._send(400, {"status": "truncated_body"})
                 return
             headers = {
