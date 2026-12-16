@@ -187,7 +187,7 @@ def test_draft_rules_cli_writes_draft_files(tmp_path, capsys):
     files = sorted(out_dir.glob("*.md"))
     assert len(files) == 1
     text = files[0].read_text()
-    assert 'paths: ["src/a.py"]' in text
+    assert 'paths:\n  - "src/a.py"' in text
     assert "severity: major" in text
     assert "Never auto-enabled" in text
     assert str(files[0]) in capsys.readouterr().out
@@ -248,7 +248,17 @@ def test_draft_rules_cli_out_dir_file_is_clean_error(tmp_path, capsys):
     assert "Traceback" not in err
 
 
-@pytest.mark.parametrize("path", ["app/users/[id]/page.tsx", "src/café.py", "a*b?.py"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "app/users/[id]/page.tsx",
+        "src/café.py",
+        "a*b?.py",
+        'a"b.py',
+        "a\\b.py",
+        "a\tb.py",
+    ],
+)
 def test_drafted_rule_applies_to_the_file_it_was_drafted_from(path):
     text = draft_rule_text(
         {
