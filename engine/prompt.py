@@ -430,7 +430,7 @@ def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
     return marker if keep == 0 else "\n".join(lines[:keep]) + "\n" + marker
 
 
-def _cap_line_chars(text: str, source: str = "patch") -> str:
+def _cap_line_chars(text: str) -> str:
     """Truncate over-long lines to MAX_LINE_CHARS chars (#151).
 
     The leading diff marker (+/-/space) is preserved; a marker line

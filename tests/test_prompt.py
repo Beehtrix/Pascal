@@ -1340,6 +1340,20 @@ def test_cap_line_chars_never_exceeds_max_1826():
     assert _cap_line_chars(exactly) == exactly
     payload = build_payload_files([{"path": "a.py", "patch": "+" + "x" * 5000}])
     assert all(len(line) <= MAX_LINE_CHARS for line in payload[0]["patch"].splitlines())
+
+
+def test_cap_line_chars_has_no_dead_source_parameter():
+    """Regression #1942: the unused source parameter implied a per-channel
+    truncation marker that never existed; remove it from the signature."""
+    import pytest
+
+    from engine.prompt import _cap_line_chars
+
+    assert _cap_line_chars("x" * 10) == "x" * 10
+    with pytest.raises(TypeError):
+        _cap_line_chars("x" * 10, "context")
+
+
 def test_builders_tolerate_files_none():
     """Regression #163 (prompt arm): build_messages* with files=None
     must not crash — same [] payload as files=[]."""
