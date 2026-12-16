@@ -116,13 +116,13 @@ class GitLabClient:
             results.extend(result)
             if len(result) < 100:
                 return results
-        # Exactly _MAX_PAGES full pages: one probe page distinguishes
-        # "exactly at the bound" (success) from "exceeds it" (raise).
-        result = fetch(_MAX_PAGES + 1)
-        if len(result) < 100:
-            results.extend(result)
-            return results
-        raise ValueError("GitLab response exceeds the supported page bound")
+        # Exactly _MAX_PAGES full pages: only an EMPTY probe page
+        # confirms "exactly at the bound"; a partial probe page means
+        # >3000 records and must raise instead of overshooting (#1806,
+        # #2039).
+        if fetch(_MAX_PAGES + 1):
+            raise ValueError("GitLab response exceeds the supported page bound")
+        return results
 
     def _get_mr(self, repo: str, number: int) -> dict:
         self._validate_number(number)
