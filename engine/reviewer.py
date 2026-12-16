@@ -442,9 +442,12 @@ def to_comment(d: dict) -> Comment | None:
         # de-indented "    return x" and broke the GitHub
         # suggestion block's suggested line.
         suggestion = suggestion.strip("\n")
-        # Fence injection and runaway suggestions are dropped at the trust
-        # boundary; the payload builder emits them verbatim into the PR body.
-        if len(suggestion) > 500 or "```" in suggestion:
+        # Fence injection is dropped at the trust boundary; the payload
+        # builder emits suggestions verbatim into the PR body. Length is
+        # not capped: v15/v16 ask for a bare replacement of the anchored
+        # line with no bound, and completion-token limits already bound
+        # model output (#1633).
+        if "```" in suggestion:
             suggestion = ""
 
     # Present-but-non-str text fields degrade like ``suggestion``
