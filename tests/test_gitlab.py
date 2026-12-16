@@ -220,6 +220,26 @@ def test_diffs_to_files_withheld_refusal_formats_sanitized_filename():
             )
 
 
+def test_diffs_to_files_u2028_in_header_does_not_mint_hunk():
+    """Regression #1934 (#1882 GitLab twin): split on \\n only. A U+2028
+    inside a path/header line must not split off a fake hunk header."""
+    from engine.gate import changed_right_lines
+    from delivery.gitlab import GitLabClient
+
+    patch = (
+        "diff --git a/x b/x\n"
+        "--- a/x\u2028@@ -90 +90 @@ fake\n"
+        "+++ b/x\n"
+        "@@ -1,2 +1,2 @@\n context\n-x\n+y\n"
+    )
+    files = GitLabClient._diffs_to_files(
+        [{"new_path": "x", "old_path": "x", "diff": patch}]
+    )
+    expected = "@@ -1,2 +1,2 @@\n context\n-x\n+y\n"
+    assert files == [{"filename": "x", "patch": expected}]
+    assert changed_right_lines(expected) == {2}
+
+
 def test_list_pull_files_keeps_combined_diff_hunks():
     """Regression #1473: a combined (diff --cc / @@@) GitLab diff
     must map to its hunks, not an empty patch reviewed as clean.

@@ -261,7 +261,14 @@ class GitLabClient:
                 # "@@ ", dropping the whole change to an empty patch
                 # reviewed as clean (#1473); the gate already reads
                 # @@@ hunks, so carry them through unchanged.
-                lines = patch.splitlines(keepends=True)
+                # Split on \n only (#1934, matching the GitHub twin
+                # #1882): str.splitlines() also breaks on U+2028/U+2029,
+                # VT/FF/NEL, FS/GS/RS, which a path may contain — a
+                # header carrying one would mint a fake hunk header.
+                lines = [
+                    line[:-1] if line.endswith("\r") else line
+                    for line in patch.split("\n")
+                ]
                 first_hunk = next(
                     (
                         i
@@ -270,7 +277,7 @@ class GitLabClient:
                     ),
                     None,
                 )
-                patch = "".join(lines[first_hunk:]) if first_hunk is not None else ""
+                patch = "\n".join(lines[first_hunk:]) if first_hunk is not None else ""
             else:
                 patch = ""
             record = {"filename": filename, "patch": patch}
