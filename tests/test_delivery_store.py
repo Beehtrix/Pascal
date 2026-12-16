@@ -3447,3 +3447,35 @@ def test_enqueue_webhook_deliveries_ignores_extra_or_reordered_columns(tmp_path,
     assert row[1] == "a" * 64
     assert row[2] == job.job_id
     assert isinstance(row[3], float)
+
+
+def test_legacy_review_results_without_unique_regains_marker_uniqueness(tmp_path):
+    """Regression #1635: a pre-UNIQUE review_results table never regained
+    marker uniqueness, so two jobs could save the same marker and both
+    claim the single POST. Init must converge to unique(marker)."""
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE review_results_legacy ("
+        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
+        "marker TEXT NOT NULL, "
+        "result_json TEXT NOT NULL, "
+        "state TEXT NOT NULL CHECK (state IN "
+        "('dry_run', 'ready', 'posting', 'posted', 'blocked')), "
+        "review_id INTEGER, reason TEXT, "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+        "DROP TABLE review_results;"
+        "ALTER TABLE review_results_legacy RENAME TO review_results;"
+    )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    job1 = _enqueue(store, delivery_id="d1", digest="a" * 64, head_sha="a" * 40)
+    job2 = _enqueue(store, delivery_id="d2", digest="b" * 64, head_sha="b" * 40)
+    assert job1.job_id != job2.job_id
+    assert store.save_review_result(job1.job_id, "same-marker", {"comments": []})
+    with pytest.raises(SpendSettlementConflict, match="already belongs"):
+        store.save_review_result(job2.job_id, "same-marker", {"comments": []})
