@@ -21,6 +21,7 @@ import bisect
 import fnmatch
 import re
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import PurePosixPath
 
 from .schema import Comment, is_finite_number
@@ -169,6 +170,7 @@ def filter_added_line_comments(
     for comment in comments:
         if not isinstance(comment, Comment):
             continue
+        reason = None
         path = comment.path
         if not isinstance(path, str) or not path:
             reason = "invalid_path"
@@ -176,17 +178,37 @@ def filter_added_line_comments(
             pure_path = PurePosixPath(path)
             if pure_path.is_absolute() or ".." in pure_path.parts:
                 reason = "invalid_path"
-            elif path not in added_by_path:
-                reason = "file_not_changed"
-            elif (
-                isinstance(comment.line, bool)
-                or not isinstance(comment.line, int)
-                or comment.line not in added_by_path[path]
-            ):
-                reason = "line_not_added"
             else:
-                valid.append(comment)
-                continue
+                # Resolve path identity without discarding significant
+                # whitespace (#1907): exact changed-file key first, then
+                # the stripped form as a fallback for padded model output
+                # (#580). Normalize only when the exact key is absent.
+                resolved = path if path in added_by_path else None
+                if resolved is None:
+                    stripped = path.strip()
+                    if stripped:
+                        pure_stripped = PurePosixPath(stripped)
+                        if (
+                            pure_stripped.is_absolute()
+                            or ".." in pure_stripped.parts
+                        ):
+                            reason = "invalid_path"
+                        elif stripped in added_by_path:
+                            resolved = stripped
+                if reason is None:
+                    if resolved is None:
+                        reason = "file_not_changed"
+                    elif (
+                        isinstance(comment.line, bool)
+                        or not isinstance(comment.line, int)
+                        or comment.line not in added_by_path[resolved]
+                    ):
+                        reason = "line_not_added"
+                    else:
+                        if resolved != path:
+                            comment = replace(comment, path=resolved)
+                        valid.append(comment)
+                        continue
         rejected.append({"title": comment.title, "reason": reason})
     return valid, rejected
 

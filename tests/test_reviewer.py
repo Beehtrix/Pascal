@@ -510,11 +510,11 @@ def test_to_comment_huge_int_text_fields_do_not_raise(field):
     assert c2 is not None and c2.title == "42"
 
 
-def test_to_comment_strips_whitespace_from_path():
-    """Regression #580: path was the one string field not stripped —
-    a whitespace-padded path could never match the gate's filename
-    keys and the finding was silently dropped as file_not_changed;
-    a whitespace-only path passed the emptiness check."""
+def test_to_comment_preserves_path_whitespace_for_gate_resolution():
+    """Regression #580/#1907: to_comment keeps the raw path so a
+    whitespace-bearing changed filename survives; whitespace-only paths
+    still fail the emptiness check, and the gate resolves padded model
+    output via its stripped fallback."""
     from engine.reviewer import to_comment
 
     base = {
@@ -526,7 +526,7 @@ def test_to_comment_strips_whitespace_from_path():
         "confidence": 0.9,
     }
     comment = to_comment({**base, "path": " a.py "})
-    assert comment is not None and comment.path == "a.py"
+    assert comment is not None and comment.path == " a.py "
     assert to_comment({**base, "path": "   "}) is None
 
 
