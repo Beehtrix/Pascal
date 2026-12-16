@@ -130,14 +130,15 @@ def test_no_suggestion_block_when_suggestion_empty():
 
 
 def test_build_inline_comments_drops_fence_bearing_suggestion():
-    """Regression #609: the payload emitter appended suggestions
+    """Regression #609/#1972: the payload emitter appended suggestions
     verbatim inside a ```suggestion block. A suggestion containing
     ``` breaks out of the GitHub suggestion block — the rest posts
     as raw comment text (model-text injection into the PR body) and
     a second unclosed block opens. The emitter is the acknowledged
     trust boundary (to_comment guards its own producer only), so it
-    must enforce the same contract itself: drop fence-bearing or
-    over-500-char suggestions entirely."""
+    must enforce the same contract itself: drop fence-bearing
+    suggestions. Length is not capped (#1633/#1972): the producer
+    keeps long suggestions and the emitter must post them."""
 
     def _c(suggestion):
         return Comment(
@@ -163,8 +164,35 @@ def test_build_inline_comments_drops_fence_bearing_suggestion():
     bodies = [c["body"] for c in valid]
     assert "INJECTED" not in bodies[0] and "attacker" not in bodies[0]
     assert "```suggestion" not in bodies[0]
-    assert "```suggestion" not in bodies[1]
+    assert "```suggestion\n" + "y" * 501 + "\n```" in bodies[1]
     assert "```suggestion\nclean = 1\n```" in bodies[2]
+
+
+def test_to_comment_long_suggestion_posts_through_build_inline_comments():
+    """Regression #1972: #1633 removed the 500-char cap from
+    to_comment, but build_inline_comments kept its own copy and
+    silently dropped the suggestion the producer deliberately kept.
+    A >500-char suggestion must survive producer -> emitter and post
+    as a suggestion block."""
+    from engine.reviewer import to_comment
+
+    long_suggestion = "long = '" + "y" * 600 + "'"
+    c = to_comment(
+        {
+            "path": "a.py",
+            "line": 2,
+            "confidence": 0.9,
+            "title": "Long line",
+            "body": "Replace it.",
+            "suggestion": long_suggestion,
+        }
+    )
+    files = [{"filename": "a.py", "patch": "@@ -1,2 +1,3 @@\n ctx\n+new\n"}]
+    valid, rejected = build_inline_comments([c], files)
+    assert rejected == []
+    assert valid[0]["body"].endswith(
+        "\n\n```suggestion\n" + long_suggestion + "\n```"
+    )
 
 
 def test_build_inline_comments_strips_bracket_from_category():
