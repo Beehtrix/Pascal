@@ -514,3 +514,15 @@ def test_non_bytes_body_is_invalid_body_400(tmp_path):
             400,
             {"status": "invalid_body"},
         )
+
+
+def test_non_ascii_signature_is_rejected_with_401(tmp_path):
+    """Regression #183: non-ASCII signature must fail closed as 401,
+    not raise TypeError from compare_digest (500 + traceback)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    headers, raw = _request(_payload(), delivery="d-nonascii")
+    headers["X-Hub-Signature-256"] = "sha256=é"
+    assert handle_webhook(headers, raw, SECRET, store) == (
+        401,
+        {"status": "invalid_signature"},
+    )
