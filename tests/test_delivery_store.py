@@ -3318,6 +3318,29 @@ def test_recent_posted_numbers_skips_corrupt_created_at(tmp_path):
     assert store.recent_posted_numbers("owner/repo", limit=4) == [3, 2]
 
 
+def test_recent_posted_numbers_corrupt_window_does_not_poison_fallback(tmp_path):
+    """Review follow-up #1969: corrupt TEXT timestamps sort above numeric
+    ones, so a window full of them used to consume walk_limit, trigger the
+    GROUP BY fallback, and let those corrupt rows rank above real PRs.
+    Both SQL paths must exclude corrupt timestamps so the window counts
+    only valid rows."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    _seed_posted_numbers(
+        store,
+        [("owner/repo", 1000 + i, i, "posted") for i in range(300)]
+        + [("owner/repo", 1, 400, "posted"), ("owner/repo", 2, 410, "posted")],
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_results SET created_at = 'not-a-number' "
+            "WHERE created_at < 300"
+        )
+        conn.commit()
+    assert store.recent_posted_numbers("owner/repo", limit=1) == [2]
+    assert store.recent_posted_numbers("owner/repo", limit=4) == [2, 1]
+
+
 def test_money_write_validator_bounds_magnitude_1764(tmp_path):
     """Regression #1764: _money (write side) accepted >=1e308, writing
     rows the #1740 read guard then refuses forever — register_spend_cap

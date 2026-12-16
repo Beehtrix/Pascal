@@ -3265,7 +3265,10 @@ class DeliveryStore:
                 rows = conn.execute(
                     "SELECT r.created_at, j.number, j.repo FROM review_results r "
                     "CROSS JOIN review_jobs j ON j.job_id = r.job_id "
-                    "WHERE r.state = 'posted' ORDER BY r.created_at DESC LIMIT ?",
+                    "WHERE r.state = 'posted' "
+                    "AND typeof(r.created_at) IN ('integer', 'real') "
+                    "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                    "ORDER BY r.created_at DESC LIMIT ?",
                     (walk_limit,),
                 )
                 newest: dict[int, float] = {}
@@ -3297,6 +3300,8 @@ class DeliveryStore:
                 "SELECT j.number FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND r.state = 'posted' "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
                 "GROUP BY j.number ORDER BY MAX(r.created_at) DESC, j.number LIMIT ?",
                 (repo, limit),
             ).fetchall()
