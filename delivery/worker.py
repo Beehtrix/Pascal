@@ -480,7 +480,9 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     # and location).
     first_line = body.split("\n", 1)[0].removesuffix("\r")
     if _TITLE_LINE_RE.match(first_line):
-        body = body.split("\n", 1)[1].lstrip("\n") if "\n" in body else ""
+        body = (
+            body.split("\n", 1)[1].lstrip("\r\n") if "\n" in body else ""
+        )
 
     # #1700: a stored finding can carry a huge-int line (legacy/imported
     # result_json row) whose str() raises ValueError past the int digit

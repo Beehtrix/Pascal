@@ -1907,6 +1907,15 @@ def test_compose_explain_reply_drops_the_posted_title_prefix():
         1,
     )
     assert "line one\r\nline two" in reply and "**[nit" not in reply
+    # CRLF body with a blank line after the title: the separator's
+    # carriage return is stripped too, so the quoted prose starts clean.
+    reply = compose_explain_reply(
+        {"path": "a.py", "line": 1, "body": "**[nit/x] t**\r\n\r\nsee `code`"}, 1, 1
+    )
+    assert reply == (
+        "Finding #1 of 1 at `a.py:1`:\n\nsee `code`\n\n"
+        "— Pascal (push a new commit to re-run the review on the updated head)"
+    )
     reply = compose_explain_reply({"path": "a.py", "line": 1, "body": "plain"}, 1, 1)
     assert "at `a.py:1`:\n\nplain\n\n" in reply
 
