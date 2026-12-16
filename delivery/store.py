@@ -972,15 +972,7 @@ class DeliveryStore:
                     "WHERE type = 'table' AND name = 'review_results'"
                 ).fetchone()
                 rr_sql = rr_row[0] if rr_row and rr_row[0] else ""
-                if rr_sql and "posting" not in rr_sql:
-                    indexes = [
-                        row[0]
-                        for row in conn.execute(
-                            "SELECT sql FROM sqlite_master "
-                            "WHERE type = 'index' AND tbl_name = 'review_results' "
-                            "AND sql IS NOT NULL"
-                        )
-                    ]
+                if rr_sql and ("posting" not in rr_sql or "blocked" not in rr_sql):
                     new_columns = [
                         "job_id",
                         "marker",
@@ -991,6 +983,21 @@ class DeliveryStore:
                         "created_at",
                         "updated_at",
                     ]
+                    indexes = []
+                    for _row in conn.execute(
+                        "SELECT name, sql FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'review_results' "
+                        "AND sql IS NOT NULL"
+                    ):
+                        _cols = [
+                            r[2]
+                            for r in conn.execute(
+                                f"PRAGMA index_info({_row[0]!r})"
+                            )
+                        ]
+                        if any(c not in new_columns for c in _cols):
+                            continue
+                        indexes.append(_row[1])
                     columns = [
                         row[1]
                         for row in conn.execute("PRAGMA table_info(review_results)")
@@ -1027,14 +1034,6 @@ class DeliveryStore:
                 ).fetchone()
                 sa_sql = sa_row[0] if sa_row and sa_row[0] else ""
                 if sa_sql and "breach" not in sa_sql:
-                    indexes = [
-                        row[0]
-                        for row in conn.execute(
-                            "SELECT sql FROM sqlite_master "
-                            "WHERE type = 'index' AND tbl_name = 'spend_attempts' "
-                            "AND sql IS NOT NULL"
-                        )
-                    ]
                     new_columns = [
                         "job_id",
                         "attempt_id",
@@ -1045,6 +1044,21 @@ class DeliveryStore:
                         "created_at",
                         "settled_at",
                     ]
+                    indexes = []
+                    for _row in conn.execute(
+                        "SELECT name, sql FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'spend_attempts' "
+                        "AND sql IS NOT NULL"
+                    ):
+                        _cols = [
+                            r[2]
+                            for r in conn.execute(
+                                f"PRAGMA index_info({_row[0]!r})"
+                            )
+                        ]
+                        if any(c not in new_columns for c in _cols):
+                            continue
+                        indexes.append(_row[1])
                     columns = [
                         row[1]
                         for row in conn.execute("PRAGMA table_info(spend_attempts)")

@@ -3610,3 +3610,49 @@ def test_legacy_narrow_spend_attempts_check_converges(tmp_path):
     with pytest.raises(BudgetExceeded):
         store.settle_attempt(job.job_id, "attempt-1", "0.60", details=details)
     assert store.spend_state(job.job_id)["blocked"] is True
+
+
+def test_legacy_review_results_with_posting_but_no_blocked_converges(tmp_path):
+    """Regression #1637 (review finding): a legacy CHECK that already
+    contains 'posting' but lacks 'blocked' must also be rebuilt, or
+    block_review_result still raises raw IntegrityError."""
+    path = tmp_path / "delivery.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE review_results ("
+            "job_id TEXT PRIMARY KEY, marker TEXT NOT NULL UNIQUE, "
+            "result_json TEXT NOT NULL, "
+            "state TEXT NOT NULL CHECK (state IN "
+            "('dry_run', 'ready', 'posting', 'posted')), "
+            "review_id INTEGER, reason TEXT, "
+            "created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+        )
+        conn.commit()
+
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    assert store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    assert store.block_review_result(job.job_id, "marker-1", "blocked") is True
+
+
+def test_legacy_review_results_index_on_dropped_extra_column_does_not_wedge(tmp_path):
+    """Regression #1637 (review finding): column-intersect drops an extra
+    legacy column, so replaying an old index over that column raised
+    OperationalError and rolled back the rebuild on every init."""
+    path = tmp_path / "delivery.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE review_results ("
+            "job_id TEXT PRIMARY KEY, marker TEXT NOT NULL UNIQUE, "
+            "result_json TEXT NOT NULL, "
+            "state TEXT NOT NULL CHECK (state IN ('dry_run', 'ready', 'posted')), "
+            "extra_col TEXT, review_id INTEGER, reason TEXT, "
+            "created_at REAL NOT NULL, updated_at REAL NOT NULL)"
+        )
+        conn.execute("CREATE INDEX idx_rr_extra ON review_results(extra_col)")
+        conn.commit()
+
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    assert store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    assert store.begin_review_post(job.job_id, "marker-1") is True
