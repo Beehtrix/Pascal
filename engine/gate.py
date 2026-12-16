@@ -217,6 +217,17 @@ def passes_gate(
     allow_nits: bool,
     category_thresholds: dict[str, float] | None = None,
 ) -> bool:
+    # Validate operator-supplied thresholds at the gate boundary (#1927),
+    # mirroring apply_gate's max_comments and filter_expert_agreement's
+    # min_experts guards. A non-number previously crashed raw TypeError,
+    # and NaN made every comparison False (silent fail-open).
+    if not is_finite_number(min_confidence):
+        raise ValueError("min_confidence must be a finite number")
+    if category_thresholds is not None:
+        if not isinstance(category_thresholds, dict):
+            raise ValueError("category_thresholds must be a dict or None")
+        if not all(is_finite_number(value) for value in category_thresholds.values()):
+            raise ValueError("category_thresholds values must be finite numbers")
     if not is_well_formed(comment) or comment.confidence < min_confidence:
         return False
     # Per-category confidence thresholds (e.g., style/formatting can
