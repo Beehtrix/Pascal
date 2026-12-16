@@ -528,18 +528,25 @@ class GitHubApp:
         """Fetch every changed file, failing rather than silently truncating.
 
         Probes page 31 after 30 full pages so exactly 3000 files succeeds
-        (#1966), like GitLab's _paged_dicts / list_open_pull_requests.
+        (#1966), like list_open_pull_requests: only an EMPTY probe page
+        confirms "exactly at the bound"; a partial probe page means
+        >3000 files and raises instead of overshooting (#1806, #2039).
         """
         self._validate_pr_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/files"
-        files = []
-        for page in range(1, 32):
+
+        def fetch(page: int) -> list[dict]:
             query = urlencode({"per_page": 100, "page": page})
             result = self._api_json("GET", f"{base}?{query}", installation_id)
             if not isinstance(result, list) or any(
                 not isinstance(f, dict) for f in result
             ):
                 raise ValueError("GitHub returned invalid pull-request files")
+            return result
+
+        files = []
+        for page in range(1, _MAX_PAGES + 1):
+            result = fetch(page)
             # #968: GitHub omits patch (None/missing/empty) not only
             # for binary files but past its per-response diff-size
             # limit, while leaving accurate additions/deletions.
@@ -574,7 +581,14 @@ class GitHubApp:
             if len(result) < 100:
                 break
         else:
-            raise ValueError("pull request exceeds the supported 3000-file page bound")
+            # Exactly _MAX_PAGES full pages: only an EMPTY probe page
+            # confirms "exactly at the bound"; a partial probe page
+            # means >3000 files and must raise instead of overshooting
+            # (#1806).
+            if fetch(_MAX_PAGES + 1):
+                raise ValueError(
+                    "pull request exceeds the supported 3000-file page bound"
+                )
         # #1840: a withheld patch (above) is usually just GitHub's
         # per-response diff-size limit, not an unreviewable file —
         # the diff media type still serves the full patch. Fill
@@ -844,18 +858,25 @@ class GitHubApp:
         """List all reviews for idempotent recovery after an uncertain POST.
 
         Probes page 31 after 30 full pages so exactly 3000 reviews
-        succeeds (#1966), like GitLab's _paged_dicts.
+        succeeds (#1966): only an EMPTY probe page confirms "exactly at
+        the bound"; a partial probe page means >3000 reviews and raises
+        instead of overshooting (#1806, #2039).
         """
         self._validate_pr_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/reviews"
-        reviews = []
-        for page in range(1, 32):
+
+        def fetch(page: int) -> list[dict]:
             query = urlencode({"per_page": 100, "page": page})
             result = self._api_json("GET", f"{base}?{query}", installation_id)
             if not isinstance(result, list) or any(
                 not isinstance(r, dict) for r in result
             ):
                 raise ValueError("GitHub returned invalid pull-request reviews")
+            return result
+
+        reviews = []
+        for page in range(1, _MAX_PAGES + 1):
+            result = fetch(page)
             # Normalize body to str (#700, mirroring the GitLab
             # adapter): the worker's marker scan requires the
             # {id, body:str} platform contract on every record.
@@ -868,7 +889,14 @@ class GitHubApp:
             )
             if len(result) < 100:
                 return reviews
-        raise ValueError("pull request exceeds the supported 3000-review page bound")
+        # Exactly _MAX_PAGES full pages: only an EMPTY probe page
+        # confirms "exactly at the bound"; a partial probe page means
+        # >3000 reviews and must raise instead of overshooting (#1806).
+        if fetch(_MAX_PAGES + 1):
+            raise ValueError(
+                "pull request exceeds the supported 3000-review page bound"
+            )
+        return reviews
 
     def create_review(
         self,
@@ -1017,19 +1045,26 @@ class GitHubApp:
 
         Used to poll 👍/👎 counts on Pascal's posted findings into the
         feedback store (GitHub sends no reaction webhooks). Probes page
-        31 after 30 full pages so exactly 3000 comments succeeds (#1966),
-        like GitLab's _paged_dicts.
+        31 after 30 full pages so exactly 3000 comments succeeds (#1966):
+        only an EMPTY probe page confirms "exactly at the bound"; a
+        partial probe page means >3000 comments and raises instead of
+        overshooting (#1806, #2039).
         """
         self._validate_pr_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/comments"
-        comments = []
-        for page in range(1, 32):
+
+        def fetch(page: int) -> list[dict]:
             query = urlencode({"per_page": 100, "page": page})
             result = self._api_json("GET", f"{base}?{query}", installation_id)
             if not isinstance(result, list) or any(
                 not isinstance(c, dict) for c in result
             ):
                 raise ValueError("GitHub returned invalid review comments")
+            return result
+
+        comments = []
+        for page in range(1, _MAX_PAGES + 1):
+            result = fetch(page)
             # Normalize body to str (#805, the #700 list_reviews
             # twin): the reaction-feedback poll keys on
             # (path, line, body), so a raw non-string body (a list
@@ -1043,4 +1078,11 @@ class GitHubApp:
             )
             if len(result) < 100:
                 return comments
-        raise ValueError("pull request exceeds the supported 3000-comment page bound")
+        # Exactly _MAX_PAGES full pages: only an EMPTY probe page
+        # confirms "exactly at the bound"; a partial probe page means
+        # >3000 comments and must raise instead of overshooting (#1806).
+        if fetch(_MAX_PAGES + 1):
+            raise ValueError(
+                "pull request exceeds the supported 3000-comment page bound"
+            )
+        return comments

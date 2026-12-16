@@ -116,7 +116,9 @@ def test_both_clients_satisfy_delivery_protocol(tmp_path):
 
 
 def test_paged_dicts_exactly_at_page_bound_succeeds():
-    """Regression #23 review: exactly _MAX_PAGES*100 items is not overflow."""
+    """Regression #23 review/#1966/#2039: exactly _MAX_PAGES*100 items is
+    not overflow; only an EMPTY probe page succeeds at exactly 3000, and
+    partial probe pages (3001-3099) raise instead of overshooting."""
     from urllib.parse import parse_qs, urlsplit
 
     def responder(total):
@@ -130,7 +132,12 @@ def test_paged_dicts_exactly_at_page_bound_succeeds():
 
         return respond
 
-    for total, should_raise in ((3000, False), (3100, True)):
+    for total, should_raise in (
+        (3000, False),
+        (3050, True),
+        (3099, True),
+        (3100, True),
+    ):
         client = _client([("/diffs", responder(total))])
         if should_raise:
             try:
