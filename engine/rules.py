@@ -350,6 +350,9 @@ def parse_rule_file(source: str, text: str) -> Rule:
     """
     paths: tuple[str, ...] = ()
     severity: str | None = None
+    # A UTF-8 BOM before the opening --- must not defeat frontmatter
+    # detection (str.strip does not remove U+FEFF) (#229).
+    text = text.removeprefix("\ufeff")
     body = text
     # Split on "\n" only (never splitlines(), which also breaks on
     # VT/FF/FS/NEL/U+2028/U+2029 and would silently rewrite those bytes
