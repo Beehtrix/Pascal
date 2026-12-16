@@ -772,7 +772,19 @@ class DeliveryWorker:
             or not _SHA_RE.fullmatch(head["sha"])
         ):
             return False
-        delivery_id = f"reconcile:{repo}#{number}:{head['sha']}:{PROMPT_VERSION}"
+        # Keep the legacy identity whenever it fits the store's 128-char
+        # delivery-id cap so pre-deploy reconcile rows still dedupe at the
+        # delivery row (#1786 review); only long repo names that could
+        # never have produced a legacy row (enqueue raised on validation)
+        # fall back to a digest of the same identity.
+        legacy_id = f"reconcile:{repo}#{number}:{head['sha']}:{PROMPT_VERSION}"
+        if len(legacy_id) <= 128:
+            delivery_id = legacy_id
+        else:
+            seed = f"{repo}#{number}:{head['sha']}:{PROMPT_VERSION}"
+            delivery_id = (
+                f"reconcile:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
+            )
         try:
             result = self.store.enqueue_review(
                 delivery_id=delivery_id,
