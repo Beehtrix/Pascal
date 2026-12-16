@@ -1240,3 +1240,41 @@ def test_list_open_pull_requests_maps_opened_mrs():
     assert pulls[0]["draft"] is False and pulls[0]["head"]["sha"] == "a" * 40
     assert pulls[1]["draft"] is True
     assert "state=opened" in client._opener.requests[0].full_url
+
+
+def test_create_review_uses_real_old_path_for_renamed_file():
+    """Regression #214: discussion positions for a renamed file must
+    carry old_path=old.py, new_path=new.py (GitLab requires the real
+    before/after paths)."""
+    seen = []
+
+    def discussion(request):
+        seen.append(json.loads(request.data))
+        return {"id": "disc-1"}
+
+    def note(request):
+        return {"id": 5}
+
+    mr = {
+        **MR,
+        "changes": [
+            {"old_path": "old.py", "new_path": "new.py", "diff": "@@ -1 +1 @@\n-a\n+b"},
+            {"old_path": "same.py", "new_path": "same.py", "diff": "@@ -1 +1 @@\n-a\n+b"},
+        ],
+    }
+    client = _client([
+        ("merge_requests/7/discussions", discussion),
+        ("merge_requests/7/notes", note),
+        ("merge_requests/7", mr),
+    ])
+    client.create_review(
+        "g/p", 7, 1, commit_id="a" * 40, body="summary",
+        comments=[
+            {"path": "new.py", "line": 1, "body": "renamed", "side": "RIGHT"},
+            {"path": "same.py", "line": 1, "body": "unchanged", "side": "RIGHT"},
+        ],
+    )
+    assert seen[0]["position"]["old_path"] == "old.py"
+    assert seen[0]["position"]["new_path"] == "new.py"
+    assert seen[1]["position"]["old_path"] == "same.py"
+    assert seen[1]["position"]["new_path"] == "same.py"

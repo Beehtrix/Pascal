@@ -470,7 +470,22 @@ class GitLabClient:
         # anything, so a malformed payload fails clean with no partials.
         positions: list[dict] = []
         if comments:
-            diff_refs = self._get_mr(repo, number).get("diff_refs")
+            mr = self._get_mr(repo, number)
+            diff_refs = mr.get("diff_refs")
+            old_paths: dict[str, str] = {}
+            changes = mr.get("changes")
+            if isinstance(changes, list):
+                for change in changes:
+                    if not isinstance(change, dict):
+                        continue
+                    old_p = change.get("old_path")
+                    new_p = change.get("new_path")
+                    if (
+                        isinstance(old_p, str) and old_p
+                        and isinstance(new_p, str) and new_p
+                        and old_p != new_p
+                    ):
+                        old_paths[new_p] = old_p
             # The refs must describe the reviewed commit (#351): if the
             # MR advanced between the worker head-check and this fetch,
             # base/start would come from the new version while head_sha
@@ -519,7 +534,7 @@ class GitLabClient:
                     "base_sha": base_sha,
                     "head_sha": commit_id,
                     "start_sha": start_sha,
-                    "old_path": path,
+                    "old_path": old_paths.get(path, path),
                     "new_path": path,
                 }
                 # Deleted-line (LEFT) anchors reference the old version.
