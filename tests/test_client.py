@@ -641,7 +641,10 @@ def test_group_rank_failure_degrades_to_first_model(tmp_path, monkeypatch):
     seen = {}
     _install_fake_openai(monkeypatch, seen)
 
+    rank_calls = []
+
     def broken_rank(*a, **kw):
+        rank_calls.append((a, kw))
         raise RuntimeError("catalog hiccup")
 
     monkeypatch.setattr(client_mod.providers, "select_target", broken_rank)
@@ -652,6 +655,7 @@ def test_group_rank_failure_degrades_to_first_model(tmp_path, monkeypatch):
         "v1",
     )
 
+    assert rank_calls  # ranking hook actually ran (not skipped)
     assert seen["model"] == "first-model"
     assert "provider" not in seen.get("extra_body", {})
 
