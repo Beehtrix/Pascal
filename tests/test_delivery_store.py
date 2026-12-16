@@ -4509,3 +4509,51 @@ def test_recent_jobs_projects_comment_line_to_safe_int(tmp_path, raw_line, expec
     assert comment["body"] == "finding"
     assert comment["line"] == expected
     json.dumps(rows, allow_nan=False)
+
+
+def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_path):
+    """Regression #1810: known_repos promises distinct (repo,
+    installation_id) pairs, most-recently-active first. Pin both: a pair
+    present in review_jobs and pascal_commands appears once with its
+    newest timestamp, and ORDER BY newest activity drives the order."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    for repo, installation_id in (
+        ("old/repo", 1),
+        ("new/repo", 2),
+        ("both/repo", 4),
+    ):
+        _enqueue(
+            store,
+            delivery_id=f"d-{installation_id}",
+            repo=repo,
+            installation_id=installation_id,
+        )
+    store.record_command(
+        repo="cmd/repo", number=1, installation_id=3, command="review"
+    )
+    store.record_command(
+        repo="both/repo", number=1, installation_id=4, command="explain"
+    )
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "UPDATE review_jobs SET updated_at = CASE repo "
+            "WHEN 'old/repo' THEN 100 "
+            "WHEN 'new/repo' THEN 300 "
+            "WHEN 'both/repo' THEN 150 END"
+        )
+        conn.execute(
+            "UPDATE pascal_commands SET created_at = CASE repo "
+            "WHEN 'cmd/repo' THEN 200 ELSE 400 END"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert store.known_repos() == [
+        ("both/repo", 4),
+        ("new/repo", 2),
+        ("cmd/repo", 3),
+        ("old/repo", 1),
+    ]
