@@ -5451,6 +5451,17 @@ def test_main_explicit_argv_once_flag_reaches_loop(monkeypatch, tmp_path):
     assert seen == {"once": True, "poll_seconds": 7.0}
 
 
+def test_changed_symbols_splits_patch_on_lf_only():
+    """#1901: a U+2028 inside an added def line must not split it into
+    phantom lines that drop the symbol."""
+    from delivery.worker import _changed_symbols
+
+    assert _changed_symbols([{"patch": "+def\u2028foo():\n"}]) == ["foo"]
+    assert _changed_symbols(
+        [{"patch": "+def foo():\r\n+class Bar:\r\n"}]
+    ) == ["foo", "Bar"]
+
+
 def test_changed_symbols_skips_overlong_identifiers():
     """#1834: an over-long added def/class identifier is skipped at
     extraction (useless as a code-search query, amplifies outbound
