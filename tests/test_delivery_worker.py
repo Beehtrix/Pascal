@@ -5598,6 +5598,52 @@ def test_reconcile_enqueue_cap_stops_listing_remaining_repos(tmp_path):
     assert worker._last_reconcile_at is not None
 
 
+def test_reconcile_skips_delisted_installation(tmp_path, monkeypatch):
+    """Regression #1783: PASCAL_ALLOWED_INSTALLATIONS must filter the
+    reconcile sweep too — a de-listed installation's known repos must
+    not be listed or enqueued (the webhook path already refuses them)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.enqueue_review(
+        delivery_id="seed-allowed",
+        payload_sha256="a" * 64,
+        repo="owner/allowed",
+        number=1,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    store.enqueue_review(
+        delivery_id="seed-delisted",
+        payload_sha256="b" * 64,
+        repo="owner/delisted",
+        number=2,
+        head_sha="b" * 40,
+        installation_id=9,
+        prompt_version=PROMPT_VERSION,
+    )
+    monkeypatch.setenv("PASCAL_ALLOWED_INSTALLATIONS", "3")
+    github = _ListFakeGitHub({
+        "owner/allowed": [_open_pull(99, "c" * 40)],
+        "owner/delisted": [_open_pull(100, "d" * 40)],
+    })
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert github.list_calls == [("owner/allowed", 3)]
+    # Only the allowed repo's open head was enqueued (the two seeded plus 99).
+    claims = []
+    while (claim := store.claim_next(worker_id="c", now=t0)) is not None:
+        claims.append((claim.repo, claim.number))
+    assert ("owner/allowed", 99) in claims
+    assert all(repo != "owner/delisted" or number == 2 for repo, number in claims)
+
+
 def test_reconcile_known_repos_failure_schedules_bounded_retry(tmp_path, monkeypatch):
     """Pascal on #1774: a failing known_repos read gets the same bounded
     60s retry mark as a failing repo list, so a sick store is not
