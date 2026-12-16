@@ -3889,3 +3889,75 @@ def test_legacy_worker_heartbeats_missing_last_seen_converges(tmp_path):
     assert liveness["worker_last_seen_at"] == 0.0
     store.record_worker_heartbeat("worker-1", now=1000.0)
     assert store.worker_liveness(now=1000.0)["worker_alive"] is True
+
+
+@pytest.mark.parametrize("column", ["job_id", "repo", "head_sha", "prompt_version", "pass_mode"])
+def test_recent_jobs_coerces_blob_text_columns(tmp_path, column):
+    """Regression #1643: BLOB values in text columns reached json.dumps
+    and dropped /api/history; recent_jobs must decode them losslessly
+    (UTF-8 replace)."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            f"UPDATE review_jobs SET {column} = ? WHERE job_id = ?",
+            (sqlite3.Binary(b"\xffbin"), job.job_id),
+        )
+        conn.commit()
+
+    rows = store.recent_jobs(limit=1)
+    assert len(rows) == 1
+    assert isinstance(rows[0][column], str)
+    assert "\ufffd" in rows[0][column]
+    json.dumps(rows, allow_nan=False)
+
+
+@pytest.mark.parametrize("column", ["job_id", "repo", "head_sha", "prompt_version", "pass_mode"])
+def test_recent_jobs_coerces_invalid_utf8_text_columns(tmp_path, column):
+    """Regression #1643: invalid-UTF-8 TEXT raised OperationalError at
+    fetchall and dropped the connection; recent_jobs must decode-replace."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            f"UPDATE review_jobs SET {column} = CAST(x'fffe' AS TEXT) "
+            "WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.commit()
+
+    rows = store.recent_jobs(limit=1)
+    assert len(rows) == 1
+    assert isinstance(rows[0][column], str)
+    assert "\ufffd" in rows[0][column]
+    json.dumps(rows, allow_nan=False)
+
+
+@pytest.mark.parametrize("expr", ["?", "CAST(x'fffe' AS TEXT)"])
+def test_recent_jobs_survives_blob_or_bad_utf8_result_json(tmp_path, expr):
+    """Regression #1643: BLOB / invalid-UTF-8 result_json must not crash
+    history; it parses tolerantly as an empty result."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    with sqlite3.connect(path) as conn:
+        if expr == "?":
+            conn.execute(
+                "UPDATE review_results SET result_json = ? WHERE job_id = ?",
+                (sqlite3.Binary(b"\xff\x00not-json"), job.job_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE review_results SET result_json = CAST(x'fffe' AS TEXT) "
+                "WHERE job_id = ?",
+                (job.job_id,),
+            )
+        conn.commit()
+
+    rows = store.recent_jobs(limit=1)
+    assert len(rows) == 1
+    assert rows[0]["comments"] == []
+    json.dumps(rows, allow_nan=False)

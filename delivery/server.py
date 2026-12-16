@@ -566,7 +566,14 @@ def create_server(
                     watchdog.cancel()
 
         def _send(self, status: int, value: dict) -> None:
-            raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
+            try:
+                raw = json.dumps(value, separators=(",", ":")).encode("utf-8")
+            except (TypeError, ValueError, RecursionError):
+                # #1643 backstop: an unserializable value must not
+                # drop the connection with no HTTP response.
+                logger.exception("response serialization failed")
+                status = 500
+                raw = b'{"status":"handler_error"}'
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")

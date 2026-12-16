@@ -1138,3 +1138,59 @@ def test_set_env_model_preserves_hardlinked_env_inode(tmp_path):
     assert env_path.stat().st_nlink == 2
     assert env_path.read_text() == "REVIEW_MODEL=m_hard\n"
     assert link_path.read_text() == "REVIEW_MODEL=m_hard\n"
+
+
+def test_history_endpoint_survives_blob_and_invalid_utf8_rows(tmp_path):
+    """Regression #1643: /api/history dropped the connection with no
+    HTTP response when a row carried BLOB or invalid-UTF-8 text values."""
+    import sqlite3
+
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = store.enqueue_review(
+        delivery_id="d1",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v15",
+    )
+    store.save_review_result(job.job_id, "marker-1", {"comments": []})
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET repo = ?, head_sha = CAST(x'fffe' AS TEXT), "
+            "prompt_version = ? WHERE job_id = ?",
+            (sqlite3.Binary(b"\xffbin"), sqlite3.Binary(b"v\xff"), job.job_id),
+        )
+        conn.execute(
+            "UPDATE review_results SET result_json = ? WHERE job_id = ?",
+            (sqlite3.Binary(b"\xffnot-json"), job.job_id),
+        )
+        conn.commit()
+
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+        response, body = _get(server, "/api/history", SECRET)
+        assert response.status == 200
+        payload = json.loads(body)
+        assert len(payload["jobs"]) == 1
+        assert isinstance(payload["jobs"][0]["repo"], str)
+        assert isinstance(payload["jobs"][0]["head_sha"], str)
+    finally:
+        server.server_close()
+
+
+def test_history_unserializable_response_returns_structured_500(tmp_path, monkeypatch):
+    """Regression #1643 backstop: json.dumps used to run outside _send's
+    try, dropping the connection. An unserializable handler value must
+    still produce a structured 500 response."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+        monkeypatch.setattr(store, "recent_jobs", lambda **kw: [{"bad": object()}])
+        response, body = _get(server, "/api/history", SECRET)
+        assert response.status == 500
+        assert json.loads(body) == {"status": "handler_error"}
+    finally:
+        server.server_close()
