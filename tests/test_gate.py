@@ -264,6 +264,26 @@ def test_expert_agreement_requires_distinct_experts():
     assert filter_expert_agreement([a, b], min_experts=2) == []
 
 
+def test_expert_agreement_treats_non_string_expert_origin_as_unattributed():
+    """#1890: unhashable or mixed-type expert_origin must not raise
+    TypeError from hashing/sorting; it is treated as unattributed."""
+    for bad in (["x"], {"a": 1}, 1, 2.5, True):
+        a = _c(line=10, title="same", expert_origin=bad)
+        b = _c(line=10, title="same", expert_origin=bad)
+        out = filter_expert_agreement([a, b], min_experts=2)
+        assert len(out) == 1  # unattributed fallback keeps one, dedupe collapses
+    # Mixed-type same-path sort: int 1 is unattributed, str expert is lone.
+    mixed = _c(line=1, title="t1", expert_origin=1)
+    lone = _c(line=2, title="t2", expert_origin="sec")
+    assert filter_expert_agreement([mixed, lone], min_experts=2) == [mixed]
+    # Control: two distinct str experts still agree and survive.
+    good_a = _c(line=10, title="bug", expert_origin="correctness")
+    good_b = _c(line=11, title="bug", expert_origin="security")
+    assert {c.expert_origin for c in filter_expert_agreement([good_a, good_b], 2)} == {
+        "correctness"
+    }
+
+
 def test_expert_agreement_distant_lines_different_titles_disagree():
     from engine.gate import filter_expert_agreement
 
