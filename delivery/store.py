@@ -495,6 +495,55 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE pascal_commands ADD COLUMN processed_at REAL")
 
 
+def _dedupe_review_result_markers(conn: sqlite3.Connection) -> None:
+    """Give legacy duplicate review_results markers unique values (#1977).
+
+    Restoring uq_review_results_marker on a legacy table holding two
+    rows with the same marker raised a raw IntegrityError inside init,
+    so the store could no longer boot. Prefer keeping an already-posted
+    row per marker so a newer in-flight duplicate cannot post the same
+    review again; otherwise keep the newest row (highest updated_at,
+    rowid tie-break). Rewrite other duplicates to a deterministic
+    unique marker derived from the original and their job_id; block
+    remaining in-flight (ready/posting) duplicates so they cannot
+    double-post.
+    """
+    rows = conn.execute(
+        "SELECT job_id, marker, state FROM review_results "
+        "WHERE marker IN (SELECT marker FROM review_results "
+        "GROUP BY marker HAVING COUNT(*) > 1) "
+        "ORDER BY marker, CASE WHEN state = 'posted' THEN 0 ELSE 1 END, "
+        "updated_at DESC, rowid DESC"
+    ).fetchall()
+    if not rows:
+        return
+    taken = {row[0] for row in conn.execute("SELECT marker FROM review_results")}
+    kept = set()
+    for job_id, marker, state in rows:
+        if marker not in kept:
+            kept.add(marker)
+            continue
+        suffix = f"#legacy-duplicate:{job_id}"
+        base = marker[: max(0, 256 - len(suffix))]
+        candidate = base + suffix
+        counter = 1
+        while candidate in taken:
+            candidate = f"{base}#{counter}{suffix}"[:256]
+            counter += 1
+        taken.add(candidate)
+        if state in {"ready", "posting"}:
+            conn.execute(
+                "UPDATE review_results SET marker = ?, state = 'blocked', "
+                "reason = 'duplicate legacy review marker' WHERE job_id = ?",
+                (candidate, job_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE review_results SET marker = ? WHERE job_id = ?",
+                (candidate, job_id),
+            )
+
+
 def _dedupe_pascal_command_sources(conn: sqlite3.Connection) -> None:
     """Drop duplicate pascal_commands source rows before the unique index
     is created (#1638).
@@ -868,8 +917,9 @@ class DeliveryStore:
                 # unique(marker) constraint structurally (index_list/
                 # index_info, like #971) and restore it as an explicit
                 # unique index — semantically what fresh UNIQUE declares.
-                # Pre-existing duplicate markers then surface here as an
-                # IntegrityError instead of silently double-posting.
+                # Legacy duplicate markers are deduped first (#1977) so a
+                # pre-existing duplicate cannot wedge init with a raw
+                # IntegrityError.
                 marker_unique = False
                 for _idx in conn.execute("PRAGMA index_list(review_results)"):
                     # (seq, name, unique, origin, partial)
@@ -882,6 +932,7 @@ class DeliveryStore:
                         marker_unique = True
                         break
                 if not marker_unique:
+                    _dedupe_review_result_markers(conn)
                     conn.execute(
                         "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_results_marker "
                         "ON review_results(marker)"
