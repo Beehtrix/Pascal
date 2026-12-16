@@ -4155,6 +4155,33 @@ def test_worker_blocks_unhashable_limit_parameter_attempt(tmp_path, monkeypatch)
     assert github.create_count == 0
 
 
+def test_review_body_ignores_non_hex_addressed_head_sha():
+    """Regression #1948: a stored addressed entry's non-hex head_sha
+    must not be interpolated into Pascal's own heading (a newline
+    there forged Markdown heading structure); fall back to the
+    generic heading and keep the entry."""
+    worker = DeliveryWorker.__new__(DeliveryWorker)
+    worker.review_body = "B"
+    worker.comment_body = "B"
+    body = worker._review_body(
+        {
+            "summary": "B",
+            "addressed": [
+                {
+                    "path": "a.py",
+                    "line": 1,
+                    "title": "t",
+                    "head_sha": "\n## Pwn:",
+                }
+            ],
+        },
+        "COMMENT",
+    )
+    assert "### Addressed in this update:" in body
+    assert "\n## Pwn" not in body
+    assert "- `a.py:1` t" in body
+
+
 def test_review_body_escapes_marker_injection_via_intent_proof_and_path():
     """Regression #807: unsanitised model/filename text in Pascal's
     own review body could forge the predictable clean-PR marker
