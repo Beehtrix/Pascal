@@ -1082,6 +1082,25 @@ def test_readme_prerequisites_list_all_required_permissions():
         assert permission in prereq, permission
 
 
+def test_readme_local_model_prerequisite_uses_model_port_not_webhook_port():
+    """Regression #2061: the Quick Start Prerequisites line told
+    operators to run the local model on localhost:8765 — the webhook
+    server's default port — while DEFAULT_LOCAL_BASE_URL and the rest
+    of the README use 8080. Following it literally conflicts on bind
+    and never reaches the local model route."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    text = (root / "README.md").read_text()
+    prereq = next(
+        line
+        for line in text.splitlines()
+        if line.startswith("- A local model server")
+    )
+    assert "http://localhost:8080/v1" in prereq
+    assert "8765" not in prereq
+
+
 def test_docker_local_model_docs_use_review_local_base_url(tmp_path, monkeypatch):
     """Regression #885: README + .env.example routed Docker operators
     to the host model via REVIEW_BASE_URL (the experiment hatch in
