@@ -900,8 +900,13 @@ def test_reconcile_replay_prior_hit_with_unmatched_job_still_enqueues(tmp_path):
     rows = conn.execute(
         "SELECT job_id FROM review_jobs WHERE state = 'queued'"
     ).fetchall()
+    delivery_job = conn.execute(
+        "SELECT job_id FROM webhook_deliveries WHERE delivery_id = ?",
+        (replay_id,),
+    ).fetchone()
     conn.close()
     assert [r[0] for r in rows] == [res.job_id]
+    assert delivery_job == (res.job_id,)
     claim = store.claim_next(worker_id="w")
     assert claim is not None and claim.job_id == res.job_id
     assert claim.number == 17 and claim.pass_mode == "single"

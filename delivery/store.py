@@ -1770,6 +1770,16 @@ class DeliveryStore:
                     "VALUES (?, ?, ?, ?)",
                     (delivery_id, payload_sha256, job_id, now),
                 )
+            elif created:
+                # #2031 review: the prior delivery pointed at a job
+                # this lookup did not match and a fresh job was
+                # created; re-point the delivery row so the new job
+                # stays linked and future replays track it.
+                conn.execute(
+                    "UPDATE webhook_deliveries SET job_id = ? "
+                    "WHERE delivery_id = ?",
+                    (job_id, delivery_id),
+                )
             conn.commit()
             return EnqueueResult(
                 job_id,
