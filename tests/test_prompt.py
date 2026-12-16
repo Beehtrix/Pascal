@@ -831,6 +831,21 @@ def test_build_messages_expert_rejects_unknown_category():
     assert [m["role"] for m in msgs] == ["system", "user"]
 
 
+def test_build_messages_expert_invalid_category_raises_named_value_error():
+    """Regression #1968: the EXPERT_SYSTEMS membership test hashed
+    unhashable categories (raw TypeError) and the f-string formatted
+    huge ints (raw int_max_str_digits ValueError). Every invalid
+    expert_category must raise the documented ValueError with a
+    bounded message instead."""
+    import pytest
+
+    from engine.prompt import build_messages_expert
+
+    for bad_category in (["correctness"], {"category": "security"}, 10**5000, None):
+        with pytest.raises(ValueError, match="Unknown expert category"):
+            build_messages_expert("t", "b", [], bad_category)
+
+
 def test_rules_payload_skips_empty_text_entries():
     """Regression #939: _rules_payload's `if entry["text"]:` guard —
     replacing it with `if True:` injects text='' rule entries into
