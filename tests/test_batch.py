@@ -595,6 +595,22 @@ def test_reconcile_files_clears_and_leaves_open(tmp_path, monkeypatch):
     assert len(fake.calls) == 3  # unresolved claim: no GET
 
 
+def test_reconcile_ignores_tmp_orphans(tmp_path, monkeypatch):
+    """Regression #1918: _record's temp name is <key>.tmp, so reconcile's
+    *.json scan never sees it (and the old p.suffix == ".tmp" guard was
+    unreachable). A .tmp orphan must not be adopted or polled."""
+    monkeypatch.chdir(tmp_path)
+    d = tmp_path / "data" / "batch"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "orphan.tmp").write_text(
+        json.dumps({"custom_id": "orphan", "batch_id": "b-orphan", "created_at": 0})
+    )
+    fake = _install(monkeypatch, [])
+    assert batch.reconcile(OR, "k") == []
+    assert fake.calls == []
+    assert (d / "orphan.tmp").exists()
+
+
 def test_reconcile_drops_claim_whose_answer_is_already_cached(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _claim_file(tmp_path, KEY, "b-done")
