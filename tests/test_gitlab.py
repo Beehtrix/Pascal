@@ -1280,3 +1280,33 @@ def test_create_review_uses_real_old_path_for_renamed_file():
     assert seen[1]["position"]["new_path"] == "same.py"
     urls = [r.full_url for r in client._opener.requests]
     assert any(u.endswith("/merge_requests/7/changes") for u in urls)
+    # changes lookup runs before the MR record (fresh diff_refs validation)
+    changes_idx = next(i for i, u in enumerate(urls) if u.endswith("/changes"))
+    mr_idx = next(i for i, u in enumerate(urls) if u.endswith("/merge_requests/7"))
+    assert changes_idx < mr_idx
+
+
+def test_create_review_changes_lookup_failure_falls_back_to_same_path():
+    """#214: a failing /changes lookup must not abort the review; positions
+    fall back to old_path == new_path for every comment."""
+    seen = []
+
+    def discussion(request):
+        seen.append(json.loads(request.data))
+        return {"id": "disc-1"}
+
+    def note(request):
+        return {"id": 5}
+
+    client = _client([
+        ("merge_requests/7/discussions", discussion),
+        ("merge_requests/7/notes", note),
+        ("merge_requests/7/changes", RuntimeError("500 changes lookup failed")),
+        ("merge_requests/7", MR),
+    ])
+    client.create_review(
+        "g/p", 7, 1, commit_id="a" * 40, body="summary",
+        comments=[{"path": "same.py", "line": 1, "body": "finding", "side": "RIGHT"}],
+    )
+    assert seen[0]["position"]["old_path"] == "same.py"
+    assert seen[0]["position"]["new_path"] == "same.py"
