@@ -378,6 +378,26 @@ def _set_wal_mode(conn: sqlite3.Connection, *, timeout_s: float = 10.0) -> None:
             time.sleep(0.01)
 
 
+def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
+    """Add legacy-missing columns that _SCHEMA indexes (#1636).
+
+    _SCHEMA creates indexes over columns a pre-existing table may lack;
+    CREATE INDEX then raised ``no such column`` inside init's
+    transaction, rolling everything back and wedging every startup.
+    Add the missing columns before the schema runs — only when the
+    table already exists (fresh tables get the full definition from
+    _SCHEMA itself).
+    """
+    for table, column, ddl in (
+        ("webhook_deliveries", "received_at", "REAL NOT NULL DEFAULT 0"),
+        ("spend_attempts", "state", "TEXT NOT NULL DEFAULT 'reserved'"),
+        ("pascal_commands", "processed_at", "REAL"),
+    ):
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if columns and column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def _execute_schema(conn: sqlite3.Connection, schema: str) -> None:
     statement = ""
     for line in schema.splitlines(keepends=True):
@@ -543,6 +563,7 @@ class DeliveryStore:
             _set_wal_mode(conn)
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                _rescue_indexed_columns(conn)
                 _execute_schema(conn, _SCHEMA)
                 columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(spend_caps)")
