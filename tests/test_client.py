@@ -630,6 +630,32 @@ def test_group_without_eligible_endpoint_degrades_to_first_model(tmp_path, monke
     assert "provider" not in seen.get("extra_body", {})
 
 
+def test_group_rank_failure_degrades_to_first_model(tmp_path, monkeypatch):
+    """Regression #1984: the legacy non-budgeted group branch's
+    except-degrade leg was untested — replacing it with a bare raise
+    kept the suite green. A catalog/ranking failure on a multi-model
+    OpenRouter route must run the route's first model unpinned, not
+    abort the call (the budgeted branch intentionally fails closed;
+    this pins the legacy side of that asymmetry)."""
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    _install_fake_openai(monkeypatch, seen)
+
+    def broken_rank(*a, **kw):
+        raise RuntimeError("catalog hiccup")
+
+    monkeypatch.setattr(client_mod.providers, "select_target", broken_rank)
+
+    client_mod.chat(
+        [{"role": "user", "content": "hi"}],
+        _settings(routes=(_group_route(["first-model", "second-model"]),)),
+        "v1",
+    )
+
+    assert seen["model"] == "first-model"
+    assert "provider" not in seen.get("extra_body", {})
+
+
 def test_group_on_non_openrouter_never_ranks(tmp_path, monkeypatch):
     """Config expands non-OpenRouter lists; a hand-built one degrades to
     its first model without any catalog traffic."""
