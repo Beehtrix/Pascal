@@ -1055,6 +1055,27 @@ def test_enqueue_rejects_unknown_pass_mode(tmp_path):
             )
 
 
+def test_enqueue_rejects_non_str_pass_mode_shapes_with_named_value_error(tmp_path):
+    """Regression #1950: unhashable/deep/huge-int pass_mode values must
+    raise the named ValueError, not TypeError/digit-limit/RecursionError."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    deep = ["x"]
+    for _ in range(3000):
+        deep = [deep]
+    for idx, bad in enumerate((10**5000, deep, ["x"])):
+        with pytest.raises(ValueError, match="unknown pass_mode"):
+            store.enqueue_review(
+                delivery_id=f"bad-shape-{idx}",
+                payload_sha256="a" * 64,
+                repo="owner/repo",
+                number=17,
+                head_sha="a" * 40,
+                installation_id=3,
+                prompt_version="v5",
+                pass_mode=bad,
+            )
+
+
 def test_delivery_and_review_identity_are_idempotent(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
 
