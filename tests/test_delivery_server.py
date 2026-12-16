@@ -903,6 +903,89 @@ def test_slow_drip_headers_are_closed_at_total_deadline(tmp_path, monkeypatch):
         server.server_close()
 
 
+def test_slow_drip_bodies_are_closed_at_total_deadline(tmp_path, monkeypatch):
+    """Regression #1933: the per-recv socket timeout is reset by every
+    body byte, so a slow-drip POST body held one of the 32 slots (and
+    a handler thread) for days. Both body-reading routes must arm a
+    total deadline around the read and answer the structured 400 once
+    it expires."""
+    import select
+    import time
+
+    import delivery.server as server_mod
+
+    monkeypatch.setattr(server_mod, "_BODY_DEADLINE_S", 1.0, raising=False)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    env_path = tmp_path / ".env"
+    env_path.write_text("REVIEW_MODEL=model-a\n")
+    server, _thread = _serve(
+        store,
+        SECRET,
+        settings=_dashboard_settings(),
+        env_path=env_path,
+    )
+
+    def drip(path, extra_headers, declared):
+        lines = (
+            [
+                f"POST {path} HTTP/1.1",
+                "Host: 127.0.0.1",
+                "Connection: close",
+            ]
+            + [f"{k}: {v}" for k, v in extra_headers]
+            + [f"Content-Length: {declared}", "", ""]
+        )
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall("\r\n".join(lines).encode())
+            sock.settimeout(0.1)
+            sock.sendall(b"x")
+            start = time.monotonic()
+            sent = 1
+            send_broken = False
+            next_drip = start + 0.4
+            response = b""
+            closed = False
+            while time.monotonic() - start < 8:
+                now = time.monotonic()
+                if not send_broken and sent < declared and now >= next_drip:
+                    try:
+                        sock.sendall(b"x")
+                        sent += 1
+                    except (ConnectionResetError, BrokenPipeError):
+                        send_broken = True
+                    next_drip = now + 0.4
+                timeout = max(0.0, min(0.05, next_drip - now))
+                readable, _, _ = select.select([sock], [], [], timeout)
+                if not readable:
+                    continue
+                try:
+                    chunk = sock.recv(4096)
+                except (ConnectionResetError, BrokenPipeError):
+                    closed = True
+                    break
+                except socket.timeout:
+                    continue
+                if chunk == b"":
+                    closed = True
+                    break
+                response += chunk
+            elapsed = time.monotonic() - start
+        assert closed, "slow-drip body was never closed by the server"
+        assert sent >= 1, sent
+        assert elapsed < 6, elapsed
+        head, _, body = response.partition(b"\r\n\r\n")
+        assert b" 400 " in head, head
+        assert json.loads(body) == {"status": "truncated_body"}
+
+    try:
+        drip("/github/webhook", [], 65536)
+        drip("/api/backup-model", [("X-Pascal-Secret", SECRET)], 65536)
+        assert env_path.read_text() == "REVIEW_MODEL=model-a\n"
+        assert store.claim_next(worker_id="w") is None
+    finally:
+        server.server_close()
+
+
 def test_watchdog_killed_connection_logs_one_line_no_traceback(
     tmp_path, monkeypatch, capsys
 ):
