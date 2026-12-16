@@ -687,6 +687,27 @@ def test_verify_weird_digit_string_indices_skipped(monkeypatch, caplog):
     assert "malformed" in caplog.text
 
 
+def test_verify_huge_digit_string_index_is_malformed(monkeypatch, caplog):
+    """Regression #1967: a digit-string index past CPython's
+    int_max_str_digits limit passed the isdecimal/isascii checks and
+    crashed int() with a raw ValueError, escaping the per-item
+    tolerance. It must count as malformed and fail open, keeping the
+    sibling valid refutation usable."""
+    import logging
+
+    verdicts = json.dumps(
+        [
+            {"index": "9" * 5000, "verdict": "refuted", "evidence": "x"},
+            {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+        ]
+    )
+    with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+        pr, titles = _two_findings(monkeypatch, verdicts)
+    assert titles == ["KeepMe"]
+    assert pr.get("verify_failed") is True
+    assert "malformed" in caplog.text
+
+
 def test_verify_unicode_decimal_digit_indices_skipped(monkeypatch, caplog):
     """Regression #947: str.isdecimal() is Unicode-aware — an
     Arabic-Indic "١" index coerced to 1 and silently refuted that

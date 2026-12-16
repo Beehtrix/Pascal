@@ -602,7 +602,13 @@ def _apply_verification(
         elif isinstance(idx, str):
             stripped = idx.strip()
             if stripped.removeprefix("-").isdecimal() and stripped.isascii():
-                idx = int(stripped)
+                try:
+                    idx = int(stripped)
+                except ValueError:
+                    # Huge digit strings exceed CPython's int string
+                    # conversion limit (#1967): stay malformed rather
+                    # than crashing the per-item tolerance.
+                    pass
             elif stripped.isascii():
                 # float() is also Unicode-digit aware ("١" -> 1.0),
                 # so the ASCII gate must cover this fallback too (#947).
