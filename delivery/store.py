@@ -766,22 +766,28 @@ def _is_in_memory_sqlite_path(path: str) -> bool:
     memory — ``file::memory:``, percent-encoded ``file:%3Amemory:``, or
     a ``file:`` URI whose effective query ``mode`` is ``memory``.
     """
-    if path == ":memory:":
+    # SQLite parses URI components as C strings, so a percent-decoded
+    # NUL truncates them (#2041): mirror that before matching spellings
+    # such as mode=memory%00 or file:%3Amemory%3a%00zz.
+    def decode(value: str) -> str:
+        return unquote(value).split("\x00", 1)[0]
+
+    if path.split("\x00", 1)[0] == ":memory:":
         return True
     if not path.startswith("file:"):
         return False
     uri = path[5:].split("#", 1)[0]
     raw_path, sep, query = uri.partition("?")
-    if unquote(raw_path) == ":memory:":
+    if decode(raw_path) == ":memory:":
         return True
     if not sep:
         return False
     mode = None
     for pair in query.split("&"):
         key, eq, value = pair.partition("=")
-        if not eq or unquote(key) != "mode":
+        if not eq or decode(key) != "mode":
             continue
-        mode = unquote(value)
+        mode = decode(value)
     return mode == "memory"
 
 
