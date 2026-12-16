@@ -262,7 +262,17 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
             source_blobs.append(f["patch"])
         if f.get("context"):
             source_blobs.append(f["context"])
-    source_text = "\n".join(source_blobs)
+    def _lf_only(value: str) -> str:
+        # #1631: the v7 builder joins source/patch lines with LF (dropping
+        # the CR of CRLF files), so a multi-line quote copied from the
+        # supplied payload is LF-joined while the raw blob retains CRLF.
+        # Normalize CRLF -> LF on both sides before the verbatim check.
+        parts = value.split("\n")
+        if any(part.endswith("\r") for part in parts):
+            parts = [part[:-1] if part.endswith("\r") else part for part in parts]
+        return "\n".join(parts)
+
+    source_text = _lf_only("\n".join(source_blobs))
 
     valid = []
     for d in data:
@@ -272,7 +282,7 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
         # v7 requires evidence_quote to be present and verbatim in source
         if not isinstance(ev, str) or not ev.strip():
             continue  # discard - v7 requires it
-        if ev not in source_text:
+        if _lf_only(ev) not in source_text:
             continue  # discard - must be verbatim in supplied source
         valid.append(d)
     return valid

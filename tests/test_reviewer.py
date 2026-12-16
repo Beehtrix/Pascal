@@ -976,6 +976,37 @@ def test_parse_findings_v7_discards_nonverbatim_evidence_quote():
     assert [d["evidence_quote"] for d in mixed] == ["real source line"]
 
 
+def test_parse_findings_v7_accepts_multiline_lf_quote_of_crlf_source():
+    """#1631: the v7 builder joins payload lines with LF, so a model quoting
+    supplied multi-line context/patch verbatim with LF must survive even when
+    the raw source is CRLF."""
+    pr = {
+        "files": [
+            {
+                "path": "a.py",
+                "patch": "@@ -0,0 +1,2 @@\r\n+bad = 1\r\n+bad2 = 2\r\n",
+                "context": "line_one\r\nline_two\r\n",
+            }
+        ]
+    }
+
+    def finding(ev):
+        return {"path": "a.py", "line": 1, "confidence": 0.9, "evidence_quote": ev}
+
+    ok = reviewer.parse_findings_v7(
+        json.dumps([finding("line_one\nline_two")]), pr
+    )
+    assert [d["evidence_quote"] for d in ok] == ["line_one\nline_two"]
+    ok_patch = reviewer.parse_findings_v7(
+        json.dumps([finding("+bad = 1\n+bad2 = 2")]), pr
+    )
+    assert [d["evidence_quote"] for d in ok_patch] == ["+bad = 1\n+bad2 = 2"]
+    # A fabricated quote still fails.
+    assert reviewer.parse_findings_v7(
+        json.dumps([finding("line_one\nline_three")]), pr
+    ) == []
+
+
 def test_to_comment_missing_title_is_empty_not_fabricated_untitled():
     """Regression #866: a missing model title became the
     fabricated placeholder "untitled", which dedupe's
