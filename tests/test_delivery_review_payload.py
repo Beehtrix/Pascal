@@ -80,6 +80,20 @@ def test_empty_body_omits_details_paragraph_and_title_line_still_parses():
     assert valid[1]["body"] == "**[major/correctness] Finding**\n\nReal text."
 
 
+def test_parsed_title_splits_on_lf_only_for_unicode_line_breaks():
+    """#1901: form-feed/U+2028 in a posted title must not truncate it —
+    _parsed_title splits on LF only (one trailing CR dropped)."""
+    from delivery.worker import _normalized_title, _parsed_title
+
+    ff = {"body": "**[major/bug] Fixed a\x0cform feed bug**\n\nbody"}
+    assert _parsed_title(ff) == "Fixed a\x0cform feed bug"
+    assert _normalized_title(ff) == "fixed a form feed bug"
+    u2028 = {"body": "**[major/bug] Line\u2028separator title**\nbody"}
+    assert _parsed_title(u2028) == "Line\u2028separator title"
+    # Control: a CRLF first line drops exactly the CR.
+    assert _parsed_title({"body": "**[minor/bug] CRLF title**\r\nbody"}) == "CRLF title"
+
+
 def test_malformed_hunk_cannot_authorize_a_comment_line():
     files = [{"filename": "src/a.py", "patch": "not a unified diff"}]
     valid, rejected = build_inline_comments([_comment()], files)
