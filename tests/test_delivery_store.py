@@ -3868,3 +3868,24 @@ def test_legacy_comment_feedback_duplicates_dedupe_before_unique(tmp_path):
         path="a.py",
         finding_title="Bug",
     )
+
+
+def test_legacy_worker_heartbeats_missing_last_seen_converges(tmp_path):
+    """Regression #1641: a legacy worker_heartbeats table with only
+    worker_id opened fine, but heartbeat writes and worker_liveness both
+    raised no-such-column last_seen, silently killing liveness. Init
+    must add the column (existing rows read as ancient, not alive)."""
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE worker_heartbeats (worker_id TEXT PRIMARY KEY)"
+        )
+        conn.execute("INSERT INTO worker_heartbeats (worker_id) VALUES ('old-worker')")
+        conn.commit()
+
+    store = DeliveryStore(path)
+    liveness = store.worker_liveness(now=1000.0)
+    assert liveness["worker_alive"] is False
+    assert liveness["worker_last_seen_at"] == 0.0
+    store.record_worker_heartbeat("worker-1", now=1000.0)
+    assert store.worker_liveness(now=1000.0)["worker_alive"] is True

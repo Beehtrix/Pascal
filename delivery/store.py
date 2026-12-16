@@ -750,6 +750,20 @@ class DeliveryStore:
                         "ALTER TABLE review_budgets "
                         "ADD COLUMN benchmark_experiment_id TEXT"
                     )
+                # #1641: a legacy worker_heartbeats(worker_id)-only table
+                # opened fine, but heartbeat writes and worker_liveness
+                # both raised no-such-column last_seen, silently killing
+                # liveness. Existing rows read as ancient (alive: false)
+                # until the worker next ticks.
+                worker_columns = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(worker_heartbeats)")
+                }
+                if worker_columns and "last_seen" not in worker_columns:
+                    conn.execute(
+                        "ALTER TABLE worker_heartbeats "
+                        "ADD COLUMN last_seen REAL NOT NULL DEFAULT 0"
+                    )
                 # #1635: a pre-UNIQUE review_results table never regained
                 # marker uniqueness (CREATE TABLE IF NOT EXISTS is a
                 # no-op on legacy DBs), so two jobs could save the same
