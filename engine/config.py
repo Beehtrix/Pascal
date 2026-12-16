@@ -635,7 +635,7 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
 
 
 def _safe_repr(value: object, limit: int = 120) -> str:
-    """Bounded repr() for refusal messages (#1946).
+    """Bounded repr() for refusal messages (#1946, #1949).
 
     A huge int exceeds CPython's int_max_str_digits, a deep container
     raises RecursionError, and a rambling value should not bloat the
@@ -830,7 +830,7 @@ class Settings:
             or self.pass_mode not in KNOWN_PASS_MODES
         ):
             raise ValueError(
-                f"unknown pass_mode {self.pass_mode!r}: expected one of "
+                f"unknown pass_mode {_safe_repr(self.pass_mode)}: expected one of "
                 f"{sorted(KNOWN_PASS_MODES)}"
             )
         if (
@@ -838,7 +838,7 @@ class Settings:
             or self.prompt_version not in KNOWN_PROMPT_VERSIONS
         ):
             raise ValueError(
-                f"unknown prompt_version {self.prompt_version!r}: expected one of "
+                f"unknown prompt_version {_safe_repr(self.prompt_version)}: expected one of "
                 f"{sorted(KNOWN_PROMPT_VERSIONS, key=lambda v: int(v[1:]))}"
             )
 
