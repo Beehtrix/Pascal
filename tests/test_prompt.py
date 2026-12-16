@@ -614,6 +614,71 @@ def test_compute_caps_over_budget_never_exceeds_per_file_cap():
         assert len(caps) == len(counts)
 
 
+def test_compute_caps_remainder_fallback_fills_budget_largest_deficit_first():
+    """Regression #1982: the no-progress remainder fallback hands out
+    leftover lines one at a time, largest deficit first, until the
+    budget is fully allocated."""
+    counts = [171, 216, 229, 268, 150, 221, 257]
+    caps = _compute_caps(_files(counts))
+    # At the fallback, pre-caps are [171, 215, 227, 263, 150, 218, 253]
+    # with 3 lines freed and deficits {1:1, 2:2, 3:5, 5:3, 6:4}; the
+    # three largest deficits (3, 6, 5) each receive one line.
+    assert caps == [171, 215, 227, 264, 150, 219, 254]
+    assert sum(caps) == MAX_TOTAL_LINES
+    assert all(c <= min(n, MAX_PATCH_LINES) for c, n in zip(caps, counts))
+
+
+def test_char_caps_remainder_fallback_fills_budget_largest_deficit_first():
+    """Regression #1982: _char_caps' no-progress remainder fallback
+    allocates the last free char to the largest-deficit file and leaves
+    the sum exactly at budget."""
+    from engine.prompt import _char_caps
+
+    counts = [185, 198, 131, 166, 192, 161]
+    files = [{"path": f"f{i}.py", "patch": "x" * n} for i, n in enumerate(counts)]
+    caps = _char_caps(files, 1000)
+    # Pre-fallback caps are [179, 181, 131, 166, 181, 161] with 1 char
+    # freed; the deficits are {0:6, 1:17, 4:11}, so only index 1 gains.
+    assert caps == [179, 182, 131, 166, 181, 161]
+    assert sum(caps) == 1000
+    assert all(c <= n for c, n in zip(caps, counts))
+
+
+def test_context_allocation_over_budget_water_fill_and_remainder_fallback():
+    """Regression #1982: _context_allocation's over-budget water-fill
+    loop (previously unexecuted in the suite) enforces the total char
+    budget and distributes its no-progress remainder largest-deficit-
+    first."""
+    from engine.prompt import _context_allocation
+
+    counts = [1034, 1209, 696, 1143, 922, 1331]
+    files = [
+        {"path": f"f{i}.py", "context": "c" * n} for i, n in enumerate(counts)
+    ]
+    line_caps, caps = _context_allocation(files, 6000)
+    assert line_caps == [1] * len(counts)
+    # Pre-fallback caps are [1021, 1110, 696, 1077, 922, 1172] with 2
+    # chars freed; the two largest deficits (index 5:159, index 1:99)
+    # each receive one char (index 3:66 and index 0:13 do not).
+    assert caps == [1021, 1111, 696, 1077, 922, 1173]
+    assert sum(caps) == 6000
+    assert all(c <= n for c, n in zip(caps, counts))
+
+
+def test_context_allocation_over_budget_redistributes_from_tiny_context():
+    """Regression #1982: over-budget context allocation water-fills the
+    budget freed by a tiny context into the larger context files."""
+    from engine.prompt import _context_allocation
+
+    files = [{"path": "tiny.py", "context": "c" * 10}] + [
+        {"path": f"big{i}.py", "context": "c" * 1990} for i in range(5)
+    ]
+    line_caps, caps = _context_allocation(files, 5000)
+    assert line_caps == [1] * len(files)
+    assert caps == [10, 998, 998, 998, 998, 998]
+    assert sum(caps) == 5000
+
+
 def test_v15_followup_summary_scoped_to_update_diff():
     """Regression #634: follow-up rounds summarize only the
     incremental diff since the last reviewed head, not the whole
