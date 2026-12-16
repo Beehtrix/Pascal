@@ -3479,3 +3479,72 @@ def test_legacy_review_results_without_unique_regains_marker_uniqueness(tmp_path
     assert store.save_review_result(job1.job_id, "same-marker", {"comments": []})
     with pytest.raises(SpendSettlementConflict, match="already belongs"):
         store.save_review_result(job2.job_id, "same-marker", {"comments": []})
+
+
+@pytest.mark.parametrize(
+    "table, missing_column, create_sql, index_name",
+    [
+        (
+            "webhook_deliveries",
+            "received_at",
+            "CREATE TABLE webhook_deliveries ("
+            "delivery_id TEXT PRIMARY KEY, "
+            "payload_sha256 TEXT NOT NULL, "
+            "job_id TEXT NOT NULL REFERENCES review_jobs(job_id))",
+            "idx_webhook_deliveries_received",
+        ),
+        (
+            "spend_attempts",
+            "state",
+            "CREATE TABLE spend_attempts ("
+            "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+            "attempt_id TEXT NOT NULL, reserved_usd TEXT NOT NULL, "
+            "actual_usd TEXT, details_json TEXT NOT NULL, "
+            "created_at REAL NOT NULL, settled_at REAL, "
+            "PRIMARY KEY (job_id, attempt_id))",
+            "idx_spend_attempts_job_state",
+        ),
+        (
+            "pascal_commands",
+            "processed_at",
+            "CREATE TABLE pascal_commands ("
+            "command_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+            "number INTEGER NOT NULL CHECK (number > 0), "
+            "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+            "command TEXT NOT NULL CHECK (command IN ('review', 'explain')), "
+            "argument TEXT, actor TEXT, source_comment_id INTEGER, "
+            "source_kind TEXT, created_at REAL NOT NULL, "
+            "claimed_at REAL, claim_token TEXT)",
+            "idx_pascal_commands_pending",
+        ),
+    ],
+)
+def test_schema_indexes_rescue_legacy_tables_missing_indexed_column(
+    tmp_path, table, missing_column, create_sql, index_name
+):
+    """Regression #1636: _SCHEMA created indexes over columns a legacy
+    table might lack; CREATE INDEX raised no such column inside init's
+    transaction, wedging every startup. Init must add the column before
+    running the schema so the index can be created."""
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(create_sql)
+        conn.commit()
+
+    DeliveryStore(path)
+
+    conn = sqlite3.connect(path)
+    try:
+        columns = {
+            row[1] for row in conn.execute(f"PRAGMA table_info({table})")
+        }
+        assert missing_column in columns
+        indexes = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+        assert index_name in indexes
+    finally:
+        conn.close()
+    # Reopening after convergence is a stable no-op.
+    DeliveryStore(path)
