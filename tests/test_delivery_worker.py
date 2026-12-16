@@ -2426,6 +2426,48 @@ def test_worker_annotates_addressed_prior_findings_in_result(tmp_path, monkeypat
     ]
 
 
+def test_worker_addressed_lookup_failure_degrades_to_empty(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #1974: _addressed_findings' store-failure degrade
+    was untested — deleting the except let a previous_review_result
+    failure abort the whole review. The lookup raising must still
+    complete the review with inline comments and no addressed section."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _seed_stored_review(store, [_stored("src/a.py", 50, "Old bug")])
+    job = _job(store)
+
+    def broken_prior(*_args, **_kwargs):
+        raise RuntimeError("store busy")
+
+    monkeypatch.setattr(store, "previous_review_result", broken_prior)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    with caplog.at_level(logging.DEBUG, logger="delivery.worker"):
+        result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
+    stored = store.get_review_result(job.job_id)["result"]
+    assert stored["addressed"] == []
+    assert stored["comments"] == [
+        {
+            "path": "src/a.py",
+            "line": 1,
+            "side": "RIGHT",
+            "body": "**[major/correctness] Bug**\n\nBreaks.",
+        }
+    ]
+    assert "addressed lookup skipped for owner/repo#17" in caplog.text
+
+
 def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     worker = DeliveryWorker(
