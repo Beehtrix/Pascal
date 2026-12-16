@@ -613,6 +613,30 @@ def test_apply_suggestions_skips_unwritable_file():
             target.chmod(0o644)
 
 
+def test_apply_suggestions_skips_oversized_file_without_spending_cap(
+    tmp_path, monkeypatch
+):
+    """Regression #1964: _load read and split model-named files with no
+    size cap, so a huge file named by a suggestion could OOM --fix.
+    Oversized targets are inapplicable via st_size before opening and
+    must not consume the per-iteration cap."""
+    monkeypatch.setattr(cli, "MAX_FIX_FILE_BYTES", 16)
+    big = tmp_path / "big.py"
+    big.write_text("first line\nsecond line\n")  # > 16 bytes
+    ok = tmp_path / "ok.py"
+    ok.write_text("a\nb\n")
+    comments = [
+        _comment(path="big.py", line=1, confidence=0.99, title="big", suggestion="BIG"),
+        _comment(path="ok.py", line=1, confidence=0.5, title="ok", suggestion="OK"),
+    ]
+    applied = cli.apply_suggestions(
+        comments, tmp_path, allowed_paths={"big.py", "ok.py"}
+    )
+    assert applied == [{"path": "ok.py", "line": 1, "title": "ok"}]
+    assert big.read_text() == "first line\nsecond line\n"
+    assert ok.read_text() == "OK\nb\n"
+
+
 @pytest.mark.skipif(
     getattr(os, "geteuid", lambda: -1)() == 0,
     reason="root ignores read-only file permissions",

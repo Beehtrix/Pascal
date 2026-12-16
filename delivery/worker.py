@@ -1959,9 +1959,17 @@ class DeliveryWorker:
         # time like every other stored field.
         update_files = result.get("update_files")
         if isinstance(update_files, list) and update_files:
-            names = [
-                name for name in update_files[:50] if isinstance(name, str) and name
-            ]
+            # Same render-time normalisation as the Addressed list (#807):
+            # a PR-controlled filename can carry newlines, backticks and
+            # a forged marker/heading into this posted body (#1932).
+            names = []
+            for name in update_files[:50]:
+                if isinstance(name, str) and name:
+                    safe_name = _marker_safe(
+                        " ".join(name.splitlines()).replace("`", "'")
+                    )
+                    if safe_name:
+                        names.append(safe_name)
             if names:
                 segments.append(
                     "## Changes since last review\n\n"
@@ -2014,8 +2022,17 @@ class DeliveryWorker:
                     f"{safe_path}:{line_text}" if line_text is not None else safe_path
                 )
                 lines.append(f"- `{where}` {safe_title}")
-                if isinstance(entry.get("head_sha"), str) and entry["head_sha"]:
-                    head_sha = entry["head_sha"]
+                raw_head_sha = entry.get("head_sha")
+                # The stored head_sha is interpolated into Pascal's
+                # own heading line. Only a hex SHA is genuine; legacy/
+                # hand-edited values (e.g. a newline forging a heading)
+                # fall back to the generic heading (#1948).
+                if isinstance(raw_head_sha, str):
+                    candidate = raw_head_sha.strip()
+                    if candidate and all(
+                        ch in "0123456789abcdefABCDEF" for ch in candidate
+                    ):
+                        head_sha = candidate
             if lines:
                 heading = (
                     f"### Addressed in {head_sha[:7]}:"
@@ -2268,6 +2285,13 @@ class DeliveryWorker:
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}
         if self.dry_run:
+            # Keep the stored result consistent with the blocked job,
+            # mirroring _resume's ready+dry_run guard (#1973): never
+            # finish blocked while leaving the result in ready.
+            if state in {"ready", "posting"}:
+                self.store.block_review_result(
+                    claim.job_id, marker, "live posting disabled on recovery"
+                )
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked"}

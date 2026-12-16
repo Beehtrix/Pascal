@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
+from urllib.parse import unquote
 
 from engine.config import KNOWN_PASS_MODES
 
@@ -700,7 +701,7 @@ def _finite_money_text(text) -> Decimal:
 
 
 def _safe_repr(value, limit: int = 120) -> str:
-    """Bounded repr() for validation messages (#1950).
+    """Bounded repr() for validation messages (#1950, #1957).
 
     A huge int exceeds CPython's int_max_str_digits, a deep container
     raises RecursionError, and a rambling value should not bloat the
@@ -725,6 +726,32 @@ def _validate_request_fingerprint(value: str) -> str:
     return value
 
 
+def _is_in_memory_sqlite_path(path: str) -> bool:
+    """Whether ``path`` names an in-memory SQLite DB (#193/#1958).
+
+    Covers plain ``:memory:`` and SQLite URI spellings that resolve to
+    memory — ``file::memory:``, percent-encoded ``file:%3Amemory:``, or
+    a ``file:`` URI whose effective query ``mode`` is ``memory``.
+    """
+    if path == ":memory:":
+        return True
+    if not path.startswith("file:"):
+        return False
+    uri = path[5:].split("#", 1)[0]
+    raw_path, sep, query = uri.partition("?")
+    if unquote(raw_path) == ":memory:":
+        return True
+    if not sep:
+        return False
+    mode = None
+    for pair in query.split("&"):
+        key, eq, value = pair.partition("=")
+        if not eq or unquote(key) != "mode":
+            continue
+        mode = unquote(value)
+    return mode == "memory"
+
+
 class DeliveryStore:
     """Durable queue with delivery and PR-head idempotency boundaries."""
 
@@ -734,7 +761,7 @@ class DeliveryStore:
         # expanduser (#583): a ~/ ledger path must not become a literal
         # ./~/ directory in the cwd (different cwds = different ledgers).
         self.path = Path(path).expanduser()
-        if str(self.path) == ":memory:":
+        if _is_in_memory_sqlite_path(str(self.path)):
             # A fresh connection per method cannot share a private
             # in-memory DB, and WAL is unavailable without a file;
             # reject explicitly instead of failing mid-init (#193).
@@ -1654,11 +1681,17 @@ class DeliveryStore:
                     # fail closed on it before any fresh send, so an
                     # explicit retrigger could never re-review the head.
                     # Supersede it the same way — but ONLY on the
-                    # explicit-retry gate above (blocked + explicit
+                    # explicit-retry gate above (blocked/failed + explicit
                     # command), never on webhook redelivery or the
                     # reconciliation sweep, which must not loop a
                     # deterministic refusal into repeat billed sends.
-                    if row[2] == "blocked" and (explicit_retry or allow_draft):
+                    # #1953: dead-lettered (failed) jobs resurrect on any
+                    # new delivery, but their settled-invalid attempt was
+                    # left behind because this gate only matched blocked,
+                    # so explicit retry re-blocked at cached_response.
+                    if row[2] in ("blocked", "failed") and (
+                        explicit_retry or allow_draft
+                    ):
                         settled_rows = conn.execute(
                             "SELECT attempt_id, details_json FROM spend_attempts "
                             "WHERE job_id = ? AND state = 'settled'",
@@ -2070,7 +2103,7 @@ class DeliveryStore:
         """Set an immutable review ceiling and optionally bind it to a shared cap."""
         limit = _money(limit_usd)
         if not isinstance(job_id, str):
-            raise KeyError(f"unknown review job {job_id}")
+            raise KeyError(f"unknown review job {_safe_repr(job_id)}")
         if spend_cap_id is not None and (
             not isinstance(spend_cap_id, str)
             or not spend_cap_id.strip()
@@ -3281,7 +3314,10 @@ class DeliveryStore:
                 rows = conn.execute(
                     "SELECT r.created_at, j.number, j.repo FROM review_results r "
                     "CROSS JOIN review_jobs j ON j.job_id = r.job_id "
-                    "WHERE r.state = 'posted' ORDER BY r.created_at DESC LIMIT ?",
+                    "WHERE r.state = 'posted' "
+                    "AND typeof(r.created_at) IN ('integer', 'real') "
+                    "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                    "ORDER BY r.created_at DESC LIMIT ?",
                     (walk_limit,),
                 )
                 newest: dict[int, float] = {}
@@ -3289,14 +3325,20 @@ class DeliveryStore:
                 scanned = 0
                 for created_at, number, result_repo in rows:
                     scanned += 1
+                    # Corrupt timestamps (TEXT/BLOB/non-finite) cannot
+                    # be compared or negated for the sort (#1969);
+                    # skip them instead of crashing the walk.
+                    timestamp = _json_number(created_at)
+                    if timestamp is None:
+                        continue
                     # Finish the full timestamp cohort before picking ties.
-                    if cutoff is not None and created_at < cutoff:
+                    if cutoff is not None and timestamp < cutoff:
                         window_complete = True
                         break
                     if result_repo == repo and number not in newest:
-                        newest[number] = created_at
+                        newest[number] = timestamp
                         if len(newest) == limit:
-                            cutoff = created_at
+                            cutoff = timestamp
                 else:
                     # At the cap, we may have missed either a PR or a tie.
                     window_complete = scanned < walk_limit
@@ -3307,6 +3349,8 @@ class DeliveryStore:
                 "SELECT j.number FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND r.state = 'posted' "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
                 "GROUP BY j.number ORDER BY MAX(r.created_at) DESC, j.number LIMIT ?",
                 (repo, limit),
             ).fetchall()

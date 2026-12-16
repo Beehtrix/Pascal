@@ -157,6 +157,20 @@ def _read_claim(key: str) -> dict | None:
         return None
 
 
+def _describe(value: object) -> str:
+    """A short repr, so a huge int does not put 400 digits in the message.
+
+    Mirrors executor._describe (#1902): repr() raises instead of printing
+    for an int past int_max_str_digits or deeply nested containers, and a
+    refusal message must stay inside the documented BatchError family.
+    """
+    try:
+        text = repr(value)
+    except Exception:
+        return "<unrepresentable value>"
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
 def _fsync_dir(directory: Path) -> None:
     """Best-effort directory fsync so a create/rename is durable (#1002)."""
     try:
@@ -249,6 +263,14 @@ def _clear(key: str) -> None:
         )
 
 
+def _safe_id(value) -> str:
+    """str() for a batch/custom id that cannot escape BatchError (#1952)."""
+    try:
+        return str(value)
+    except (ValueError, RecursionError):
+        return "<unrepresentable id>"
+
+
 def _extract(body, batch_id: str, custom_id: str) -> str:
     """The assistant content for ``custom_id`` from a completed batch.
 
@@ -256,6 +278,8 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
     retry allowed); plain BatchError → the completed batch has no result
     for us at all, a state that must not trigger a resubmit (claim kept).
     """
+    batch_label = _safe_id(batch_id)
+    custom_label = _safe_id(custom_id)
     results = _batch_of(body).get("results")
     # A malformed result set cannot establish whether an answer was billed.
     # Keep the claim and let reconciliation continue with the next batch.
@@ -271,22 +295,23 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
                 # A digit-limit int (or deep value) must not escape the
                 # BatchError family its callers guard (#1899).
                 detail = "<unrepresentable error>"
-            raise BatchRequestError(f"batch {batch_id} request failed: {detail}")
+            raise BatchRequestError(f"batch {batch_label} request failed: {detail}")
         response = r.get("response")
         inner = response.get("body") if isinstance(response, dict) else None
         if not isinstance(inner, dict):
             raise BatchRequestError(
-                f"batch {batch_id} returned a malformed response body for {custom_id}"
+                f"batch {batch_label} returned a malformed response body "
+                f"for {custom_label}"
             )
         choices = inner.get("choices")
         if not isinstance(choices, list) or not choices:
             raise BatchRequestError(
-                f"batch {batch_id} returned no choices for {custom_id}"
+                f"batch {batch_label} returned no choices for {custom_label}"
             )
         choice = choices[0]
         if not isinstance(choice, dict):
             raise BatchRequestError(
-                f"batch {batch_id} returned a malformed choice for {custom_id}"
+                f"batch {batch_label} returned a malformed choice for {custom_label}"
             )
         # A length-truncated completion is a partial answer, never a
         # successful one (#1034): caching it would serve cut-off review
@@ -297,7 +322,7 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
         finish_reason = choice.get("finish_reason")
         if finish_reason == "length":
             raise BatchError(
-                f"batch {batch_id} answer for {custom_id} was truncated "
+                f"batch {batch_label} answer for {custom_label} was truncated "
                 f"(finish_reason=length) — not cached; claim kept"
             )
         message = choice.get("message")
@@ -306,10 +331,12 @@ def _extract(body, batch_id: str, custom_id: str) -> str:
             # `-> str` is a promise: an int or a list cached a payload that
             # cache.read then refuses, and broke the reviewer's parsers (#1293).
             raise BatchRequestError(
-                f"batch {batch_id} returned no text content for {custom_id}"
+                f"batch {batch_label} returned no text content for {custom_label}"
             )
         return content
-    raise BatchError(f"completed batch {batch_id} has no result for {custom_id}")
+    raise BatchError(
+        f"completed batch {batch_label} has no result for {custom_label}"
+    )
 
 
 def call(
@@ -350,8 +377,8 @@ def call(
         # #983: a claim made under a different provider pin/base_url
         # must not be adopted — polling it would bill the wrong route.
         raise BatchError(
-            f"batch claim for {custom_id} belongs to {claim.get('owner')!r}, "
-            f"not {owner!r} — refusing cross-pin adoption; delete "
+            f"batch claim for {custom_id} belongs to {_describe(claim.get('owner'))}, "
+            f"not {_describe(owner)} — refusing cross-pin adoption; delete "
             f"{_claim_path(custom_id)} to reset if intended"
         )
     if claim is not None and not claim.get("batch_id"):
@@ -480,12 +507,15 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
     id) are skipped — never resubmitted. A claim whose answer is already
     cached is dropped. Runs at chat() entry (answers land before the
     member sweep can use them) and via ``python -m engine.batch``.
+
+    Only ``*.json`` claims are scanned: ``_record`` writes its temp file
+    as ``<key>.tmp`` (line 216), which the glob already excludes, so a
+    crashed write leaves an orphan that this sweep deliberately neither
+    adopts nor cleans (#1918/#787).
     """
     filed = []
     LEDGER_DIR.mkdir(parents=True, exist_ok=True)
     for p in sorted(LEDGER_DIR.glob("*.json")):
-        if p.suffix == ".tmp":
-            continue
         try:
             claim = json.loads(p.read_text())
         except (OSError, ValueError):
