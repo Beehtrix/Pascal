@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -108,15 +109,26 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    except sqlite3.Error as exc:
+        print(f"Error reading delivery ledger {db_path}: {exc}", file=sys.stderr)
+        return 1
     clusters = fetched[: args.limit]
     truncated = len(fetched) > args.limit
 
     out_dir = Path(args.out_dir).expanduser()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for cluster in clusters:
-        target = out_dir / _slug(cluster)
-        target.write_text(draft_rule_text(cluster), encoding="utf-8")
-        print(target)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"Error creating output directory {out_dir}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        for cluster in clusters:
+            target = out_dir / _slug(cluster)
+            target.write_text(draft_rule_text(cluster), encoding="utf-8")
+            print(target)
+    except OSError as exc:
+        print(f"Error writing draft rule: {exc}", file=sys.stderr)
+        return 1
     summary = (
         f"wrote {len(clusters)} draft rule(s) to {out_dir} "
         "(review and move under .pascal/rules/ to enable; never auto-enabled)"
