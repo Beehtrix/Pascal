@@ -790,7 +790,7 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     if not authorized:
         logger.warning("gitlab webhook rejected: invalid_token")
         return 401, {"status": "invalid_token"}
-    delivery_id = normalized.get("x-gitlab-event-uuid", "") or "unknown"
+    delivery_id = normalized.get("x-gitlab-event-uuid", "").strip() or "unknown"
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, ValueError, RecursionError):
