@@ -73,6 +73,23 @@ def test_write_prunes_overflow(tmp_path, monkeypatch):
     assert cache.read(k2) == "v2"
 
 
+def test_write_directory_destination_degrades_without_raising(tmp_path, monkeypatch):
+    """#1892: a directory at the entry path (or a file where the cache dir
+    belongs) must not crash write() nor leak the temp file."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    (tmp_path / ("a" * 40 + ".json")).mkdir()
+    cache.write("a" * 40, "hello")
+    assert not list(tmp_path.glob(".*.tmp"))
+    # Control: a normal entry still writes and reads.
+    cache.write("other", "world")
+    assert cache.read("other") == "world"
+    # Unwritable destination: a regular file where the cache dir belongs.
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(blocker))
+    cache.write("k", "v")
+
+
 def test_dotenv_values_take_effect_after_import(tmp_path, monkeypatch):
     """Regression #107: .env loaded after import must configure the cache."""
     from engine.config import load_dotenv

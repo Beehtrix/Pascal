@@ -17,10 +17,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import time
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# Destination shapes that can never accept a cache entry without the
+# user fixing the filesystem: a directory/unwritable path (#1892).
+_UNUSABLE_CACHE_DESTINATION = (
+    IsADirectoryError,
+    NotADirectoryError,
+    PermissionError,
+    FileExistsError,
+)
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -210,15 +222,28 @@ def read(key: str) -> str | None:
 
 def write(key: str, content: str) -> None:
     directory = cache_dir()
-    directory.mkdir(parents=True, exist_ok=True)
     cache_file = directory / f"{key}.json"
-    fd, temp_path = tempfile.mkstemp(dir=directory, prefix=f".{key}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
-            temp_file.write(json.dumps({"content": content}))
-            temp_file.flush()
-            os.fsync(temp_file.fileno())
-        os.replace(temp_path, cache_file)
+        directory.mkdir(parents=True, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(
+            dir=directory, prefix=f".{key}.", suffix=".tmp"
+        )
+    except _UNUSABLE_CACHE_DESTINATION as exc:
+        # A poisoned cache destination must not break a billed answer
+        # (#1892); transient OSErrors (ENOSPC) still propagate so
+        # batch.call keeps its claim recoverable.
+        logger.warning("cache write skipped for %s: %s", key, exc)
+        return
+    try:
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
+                temp_file.write(json.dumps({"content": content}))
+                temp_file.flush()
+                os.fsync(temp_file.fileno())
+            os.replace(temp_path, cache_file)
+        except _UNUSABLE_CACHE_DESTINATION as exc:
+            logger.warning("cache write failed for %s: %s", key, exc)
+            return
         # fsync parent dir so the rename itself is durable (#1003),
         # mirroring delivery/server.py (#754); best-effort after commit.
         try:
