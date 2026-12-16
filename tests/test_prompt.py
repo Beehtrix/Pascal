@@ -330,6 +330,49 @@ def test_rules_payload_caps_dict_paths_and_requires_a_list():
     )
 
 
+def test_rules_payload_object_shape_runs_same_validation_as_dict():
+    """Regression #2049: the as_payload() branch skipped the dict
+    branch's prompt-boundary re-validation, so a rule object could ship
+    bare-string or uncapped paths and a non-str severity. Both shapes
+    must yield the identical sanitized payload."""
+    from engine.prompt import _rules_payload
+
+    class FakeRule:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def as_payload(self):
+            return dict(self._payload)
+
+    hostile = {
+        "source": "r.md",
+        "text": "hi",
+        "paths": "x" * 200_000,
+        "severity": ["major"],
+    }
+    assert _rules_payload([FakeRule(hostile)]) == _rules_payload([hostile]) == [
+        {"source": "r.md", "text": "hi"}
+    ]
+    capped = {
+        "source": "r.md",
+        "text": "hi",
+        "paths": ["p" * 1000] * 150,
+        "severity": "major",
+    }
+    from_object = _rules_payload([FakeRule(capped)])
+    assert from_object == _rules_payload([capped])
+    assert len(from_object[0]["paths"]) == MAX_RULE_PATHS
+    assert all(len(p) == MAX_RULE_PATH_CHARS for p in from_object[0]["paths"])
+    assert from_object[0]["severity"] == "major"
+
+    from engine.rules import Rule
+
+    rule = Rule(source="r", text="hi", paths=tuple("p" * 1000 for _ in range(150)))
+    out = _rules_payload([rule])[0]
+    assert len(out["paths"]) == MAX_RULE_PATHS
+    assert all(len(p) == MAX_RULE_PATH_CHARS for p in out["paths"])
+
+
 def test_linked_issues_are_injected_as_untrusted_payload_data():
     issues = [
         {
