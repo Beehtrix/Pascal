@@ -112,6 +112,23 @@ def test_load_dotenv_unreadable_file_is_noop_with_warning(
     assert "could not read .env" in caplog.text
 
 
+def test_load_dotenv_undecodable_file_is_noop_with_warning(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #1935: a non-UTF-8 .env raises UnicodeDecodeError,
+    which is not an OSError; it must no-op with a warning like the
+    unreadable-file case rather than crash-loop startup."""
+    import logging
+
+    monkeypatch.delenv("X1935", raising=False)
+    target = tmp_path / "latin1.env"
+    target.write_bytes(b"X1935=caf\xe9\n")
+    with caplog.at_level(logging.WARNING, logger="engine.config"):
+        load_dotenv(target)  # must not raise
+    assert "X1935" not in os.environ
+    assert "could not read .env" in caplog.text
+
+
 def test_load_dotenv_missing_file_is_noop(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REVIEW_BASE_URL", raising=False)
@@ -1334,8 +1351,31 @@ def test_category_thresholds_normalize_keys_before_the_gate(tmp_path, monkeypatc
     assert not passes_gate(comment, 0.3, False, settings.category_thresholds)
     direct = replace(settings, category_thresholds={" SECURITY ": 0.95})
     assert direct.category_thresholds == {"security": 0.95}
-    
-    
+
+
+def test_category_thresholds_huge_int_key_named_error(tmp_path, monkeypatch):
+    """Regression #1946: huge-int category keys must not escape raw
+    digit-limit ValueError from either the threshold error message or
+    key normalization."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    route = Settings.from_env().routes[0]
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
+    huge = 10**5000
+    for threshold in (0.5, 2.0):
+        with pytest.raises(ValueError, match="category_thresholds") as excinfo:
+            Settings(**base, category_thresholds={huge: threshold})
+        assert "Exceeds the limit" not in str(excinfo.value)
+
+
 def test_timeout_rejects_values_too_large_for_the_sdk(tmp_path, monkeypatch):
     """Reject an unsendable request before a budget reservation is made."""
     _clear_route_env(monkeypatch)
@@ -1399,6 +1439,28 @@ def test_load_dotenv_unicode_line_separator_not_a_boundary_1814(tmp_path, monkey
     assert os.environ["REVIEW_REVIEW_BODY"] == "hello\u2028REVIEW_DRY_RUN=true"
     assert "REVIEW_DRY_RUN" not in os.environ
     assert os.environ["OTHER"] == "ok"
+
+
+def test_resolve_routes_non_str_model_raises_named_value_error(tmp_path, monkeypatch):
+    """Regression #1962: a huge-int/deep-container/non-str model must hit
+    the named Hermes-set refusal, not digit-limit ValueError, RecursionError,
+    or AttributeError from _local_route's .strip()."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    deep = ["x"]
+    for _ in range(3000):
+        deep = [deep]
+    cases = (10**5000, deep, ["x"], 42, 0)
+    for model in cases:
+        with pytest.raises(ValueError, match="not in the Hermes model set"):
+            config._resolve_routes(model=model)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    for model in cases:
+        with pytest.raises(ValueError, match="not in the Hermes model set"):
+            config._resolve_routes(model=model)
+        with pytest.raises(ValueError, match="not in the Hermes model set"):
+            Settings.from_env(model=model)
+    assert config._local_route(42) is None
 
 
 def test_log_file_expands_tilde_in_review_delivery_db(tmp_path, monkeypatch):

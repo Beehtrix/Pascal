@@ -258,10 +258,12 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
     for f in pr.get("files") or []:  # "files": null tolerated (#163)
         if not isinstance(f, dict):  # junk entries skipped, never crash (#163)
             continue
-        if f.get("patch"):
-            source_blobs.append(f["patch"])
-        if f.get("context"):
-            source_blobs.append(f["context"])
+        patch = f.get("patch")
+        context = f.get("context")
+        if isinstance(patch, str) and patch:
+            source_blobs.append(patch)
+        if isinstance(context, str) and context:
+            source_blobs.append(context)
     def _lf_only(value: str) -> str:
         # #1631: the v7 builder joins source/patch lines with LF (dropping
         # the CR of CRLF files), so a multi-line quote copied from the
@@ -318,10 +320,12 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     source_blobs = []
     for f in pr.get("files") or []:  # "files": null tolerated (#163)
         if isinstance(f, dict):
-            if f.get("patch"):
-                source_blobs.append(f["patch"])
-            if f.get("context"):
-                source_blobs.append(f["context"])
+            patch = f.get("patch")
+            context = f.get("context")
+            if isinstance(patch, str) and patch:
+                source_blobs.append(patch)
+            if isinstance(context, str) and context:
+                source_blobs.append(context)
     source_text = "\n".join(source_blobs) if source_blobs else None
 
     valid = []

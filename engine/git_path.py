@@ -24,7 +24,15 @@ def unquote_git_path(raw: str) -> str:
                 j = i + 1
                 while j < len(body) and j < i + 4 and body[j] in "01234567":
                     j += 1
-                out.append(int(body[i + 1 : j], 8))
+                value = int(body[i + 1 : j], 8)
+                if value <= 0xFF:
+                    out.append(value)
+                else:
+                    # Git octal escapes encode one byte; an escape above
+                    # 377 is malformed. Keep it as literal text instead
+                    # of letting bytearray.append raise ValueError on
+                    # hostile/corrupt paths (#1936).
+                    out.extend(body[i:j].encode("utf-8"))
                 i = j
             elif nxt in simple:
                 out.append(simple[nxt])

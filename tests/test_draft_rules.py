@@ -222,6 +222,15 @@ def test_draft_rules_cli_missing_db_is_clean_error(tmp_path, capsys):
     assert "Error opening delivery ledger" in capsys.readouterr().err
 
 
+def test_draft_rules_cli_memory_db_is_clean_error(capsys):
+    """Regression #1945: the store rejects :memory: with ValueError;
+    the CLI must print the clean ledger error and exit 1, not traceback."""
+    assert draft_rules.main(["--db", ":memory:"]) == 1
+    err = capsys.readouterr().err
+    assert "Error opening delivery ledger" in err
+    assert "Traceback" not in err
+
+
 def test_draft_rules_cli_empty_ledger_is_clean_error(tmp_path, capsys):
     """Regression #204: a 0-byte ledger is a clean exit-1 error, not a
     sqlite3.OperationalError traceback."""

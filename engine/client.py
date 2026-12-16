@@ -282,23 +282,14 @@ def _call_route(
             )
         # A ``:batch`` ref cannot ride the sync endpoint (404 — verified
         # live); it goes through the Batch API at ~50% per-token cost.
-        # The winner's slug pins the provider it was priced on; a target
-        # without a slug re-resolves the pin from the batch catalog,
-        # which also cap-checks it (OverBudgetError refuses).
+        # The provider pin was resolved by chat() before its cache sweep
+        # (#981): a non-empty pin_slug pins that provider, "" is
+        # deliberately unpinned, and a winner without either (e.g. a
+        # group that degraded unpinned) submits unpinned — never
+        # re-resolving a different pin here.
         only = [slug] if slug is not None else None
         if pin_slug is not None:
             only = [pin_slug] if pin_slug else None
-        if only is None and pin_slug is None:
-            pin = providers.provider_pin(
-                route.base_url,
-                model,
-                route.api_key or "",
-                providers.estimate_prompt_tokens(messages),
-                allowed_providers=route.allowed_providers,
-                max_rate=settings.max_blended_rate / 1_000_000,
-            )
-            if pin is not None:
-                only = pin["provider"]["only"]
         request_body: dict = {"messages": messages, "temperature": 0}
         if settings.reasoning:
             # OpenRouter unified reasoning param; unsupported models drop it.
