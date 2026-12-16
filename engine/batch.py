@@ -480,12 +480,15 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
     id) are skipped — never resubmitted. A claim whose answer is already
     cached is dropped. Runs at chat() entry (answers land before the
     member sweep can use them) and via ``python -m engine.batch``.
+
+    Only ``*.json`` claims are scanned: ``_record`` writes its temp file
+    as ``<key>.tmp`` (line 216), which the glob already excludes, so a
+    crashed write leaves an orphan that this sweep deliberately neither
+    adopts nor cleans (#1918/#787).
     """
     filed = []
     LEDGER_DIR.mkdir(parents=True, exist_ok=True)
     for p in sorted(LEDGER_DIR.glob("*.json")):
-        if p.suffix == ".tmp":
-            continue
         try:
             claim = json.loads(p.read_text())
         except (OSError, ValueError):
