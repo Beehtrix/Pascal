@@ -90,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     db_path = args.db or os.environ.get("REVIEW_DELIVERY_DB", "data/delivery.sqlite3")
     try:
         store = DeliveryStore(db_path, read_only=True)
-    except (FileNotFoundError, OSError) as exc:
+    except (FileNotFoundError, OSError, ValueError) as exc:
         print(f"Error opening delivery ledger {db_path}: {exc}", file=sys.stderr)
         return 1
 
