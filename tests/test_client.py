@@ -934,10 +934,60 @@ def test_batch_winner_over_cap_never_submits(tmp_path, monkeypatch):
         )
 
 
+def test_slugless_batch_target_without_pin_slug_submits_unpinned(
+    tmp_path, monkeypatch
+):
+    """Regression #1981: _call_route no longer re-resolves a provider pin
+    for a slug-less batch target when pin_slug is None — that branch was
+    unreachable from chat(), whose _pin_slug resolution is the real
+    policy. Direct callers get an unpinned submission, with no
+    provider_pin lookup."""
+    monkeypatch.chdir(tmp_path)
+    _install_fake_openai(monkeypatch, {})
+    calls = {}
+
+    def fake_batch_call(**kw):
+        calls.update(kw)
+        return "batch-answer"
+
+    monkeypatch.setattr(client_mod.batch, "call", fake_batch_call)
+    pin_calls = []
+
+    def pin_stub(*a, **kw):
+        pin_calls.append((a, kw))
+        return {"provider": {"only": ["Anthropic"], "allow_fallbacks": False}}
+
+    monkeypatch.setattr(client_mod.providers, "provider_pin", pin_stub)
+
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="k",
+        models=("m/x:batch",),
+    )
+    out = client_mod._call_route(
+        route,
+        [{"role": "user", "content": "hi"}],
+        _settings(routes=(route,)),
+        "m/x:batch",
+        None,
+        None,
+        "v1",
+        [route],
+        None,
+        0,
+        None,
+    )
+
+    assert out == "batch-answer"
+    assert calls["provider_only"] is None
+    assert pin_calls == []
+
+
 def test_single_model_batch_route_uses_the_batch_api(tmp_path, monkeypatch):
     """A lone :batch route also flows through the batch path — the sync
-    endpoint 404s those refs; the pin re-resolves from the batch catalog
-    (which also cap-checks it)."""
+    endpoint 404s those refs; chat() resolves the pin from the batch
+    catalog before submission (which also cap-checks it)."""
     monkeypatch.chdir(tmp_path)
     seen = {}
     _install_fake_openai(monkeypatch, seen)
@@ -969,7 +1019,7 @@ def test_single_model_batch_route_uses_the_batch_api(tmp_path, monkeypatch):
     )
 
     assert out == "batch-answer"
-    assert calls["provider_only"] == ["Anthropic"]  # pin re-resolved
+    assert calls["provider_only"] == ["Anthropic"]  # pin from chat() resolution
     assert seen.get("n", 0) == 0
 
 
