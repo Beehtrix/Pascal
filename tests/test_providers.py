@@ -2140,6 +2140,93 @@ def test_canonical_model_slug_returns_stripped_slug(monkeypatch):
     )
 
 
+def test_canonical_model_slug_negative_cache_short_ttl(monkeypatch):
+    """Regression #2054: a failed canonical-slug lookup is cached for
+    the short negative window (no per-call refetch/WARNING during an
+    outage) and retried after it instead of pinning None for the full
+    catalog TTL."""
+    providers._canonical_slug_cache.clear()
+    base = "https://openrouter.ai/api/v1"
+    model = "meta/muse-ember-1.1:free"
+    key = (base, model)
+    calls = {"n": 0}
+
+    def failing_open(*a, **kw):
+        calls["n"] += 1
+        raise OSError("network down")
+
+    _patch_catalog_open(monkeypatch, failing_open)
+    assert providers.canonical_model_slug(base, model, "k") is None
+    assert calls["n"] == 1
+    cached = providers._canonical_slug_cache[key]
+    assert cached[1] is None
+    # Inside the negative window: cached failure, no new fetch.
+    providers._canonical_slug_cache[key] = (
+        cached[0] - (providers._NEGATIVE_SLUG_TTL_S - 1.0),
+        cached[1],
+    )
+    assert providers.canonical_model_slug(base, model, "k") is None
+    assert calls["n"] == 1
+    # Past the negative window: a real retry happens and can succeed.
+    providers._canonical_slug_cache[key] = (
+        cached[0] - (providers._NEGATIVE_SLUG_TTL_S + 1.0),
+        cached[1],
+    )
+    payload = json.dumps(
+        {"data": {"canonical_slug": "meta/muse-ember-1.1-20261201"}}
+    ).encode()
+    successes = {"n": 0}
+
+    def working_open(*a, **kw):
+        successes["n"] += 1
+        return _FakeResp(payload)
+
+    _patch_catalog_open(monkeypatch, working_open)
+    assert (
+        providers.canonical_model_slug(base, model, "k")
+        == "meta/muse-ember-1.1-20261201"
+    )
+    assert successes["n"] == 1
+
+
+def test_canonical_model_slug_single_flights_concurrent_lookups(monkeypatch):
+    """Regression #2054/#642: N concurrent cold-miss lookups share one
+    /model fetch; all callers get the same slug."""
+    import time as _time
+
+    providers._canonical_slug_cache.clear()
+    calls = {"n": 0}
+    lock = threading.Lock()
+    payload = json.dumps(
+        {"data": {"canonical_slug": "meta/muse-ember-1.1-20261201"}}
+    ).encode()
+
+    def slow_open(*a, **kw):
+        with lock:
+            calls["n"] += 1
+        _time.sleep(0.2)
+        return _FakeResp(payload)
+
+    _patch_catalog_open(monkeypatch, slow_open)
+    results = []
+
+    def resolve():
+        results.append(
+            providers.canonical_model_slug(
+                "https://openrouter.ai/api/v1", "meta/muse-ember-1.1:free", "k"
+            )
+        )
+
+    threads = [threading.Thread(target=resolve) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not any(t.is_alive() for t in threads)
+    assert calls["n"] == 1, f"expected single-flight, got {calls['n']} fetches"
+    assert results == ["meta/muse-ember-1.1-20261201"] * 10
+
+
 def test_inline_spend_facts_strip_model_names():
     """Regression #863: openrouter_inline_spend_facts kept
     padded served/selected model names raw, while the journal

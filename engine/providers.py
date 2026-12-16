@@ -212,10 +212,17 @@ def _bounded_cache_put(cache: dict, key, value, max_entries: int) -> None:
 
 # Canonical-slug resolution: OpenRouter serves the dated snapshot
 # under a stable alias (z-ai/glm-5.3-flash -> ...-20260826) and
-# reports the canonical slug in generation records. Cached for the
-# catalog TTL; a failed lookup degrades to None so the attestation
-# falls back to the requested id alone.
+# reports the canonical slug in generation records. Successes are
+# cached for the catalog TTL; failures (None) are cached for a short
+# negative window so a downed /model endpoint is not retried (30s
+# timeout + WARNING) on every crash-recovery entry, without pinning
+# the failure for the whole positive TTL (#2054).
 _canonical_slug_cache: dict[tuple[str, str], tuple[float, str | None]] = {}
+_NEGATIVE_SLUG_TTL_S = 45.0
+# Single-flight per (base_url, model), same pattern as
+# _ENDPOINT_FLIGHTS (#606): concurrent cold-miss callers share one
+# /model fetch instead of stampeding (#2054/#642).
+_SLUG_FLIGHTS: dict[tuple[str, str], threading.Event] = {}
 
 
 def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
@@ -230,40 +237,70 @@ def canonical_model_slug(base_url: str, model: str, api_key: str) -> str | None:
     if not isinstance(model, str) or not model.strip():
         return None
     key = (base_url, model)
-    now = time.monotonic()
-    cached = _bounded_cache_get(_canonical_slug_cache, key)
-    if cached is not None and now - cached[0] < CATALOG_TTL_S:
-        return cached[1]
-    slug: str | None = None
-    try:
-        request = urllib.request.Request(
-            f"{base_url.rstrip('/')}/model/{model}",
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Accept": "application/json",
-            },
-        )
-        with open_no_redirect(request, timeout=_FETCH_TIMEOUT_S) as response:
-            payload = json.loads(read_bounded(response, timeout_s=_FETCH_TIMEOUT_S))
-        data = payload.get("data") if isinstance(payload, dict) else None
-        canonical = data.get("canonical_slug") if isinstance(data, dict) else None
-        if isinstance(canonical, str) and canonical.strip():
-            # Strip so a padded slug still matches clean
-            # generation-record model names (#863).
-            slug = canonical.strip()
-    except Exception as e:  # noqa: BLE001 — resolution is best-effort
-        logger.warning("canonical slug lookup failed for %s (%s)", model, e)
-    if slug is not None:
-        # Only successful resolution is cached; a transient lookup
-        # failure must not pin None for the whole TTL window, or
-        # every attestation in that window would fail closed.
-        _bounded_cache_put(
-            _canonical_slug_cache,
-            key,
-            (time.monotonic(), slug),
-            _MAX_SLUG_CACHE_ENTRIES,
-        )
-    return slug
+    while True:
+        cached = _bounded_cache_get(_canonical_slug_cache, key)
+        if cached is not None:
+            ttl = (
+                _NEGATIVE_SLUG_TTL_S
+                if cached[1] is None
+                else CATALOG_TTL_S
+            )
+            if time.monotonic() - cached[0] < ttl:
+                return cached[1]
+        my_flight = threading.Event()
+        try:
+            with _CATALOG_CACHE_LOCK:
+                # Double-check under the lock: a fetch that completed
+                # between the read above and this registration must be
+                # honored, or this caller becomes a duplicate leader.
+                current = _canonical_slug_cache.get(key)
+                if current is not None:
+                    ttl = (
+                        _NEGATIVE_SLUG_TTL_S
+                        if current[1] is None
+                        else CATALOG_TTL_S
+                    )
+                    if time.monotonic() - current[0] < ttl:
+                        return current[1]
+                flight = _SLUG_FLIGHTS.setdefault(key, my_flight)
+            if flight is not my_flight:
+                flight.wait()
+                continue
+            slug: str | None = None
+            try:
+                request = urllib.request.Request(
+                    f"{base_url.rstrip('/')}/model/{model}",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Accept": "application/json",
+                    },
+                )
+                with open_no_redirect(request, timeout=_FETCH_TIMEOUT_S) as response:
+                    payload = json.loads(read_bounded(response, timeout_s=_FETCH_TIMEOUT_S))
+                data = payload.get("data") if isinstance(payload, dict) else None
+                canonical = data.get("canonical_slug") if isinstance(data, dict) else None
+                if isinstance(canonical, str) and canonical.strip():
+                    # Strip so a padded slug still matches clean
+                    # generation-record model names (#863).
+                    slug = canonical.strip()
+            except Exception as e:  # noqa: BLE001 — resolution is best-effort
+                logger.warning("canonical slug lookup failed for %s (%s)", model, e)
+            # Cache both outcomes: success for the full TTL, failure for
+            # the short negative window (#2054). Every leader path reaches
+            # here, so followers waiting on the Event always re-read a
+            # populated entry rather than looping forever.
+            _bounded_cache_put(
+                _canonical_slug_cache,
+                key,
+                (time.monotonic(), slug),
+                _MAX_SLUG_CACHE_ENTRIES,
+            )
+            return slug
+        finally:
+            with _CATALOG_CACHE_LOCK:
+                if _SLUG_FLIGHTS.get(key) is my_flight:
+                    del _SLUG_FLIGHTS[key]
+            my_flight.set()
 
 
 _FETCH_TIMEOUT_S = 30.0
