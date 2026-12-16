@@ -38,9 +38,12 @@ def _slug(cluster: dict) -> str:
 def draft_rule_text(cluster: dict) -> str:
     return (
         "---\n"
-        # Escaped: "[id]" in a path is a character class to the rule matcher.
-        # ensure_ascii=False: the frontmatter parser does not decode \uXXXX.
-        f"paths: [{json.dumps(glob.escape(cluster['path']), ensure_ascii=False)}]\n"
+        "paths:\n"
+        # Block list avoids the inline comma splitter (#1940 belt);
+        # json.dumps escapes quotes/backslashes, and the parser decodes
+        # double-quoted items with json.loads. glob.escape keeps "[id]"
+        # from acting as a character class.
+        f"  - {json.dumps(glob.escape(cluster['path']), ensure_ascii=False)}\n"
         f"severity: {cluster['severity']}\n"
         "---\n"
         f"Repeated finding in {cluster['repo']} reviews: "
