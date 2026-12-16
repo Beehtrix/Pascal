@@ -210,7 +210,8 @@ def read(key: str) -> str | None:
     cache_file = cache_dir() / f"{key}.json"
     try:
         payload = json.loads(cache_file.read_text())
-    except FileNotFoundError:
+    except OSError:
+        # Missing, directory, or unreadable entry is a cache miss (#180).
         return None
     except (json.JSONDecodeError, UnicodeDecodeError):
         return None

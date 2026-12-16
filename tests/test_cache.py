@@ -162,6 +162,18 @@ def test_write_prune_never_evicts_just_written_entry(tmp_path, monkeypatch):
     assert cache.read("newkey") == "hello"
 
 
+def test_read_directory_entry_is_a_miss(tmp_path, monkeypatch):
+    """#180: an entry path that is a directory (or otherwise unreadable)
+    is a cache miss instead of raising out of read()."""
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
+    (tmp_path / "dirkey.json").mkdir()
+    assert cache.read("dirkey") is None
+    # Control: missing key stays a miss and a regular entry still reads.
+    assert cache.read("missing") is None
+    cache.write("good", "hello")
+    assert cache.read("good") == "hello"
+
+
 def test_write_fsyncs_parent_directory_after_replace(tmp_path, monkeypatch):
     """Regression #1003: the rename must be durable — parent dir fsynced."""
     monkeypatch.setenv("REVIEW_CACHE_DIR", str(tmp_path))
