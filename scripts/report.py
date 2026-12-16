@@ -20,6 +20,7 @@ import argparse
 import csv
 import json
 import os
+import sqlite3
 import sys
 import time
 
@@ -96,7 +97,11 @@ def main(argv: list[str] | None = None) -> int:
     since = None
     if args.since_days is not None:
         since = time.time() - args.since_days * 86400
-    metrics = store.review_metrics(since=since)
+    try:
+        metrics = store.review_metrics(since=since)
+    except sqlite3.Error as exc:
+        print(f"Error reading delivery ledger {db_path}: {exc}", file=sys.stderr)
+        return 1
 
     if args.format == "csv":
         writer = csv.DictWriter(
