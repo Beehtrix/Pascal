@@ -3536,6 +3536,51 @@ def test_legacy_duplicate_review_markers_converge_on_init(tmp_path):
     DeliveryStore(path)
 
 
+def test_legacy_duplicate_marker_prefers_already_posted_row_over_newer_in_flight(tmp_path):
+    """Regression #1977 review: keep-newest alone could keep a newer
+    ready/posting duplicate while an older duplicate was already posted,
+    re-markering the posted row and letting the kept in-flight row post
+    the same review a second time. The already-posted row must keep the
+    marker and every other in-flight duplicate must be blocked."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job1 = _enqueue(store, delivery_id="d1", digest="a" * 64, head_sha="a" * 40)
+    job2 = _enqueue(store, delivery_id="d2", digest="b" * 64, head_sha="b" * 40)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE review_results_legacy ("
+        "job_id TEXT PRIMARY KEY REFERENCES review_jobs(job_id), "
+        "marker TEXT NOT NULL, "
+        "result_json TEXT NOT NULL, "
+        "state TEXT NOT NULL CHECK (state IN "
+        "('dry_run', 'ready', 'posting', 'posted', 'blocked')), "
+        "review_id INTEGER, reason TEXT, "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+        "DROP TABLE review_results;"
+        "ALTER TABLE review_results_legacy RENAME TO review_results;"
+    )
+    conn.executemany(
+        "INSERT INTO review_results (job_id, marker, result_json, state, "
+        "created_at, updated_at) VALUES (?, ?, '{}', ?, ?, ?)",
+        [
+            (job1.job_id, "same-marker", "posted", 1.0, 2.0),
+            (job2.job_id, "same-marker", "ready", 3.0, 4.0),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    posted = store.get_review_result(job1.job_id)
+    newer = store.get_review_result(job2.job_id)
+    assert posted["marker"] == "same-marker"
+    assert posted["state"] == "posted"
+    assert newer["marker"] != "same-marker"
+    assert newer["state"] == "blocked"
+    assert newer["reason"] == "duplicate legacy review marker"
+
+
 @pytest.mark.parametrize(
     "table, missing_column, create_sql, index_name",
     [

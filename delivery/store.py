@@ -431,17 +431,20 @@ def _dedupe_review_result_markers(conn: sqlite3.Connection) -> None:
 
     Restoring uq_review_results_marker on a legacy table holding two
     rows with the same marker raised a raw IntegrityError inside init,
-    so the store could no longer boot. Keep the newest row per marker
-    (highest updated_at, rowid tie-break) and rewrite older duplicates
-    to a deterministic unique marker derived from the original and
-    their job_id; block in-flight (ready/posting) duplicates so they
-    cannot double-post.
+    so the store could no longer boot. Prefer keeping an already-posted
+    row per marker so a newer in-flight duplicate cannot post the same
+    review again; otherwise keep the newest row (highest updated_at,
+    rowid tie-break). Rewrite other duplicates to a deterministic
+    unique marker derived from the original and their job_id; block
+    remaining in-flight (ready/posting) duplicates so they cannot
+    double-post.
     """
     rows = conn.execute(
         "SELECT job_id, marker, state FROM review_results "
         "WHERE marker IN (SELECT marker FROM review_results "
         "GROUP BY marker HAVING COUNT(*) > 1) "
-        "ORDER BY marker, updated_at DESC, rowid DESC"
+        "ORDER BY marker, CASE WHEN state = 'posted' THEN 0 ELSE 1 END, "
+        "updated_at DESC, rowid DESC"
     ).fetchall()
     if not rows:
         return
