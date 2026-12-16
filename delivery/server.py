@@ -178,7 +178,12 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     # alone, so exotic separators (\x0b/\x0c/\x85/U+2028...) are
     # value content here too. A trailing "\r" is part of a CRLF
     # terminator, preserved byte-for-byte.
-    raw_text = path.read_bytes().decode("utf-8") if path.exists() else ""
+    # Decode with utf-8-sig like load_dotenv (#345, #2052): a BOM'd
+    # .env must not leave "\ufeff" on the first key, hiding an active
+    # REVIEW_MODEL line and appending a duplicate the loader's
+    # first-wins rule then ignores. Non-UTF-8 files raise
+    # UnicodeDecodeError, surfaced as a distinct status by the route.
+    raw_text = path.read_bytes().decode("utf-8-sig") if path.exists() else ""
     raw_pieces: list[str] = []
     if raw_text:
         parts = raw_text.split("\n")
@@ -716,8 +721,15 @@ def create_server(
                 return
             try:
                 _set_env_model(env_path, model)
+            except UnicodeDecodeError:
+                # A non-UTF-8 .env is tolerated by load_dotenv (it
+                # starts without it) but cannot be rewritten safely;
+                # name the cause instead of the generic write failure
+                # (#2052).
+                logger.exception("backup model env file is not valid UTF-8")
+                self._send(422, {"status": "env_not_utf8"})
+                return
             except (OSError, ValueError):
-                # ValueError covers UnicodeDecodeError from a non-UTF-8 .env.
                 logger.exception("backup model env write failed")
                 self._send(500, {"status": "env_write_failed"})
                 return

@@ -193,9 +193,10 @@ def test_dashboard_backup_model_persists_to_env(tmp_path):
 
         assert post("model-b", secret_header="wrong")[0] == 401
         assert post("not-a-route-model")[0] == 400
-        # Non-UTF-8 .env: structured 500, not a dropped connection.
+        # Non-UTF-8 .env: distinct 422 naming the cause, not a dropped
+        # connection or a generic write failure (#2052).
         env_path.write_bytes(b"# caf\xe9\nREVIEW_MODEL=model-a\n")
-        assert post("model-b") == (500, {"status": "env_write_failed"})
+        assert post("model-b") == (422, {"status": "env_not_utf8"})
         env_path.write_text("OTHER=keep\nREVIEW_MODEL=model-a\n")
         status, body = post("model-b")
         assert status == 200 and body["restart_required"] is True
@@ -492,6 +493,28 @@ def test_status_surfaces_worker_liveness(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_set_env_model_strips_bom_and_rewrites_first_line(tmp_path, monkeypatch):
+    """Regression #2052: a BOM'd .env (the #345 shape load_dotenv
+    supports) must have its first-line REVIEW_MODEL rewritten, not
+    duplicated behind the BOM where the loader's first-wins rule would
+    read the old value back."""
+    from delivery.server import _set_env_model
+    from engine.config import load_dotenv
+
+    monkeypatch.delenv("REVIEW_MODEL", raising=False)
+    monkeypatch.delenv("OTHER", raising=False)
+    try:
+        env_path = tmp_path / ".env"
+        env_path.write_bytes(b"\xef\xbb\xbfREVIEW_MODEL=old-model\nOTHER=keep\n")
+        _set_env_model(env_path, "new-model")
+        assert env_path.read_text() == "REVIEW_MODEL=new-model\nOTHER=keep\n"
+        load_dotenv(env_path)
+        assert os.environ.get("REVIEW_MODEL") == "new-model"
+    finally:
+        os.environ.pop("REVIEW_MODEL", None)
+        os.environ.pop("OTHER", None)
 
 
 def test_set_env_model_preserves_line_terminators_byte_for_byte(tmp_path):
