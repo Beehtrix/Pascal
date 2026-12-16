@@ -277,7 +277,7 @@ def test_comment_commands_ignore_bots_non_prs_and_non_create_actions(tmp_path):
     cases = [
         _comment_payload(user_type="Bot"),  # Pascal must never trigger itself
         _comment_payload(body="just a comment, no command"),
-        _comment_payload(action="edited"),
+        _comment_payload(action="deleted"),
     ]
     for i, payload in enumerate(cases):
         headers, raw = _request(payload, delivery=f"d-{i}", event="issue_comment")
@@ -290,6 +290,26 @@ def test_comment_commands_ignore_bots_non_prs_and_non_create_actions(tmp_path):
     headers, raw = _request(non_pr, delivery="d-nonpr", event="issue_comment")
     assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
     assert store.pending_commands() == []
+
+
+def test_edited_comment_command_is_queued_once(tmp_path):
+    """#1900: a @pascal command added/fixed by editing a comment queues
+    exactly one command; a second edit of the same comment queues none."""
+    for event in ("issue_comment", "pull_request_review_comment"):
+        store = DeliveryStore(tmp_path / f"{event}.sqlite3")
+        payload = _comment_payload(action="edited")
+        payload["pull_request"] = {"number": 17, "head": {"sha": "a" * 40}}
+        headers, raw = _request(payload, delivery=f"d-{event}-1", event=event)
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "command_queued"},
+        )
+        headers, raw = _request(payload, delivery=f"d-{event}-2", event=event)
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "command_queued"},
+        )
+        assert len(store.pending_commands()) == 1
 
 
 def test_comment_command_requires_valid_signature(tmp_path):
