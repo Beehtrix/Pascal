@@ -206,6 +206,29 @@ def test_added_line_filter_skips_non_comment_entries():
     assert rejected == []
 
 
+def test_added_line_filter_resolves_whitespace_paths_and_padded_fallback():
+    """Regression #1907: exact changed-file keys with leading/trailing
+    whitespace are accepted; padded model paths still resolve through
+    the stripped fallback and are normalized to the file key."""
+    patch = "@@ -0,0 +1 @@\n+x\n"
+    trail = _c(path="space.py ", line=1, title="trailing")
+    lead = _c(path=" lead.py", line=1, title="leading")
+    files = [
+        {"filename": "space.py ", "patch": patch},
+        {"filename": " lead.py", "patch": patch},
+    ]
+    kept, rejected = filter_added_line_comments([trail, lead], files)
+    assert [c.path for c in kept] == ["space.py ", " lead.py"]
+    assert rejected == []
+
+    padded = _c(path=" space.py", line=1, title="padded")
+    kept, rejected = filter_added_line_comments(
+        [padded], [{"filename": "space.py", "patch": patch}]
+    )
+    assert [c.path for c in kept] == ["space.py"]
+    assert rejected == []
+
+
 def test_expert_agreement_keeps_only_multi_expert_findings():
     """Two experts on the same line/title survive; a lone expert does not."""
     from engine.gate import filter_expert_agreement
