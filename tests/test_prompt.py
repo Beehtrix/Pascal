@@ -1414,6 +1414,37 @@ def test_prompt_char_budgets_are_utf8_bytes_not_codepoints_1827():
     )
 
 
+def test_utf8_budgets_tolerate_lone_surrogates_2093():
+    """Regression #2093: the #1827 byte-budget helpers encoded with
+    str.encode("utf-8") unguarded, so a lone surrogate in a patch or
+    source_context escaped build_payload_files as UnicodeEncodeError
+    (regression of #1799). They must encode with surrogatepass and
+    truncate instead: shaped payload, no raise."""
+    from engine import prompt as p
+
+    out = p.build_payload_files(
+        [{"filename": "a.py", "patch": "+x = '\ud800'\n", "status": "modified"}]
+    )
+    assert out and out[0]["path"] == "a.py"
+    assert out[0]["patch"] == "+x = '\ud800'\n"
+
+    out = p.build_payload_files(
+        [{"filename": "a.py", "patch": "+ok\n", "context": "line \ud800\n"}]
+    )
+    assert out and out[0]["path"] == "a.py"
+    assert out[0]["patch"] == "+ok\n"
+
+    # Over-cap surrogate content exercises _utf8_prefix's truncation
+    # path: it must drop the broken sequence, never raise.
+    out = p.build_payload_files(
+        [{"filename": "b.py", "patch": "+" + "\ud800" * 5000}]
+    )
+    patch = out[0]["patch"]
+    assert patch.startswith("+")
+    assert "\ud800" not in patch
+    assert len(patch.encode("utf-8", "surrogatepass")) <= p.MAX_LINE_CHARS
+
+
 def test_cap_line_chars_has_no_dead_source_parameter():
     """Regression #1942: the unused source parameter implied a per-channel
     truncation marker that never existed; remove it from the signature."""

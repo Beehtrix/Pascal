@@ -434,8 +434,13 @@ def _truncate(patch: str, max_lines: int = MAX_PATCH_LINES) -> str:
 
 
 def _utf8_len(text: str) -> int:
-    """UTF-8 byte length of text (#1827 budgets are byte-based)."""
-    return len(text.encode("utf-8"))
+    """UTF-8 byte length of text (#1827 budgets are byte-based).
+
+    Encodes with surrogatepass (#2093, mirroring engine/reviewer.py:
+    #1799): a lone surrogate in patch/source_context is measured, not
+    raised as UnicodeEncodeError.
+    """
+    return len(text.encode("utf-8", "surrogatepass"))
 
 
 def _utf8_prefix(text: str, max_bytes: int) -> str:
@@ -447,7 +452,10 @@ def _utf8_prefix(text: str, max_bytes: int) -> str:
     """
     if max_bytes <= 0:
         return ""
-    encoded = text.encode("utf-8")
+    # #2093: surrogatepass so a lone surrogate truncates instead of
+    # crashing; an incomplete or surrogate sequence is dropped by the
+    # errors-ignored decode below.
+    encoded = text.encode("utf-8", "surrogatepass")
     if len(encoded) <= max_bytes:
         return text
     return encoded[:max_bytes].decode("utf-8", "ignore")
