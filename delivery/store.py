@@ -398,6 +398,34 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
 
+def _dedupe_pascal_command_sources(conn: sqlite3.Connection) -> None:
+    """Drop duplicate pascal_commands source rows before the unique index
+    is created (#1638).
+
+    On a legacy DB where source_kind exists but the unique source index
+    was never created, accumulated duplicate (repo, source_kind,
+    source_comment_id) rows made CREATE UNIQUE INDEX fail with
+    IntegrityError inside init's transaction, wedging every startup.
+    Commands are idempotency records, so duplicates are replays: keep
+    the earliest row per source key (tie-break on rowid) and delete the
+    rest. Rows with NULL source fields are outside the partial unique
+    index and left untouched.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")}
+    if not {"repo", "source_kind", "source_comment_id", "created_at"} <= columns:
+        return
+    conn.execute(
+        "DELETE FROM pascal_commands WHERE rowid IN ("
+        "SELECT rowid FROM ("
+        "SELECT rowid, ROW_NUMBER() OVER ("
+        "PARTITION BY repo, source_kind, source_comment_id "
+        "ORDER BY created_at, rowid) AS rn "
+        "FROM pascal_commands "
+        "WHERE source_comment_id IS NOT NULL AND source_kind IS NOT NULL"
+        ") WHERE rn > 1)"
+    )
+
+
 def _execute_schema(conn: sqlite3.Connection, schema: str) -> None:
     statement = ""
     for line in schema.splitlines(keepends=True):
@@ -564,6 +592,7 @@ class DeliveryStore:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 _rescue_indexed_columns(conn)
+                _dedupe_pascal_command_sources(conn)
                 _execute_schema(conn, _SCHEMA)
                 columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(spend_caps)")
