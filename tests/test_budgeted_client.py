@@ -4241,3 +4241,129 @@ def test_budgeted_fallback_does_not_poison_ordinary_cache(tmp_path, monkeypatch)
         pin="",
     )
     assert cache_mod.read(key_a) is None  # pre-fix: "B-content" (poisoned)
+
+
+
+def _budgeted_unpriceable_fixture(tmp_path, monkeypatch, routes):
+    """Shared budget + settings + stubs for _call_route fallback tests."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="delivery-unpriceable-fallback",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="d" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    settings = Settings(
+        base_url=routes[0].base_url,
+        api_key="key",
+        model=routes[0].model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=routes,
+        max_blended_rate=10.0,
+    )
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **k: None)
+    calls = []
+
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        return "second-route-answer"
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", fake_budgeted_route)
+    return store, job, budget, settings, calls
+
+
+def test_budgeted_call_route_skips_unpriceable_route_and_tries_next(
+    tmp_path, monkeypatch
+):
+    """Regression #1980: in _call_route's budgeted loop, when re-resolution
+    of the current route raises UnpriceableRoute (unpriceable catalog row)
+    and another route remains, skip it and try the next route instead of
+    aborting the review."""
+    routes = (
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("unpriceable-model",),
+        ),
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("good-model",),
+        ),
+    )
+    store, job, budget, settings, calls = _budgeted_unpriceable_fixture(
+        tmp_path, monkeypatch, routes
+    )
+
+    def select(base_url, models, *_a, **_kw):
+        if tuple(models) == ("unpriceable-model",):
+            return None
+        return ("good-model", "GoodProvider", 0.000001)
+
+    monkeypatch.setattr(client_mod.providers, "select_target", select)
+
+    result = client_mod._call_route(
+        routes[0],
+        [{"role": "user", "content": "hi"}],
+        settings,
+        "unpriceable-model",
+        None,
+        None,
+        "v5",
+        list(routes),
+        budget,
+        0,
+        None,
+    )
+
+    assert result == "second-route-answer"
+    assert calls == [(1, "good-model", "GoodProvider")]
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+def test_budgeted_call_route_unpriceable_last_route_propagates(
+    tmp_path, monkeypatch
+):
+    """Regression #1980: a single unpriceable route has no next route to
+    fall through to, so UnpriceableRoute propagates without any send."""
+    route = Route(
+        provider="openrouter",
+        base_url="https://openrouter.ai/api/v1",
+        api_key="key",
+        models=("unpriceable-model",),
+    )
+    store, job, budget, settings, calls = _budgeted_unpriceable_fixture(
+        tmp_path, monkeypatch, (route,)
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "select_target", lambda *a, **kw: None
+    )
+
+    with pytest.raises(UnpriceableRoute, match="no eligible priced provider"):
+        client_mod._call_route(
+            route,
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "unpriceable-model",
+            None,
+            None,
+            "v5",
+            [route],
+            budget,
+            0,
+            None,
+        )
+
+    assert calls == []
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
