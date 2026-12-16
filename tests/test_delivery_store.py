@@ -761,6 +761,157 @@ def test_resurrection_leaves_journalled_reservation_for_recovery(tmp_path):
     assert attempt["details"]["generation_id"] == "gen-1"
 
 
+def _reconcile_enqueue(store):
+    return store.enqueue_review(
+        delivery_id=f"reconcile:owner/repo#17:{'a' * 40}:v5",
+        payload_sha256="d" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+    )
+
+
+def test_reconcile_replay_resurrects_aged_unsettled_blocked_job(tmp_path):
+    """#2031 (live #2008/#2010/#2011): a transient post-reservation
+    failure blocks the job with no result and an identity-less
+    reserved attempt. Once that reservation is aged past the orphan
+    bound, the reconcile sweep resurrects the head itself — both on
+    the sweep's first delivery for the head and on an exact replay
+    of it (the deterministic reconcile delivery_id used to dedupe
+    onto the dead row forever) — settling the orphan at its bound
+    through the existing #1838 machinery."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=True)
+    res = _reconcile_enqueue(store)
+    assert res.job_id == first.job_id and res.created is False
+    assert res.duplicate_delivery is False
+    orphan = store.spend_attempts(first.job_id)[0]
+    assert orphan["state"] == "settled" and orphan["actual_usd"] == "0.10"
+    assert orphan["details"]["resurrection_superseded"] is True
+    # Blocked again with a second aged orphan; the exact reconcile
+    # replay (same delivery_id + digest) resurrects once more.
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-2", "0.10", request_fingerprint="b" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=True)
+    replay = _reconcile_enqueue(store)
+    assert replay.job_id == first.job_id and replay.created is False
+    assert replay.duplicate_delivery is False
+    states = {a["attempt_id"]: a["state"] for a in store.spend_attempts(first.job_id)}
+    assert states == {"orphan-1": "settled", "orphan-2": "settled"}
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.job_id == first.job_id
+    assert claim.attempt == 1
+
+
+def test_reconcile_replay_ignores_fresh_reserved_blocked_job(tmp_path):
+    """#2031 bound: a blocked job whose reserved attempt is younger
+    than the orphan bound is NOT sweep-resurrected (the send may
+    still be in flight) — neither on first delivery nor on replay."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=False)
+    _reconcile_enqueue(store)
+    assert store.spend_attempts(first.job_id)[0]["state"] == "reserved"
+    assert store.claim_next(worker_id="w") is None
+    replay = _reconcile_enqueue(store)
+    assert replay.duplicate_delivery is True
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_reconcile_replay_ignores_breached_blocked_job(tmp_path):
+    """#2031 bound: a breach attempt keeps the job terminal — the
+    sweep never resurrects a breached budget, aged reservation or
+    not."""
+    import time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE spend_attempts SET state = 'breach', created_at = ? "
+        "WHERE job_id = ?",
+        (time.time() - 7200, first.job_id),
+    )
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 5 "
+        "WHERE job_id = ?",
+        (first.job_id,),
+    )
+    conn.commit()
+    conn.close()
+    _reconcile_enqueue(store)
+    assert store.spend_attempts(first.job_id)[0]["state"] == "breach"
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_reconcile_replay_prior_hit_with_unmatched_job_still_enqueues(tmp_path):
+    """#2031 review: a reconcile replay whose prior delivery points at a
+    job the current (repo, number, head, version, pass_mode) lookup does
+    not match must fall through to normal job creation instead of being
+    swallowed as a duplicate without a job row or delivery insert."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    replay_id = f"reconcile:owner/repo#17:{'a' * 40}:v5"
+    first = _enqueue(
+        store,
+        delivery_id=replay_id,
+        digest="d" * 64,
+        pass_mode="per_file",
+    )
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=True)
+    res = _reconcile_enqueue(store)
+    assert res.created is True and res.job_id != first.job_id
+    assert res.duplicate_delivery is False
+    conn = sqlite3.connect(store.path)
+    rows = conn.execute(
+        "SELECT job_id FROM review_jobs WHERE state = 'queued'"
+    ).fetchall()
+    delivery_job = conn.execute(
+        "SELECT job_id FROM webhook_deliveries WHERE delivery_id = ?",
+        (replay_id,),
+    ).fetchone()
+    conn.close()
+    assert [r[0] for r in rows] == [res.job_id]
+    assert delivery_job == (res.job_id,)
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.job_id == res.job_id
+    assert claim.number == 17 and claim.pass_mode == "single"
+
+
 def test_resurrection_supersedes_settled_invalid_attempt(tmp_path):
     """#1904 (live #1894/#1895): a settled-but-unattested attempt
     (money accounted, attestation refused) blocks an explicitly

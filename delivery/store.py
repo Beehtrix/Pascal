@@ -70,6 +70,39 @@ def _is_finite(value) -> bool:
         return False
 
 
+def _aged_unsettled_block(conn, job_id: str, now: float) -> bool:
+    """True when a blocked, result-less job's money state is exactly
+    the aged-unsettled shape (#2031): at least one reserved spend
+    attempt, every reservation older than
+    RESURRECTION_ORPHAN_MIN_AGE_S (corrupt created_at counts as aged,
+    mirroring #1871), no breach attempt, and no settled-but-
+    unattested attempt (those stay explicit-retry-only per #1904).
+    Deterministic pre-result refusals cannot match: they block
+    before any reservation exists, or save a result row first."""
+    reserved: list = []
+    for state, created_at, details_json in conn.execute(
+        "SELECT state, created_at, details_json FROM spend_attempts "
+        "WHERE job_id = ?",
+        (job_id,),
+    ):
+        if state == "breach":
+            return False
+        if state == "reserved":
+            reserved.append(created_at)
+        elif state == "settled":
+            details = _loads_spend_details(details_json)
+            if (
+                details.get("attestation_valid") is not True
+                and details.get("resurrection_superseded") is not True
+            ):
+                return False
+    return bool(reserved) and all(
+        not _is_finite(created_at)
+        or now - created_at >= RESURRECTION_ORPHAN_MIN_AGE_S
+        for created_at in reserved
+    )
+
+
 def _json_number(value):
     """A numeric column value that survives json.dumps (#1629, #1644).
 
@@ -1518,13 +1551,47 @@ class DeliveryStore:
                 "WHERE delivery_id = ?",
                 (delivery_id,),
             ).fetchone()
+            prior_hit = False
             if prior:
                 if prior[0] != payload_sha256:
                     raise DeliveryConflict(
                         "delivery id reused with a different payload"
                     )
-                conn.commit()
-                return EnqueueResult(prior[1], created=False, duplicate_delivery=True)
+                # #2031: a reconcile replay is the sweep re-observing
+                # the same head under a deterministic delivery_id,
+                # not a redelivery storm. When the prior job is
+                # resurrectable (dead-lettered, or blocked-no-result
+                # in the aged-unsettled money shape), fall through
+                # to the resurrection evaluation below instead of
+                # deduping onto the dead row forever. Webhook and
+                # command replays keep the exact-replay early return.
+                prior_state = conn.execute(
+                    "SELECT state FROM review_jobs WHERE job_id = ?",
+                    (prior[1],),
+                ).fetchone()
+                if (
+                    delivery_id.startswith("reconcile:")
+                    and prior_state is not None
+                    and (
+                        prior_state[0] == "failed"
+                        or (
+                            prior_state[0] == "blocked"
+                            and conn.execute(
+                                "SELECT 1 FROM review_results "
+                                "WHERE job_id = ?",
+                                (prior[1],),
+                            ).fetchone()
+                            is None
+                            and _aged_unsettled_block(conn, prior[1], now)
+                        )
+                    )
+                ):
+                    prior_hit = True
+                else:
+                    conn.commit()
+                    return EnqueueResult(
+                        prior[1], created=False, duplicate_delivery=True
+                    )
 
             row = conn.execute(
                 "SELECT job_id, allow_draft, state FROM review_jobs "
@@ -1533,6 +1600,7 @@ class DeliveryStore:
                 (repo, number, head_sha, prompt_version, pass_mode),
             ).fetchone()
             created = row is None
+            resurrect = False
             if created:
                 job_id = uuid.uuid4().hex
                 conn.execute(
@@ -1599,10 +1667,28 @@ class DeliveryStore:
                     ).fetchone()
                     is not None
                 )
-                if not has_result and (
+                resurrect = not has_result and (
                     row[2] == "failed"
-                    or (row[2] == "blocked" and (explicit_retry or allow_draft))
-                ):
+                    or (
+                        row[2] == "blocked"
+                        and (
+                            explicit_retry
+                            or allow_draft
+                            # #2031: the sweep may resurrect the
+                            # aged-unsettled shape only — a transient
+                            # post-reservation failure (e.g. one 502
+                            # after the send) blocked the job with no
+                            # result and no deterministic answer, and
+                            # the head otherwise stays unreviewable
+                            # until the next push or a manual command.
+                            or (
+                                delivery_id.startswith("reconcile:")
+                                and _aged_unsettled_block(conn, job_id, now)
+                            )
+                        )
+                    )
+                )
+                if resurrect:
                     conn.execute(
                         "UPDATE review_jobs SET state = 'queued', "
                         "attempt_count = 0, lease_owner = NULL, "
@@ -1720,14 +1806,29 @@ class DeliveryStore:
                                     settled_id,
                                 ),
                             )
-            conn.execute(
-                "INSERT INTO webhook_deliveries "
-                "(delivery_id, payload_sha256, job_id, received_at) "
-                "VALUES (?, ?, ?, ?)",
-                (delivery_id, payload_sha256, job_id, now),
-            )
+            if not prior_hit:
+                conn.execute(
+                    "INSERT INTO webhook_deliveries "
+                    "(delivery_id, payload_sha256, job_id, received_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (delivery_id, payload_sha256, job_id, now),
+                )
+            elif created:
+                # #2031 review: the prior delivery pointed at a job
+                # this lookup did not match and a fresh job was
+                # created; re-point the delivery row so the new job
+                # stays linked and future replays track it.
+                conn.execute(
+                    "UPDATE webhook_deliveries SET job_id = ? "
+                    "WHERE delivery_id = ?",
+                    (job_id, delivery_id),
+                )
             conn.commit()
-            return EnqueueResult(job_id, created=created, duplicate_delivery=False)
+            return EnqueueResult(
+                job_id,
+                created=created,
+                duplicate_delivery=prior_hit and not created and not resurrect,
+            )
         except Exception:
             conn.rollback()
             raise
