@@ -5697,11 +5697,55 @@ def test_reconcile_retry_pass_relists_failed_repo(tmp_path):
     t0 = time.time()
     worker._maybe_reconcile(t0)
     assert worker._last_reconcile_at == t0 - (300.0 - 60.0)
+    first_window = {r for r, _ in github.list_calls}
     github.list_calls.clear()
     github._pulls_by_repo = {}
     worker._maybe_reconcile(t0 + 60.0)
-    assert failing in {r for r, _ in github.list_calls}
+    retried = [r for r, _ in github.list_calls]
+    assert failing in retried
     assert worker._last_reconcile_at == t0 + 60.0
+    # #1787 review: the cursor still rotated, so the tail is not
+    # starved alongside the carried failing repo.
+    assert len(retried) == 20
+    assert len(set(retried) - first_window) == 19
+
+
+def test_reconcile_permanently_failing_repo_does_not_pin_window(tmp_path):
+    """Pascal on #1787: a permanently failing repo must not freeze the
+    cursor and starve repos past the first window."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i in range(60):
+        store.enqueue_review(
+            delivery_id=f"seed-{i}",
+            payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}",
+            number=1,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v15",
+            pass_mode="single",
+        )
+    known = store.known_repos()
+    failing = known[0][0]
+    github = _ListFakeGitHub({failing: RuntimeError("revoked")})
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    first_window = {r for r, _ in github.list_calls}
+    github.list_calls.clear()
+    worker._maybe_reconcile(t0 + 60.0)
+    retried = [r for r, _ in github.list_calls]
+    assert failing in retried
+    # Only the carried failing repo occupies the retry slot; the other
+    # 19 come from the next window, so tail repos are reached.
+    assert len(set(retried) - first_window) == 19
+    assert worker._reconcile_cursor == 40
 
 
 def test_reconcile_non_list_response_is_failed_pass(tmp_path):

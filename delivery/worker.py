@@ -577,6 +577,7 @@ class DeliveryWorker:
         self._reconcile_cursor: int = 0
         self._reconcile_pair_failures: dict[tuple[str, int], int] = {}
         self._reconcile_pair_next_try: dict[tuple[str, int], float] = {}
+        self._reconcile_retry: list[tuple[str, int]] = []
 
     @staticmethod
     def _validate_budget(budget_usd) -> Decimal:
@@ -733,12 +734,25 @@ class DeliveryWorker:
         # different repos and a dormant repo past the first window
         # is still eventually scanned. Wraps when the tail is done.
         total = len(known)
-        window = known[:_RECONCILE_MAX_REPOS]
-        offset = 0
         rotated = total > _RECONCILE_MAX_REPOS
+        offset = self._reconcile_cursor % total if total else 0
         if rotated:
-            offset = self._reconcile_cursor % total
-            window = (known[offset:] + known[:offset])[:_RECONCILE_MAX_REPOS]
+            ordered = known[offset:] + known[:offset]
+        else:
+            ordered = list(known)
+        # #1787: carry repos whose list call failed on the previous pass
+        # to the front of this window so the bounded 60s retry re-lists
+        # them, while still advancing the rotating cursor so a
+        # permanently sick repo cannot pin the window and starve the
+        # tail.
+        carried = [pair for pair in self._reconcile_retry if pair in known]
+        carried_set = set(carried)
+        window = (carried + [pair for pair in ordered if pair not in carried_set])[
+            :_RECONCILE_MAX_REPOS
+        ]
+        if rotated:
+            self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
+        failed_repos: list[tuple[str, int]] = []
         for repo, installation_id in window:
             # Enqueue budget spent: stop listing further repos too, not
             # just enqueueing from them (each list_open is paginated).
@@ -759,6 +773,7 @@ class DeliveryWorker:
             except Exception as exc:  # noqa: BLE001 — per-repo degrade
                 failed = True
                 self._record_reconcile_pair_failure(pair, now)
+                failed_repos.append((repo, installation_id))
                 logger.warning(
                     "reconciliation list failed for %s (installation %s: %s);"
                     " backing off pair",
@@ -770,6 +785,7 @@ class DeliveryWorker:
             if not isinstance(pulls, list):
                 failed = True  # malformed response = failed pass (Pascal, PR #1774)
                 self._record_reconcile_pair_failure(pair, now)
+                failed_repos.append((repo, installation_id))
                 logger.warning(
                     "reconciliation list for %s was not a list; backing off pair",
                     repo,
@@ -787,14 +803,10 @@ class DeliveryWorker:
         # failing repo waits a bounded retry delay instead of being
         # stale (= every-tick rescan of up to 20 repos against a
         # permanently sick API, e.g. a revoked installation).
+        self._reconcile_retry = failed_repos
         if failed:
             self._last_reconcile_at = self._reconcile_failed_at(now)
-            # #1787: keep the cursor where it was on a failed pass so
-            # the bounded 60s retry re-lists the failed repo instead
-            # of skipping ahead to the next window.
         else:
-            if rotated:
-                self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
             self._last_reconcile_at = now
         if enqueued:
             logger.info("reconciliation enqueued %s missed review(s)", enqueued)
