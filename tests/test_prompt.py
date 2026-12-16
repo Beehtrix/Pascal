@@ -1326,20 +1326,92 @@ def test_cap_patch_chars_tiny_cap_no_blank_line_151():
 def test_cap_line_chars_never_exceeds_max_1826():
     """Regression #1826: _cap_line_chars appended the ellipsis after
     slicing to MAX_LINE_CHARS, emitting 2001-char lines. The result
-    must stay <= MAX_LINE_CHARS, ellipsis included, and
-    build_payload_files must not emit overlong lines either."""
+    must stay <= MAX_LINE_CHARS UTF-8 bytes (#1827), ellipsis included,
+    and build_payload_files must not emit overlong lines either."""
     from engine.prompt import MAX_LINE_CHARS, _cap_line_chars, build_payload_files
 
     out = _cap_line_chars("x" * 5000)
-    assert max(len(line) for line in out.splitlines()) <= MAX_LINE_CHARS
+    assert max(len(line.encode("utf-8")) for line in out.splitlines()) <= MAX_LINE_CHARS
     assert out.endswith("…")
-    assert len(out) == MAX_LINE_CHARS
+    assert len(out.encode("utf-8")) == MAX_LINE_CHARS
     short = "y" * 10
     assert _cap_line_chars(short) == short
     exactly = "z" * MAX_LINE_CHARS
     assert _cap_line_chars(exactly) == exactly
     payload = build_payload_files([{"path": "a.py", "patch": "+" + "x" * 5000}])
-    assert all(len(line) <= MAX_LINE_CHARS for line in payload[0]["patch"].splitlines())
+    assert all(
+        len(line.encode("utf-8")) <= MAX_LINE_CHARS
+        for line in payload[0]["patch"].splitlines()
+    )
+
+
+def test_prompt_char_budgets_are_utf8_bytes_not_codepoints_1827():
+    """Regression #1827: a non-ASCII diff/context must be bounded by
+    UTF-8 bytes, not code points. A 100k CJK-char line used to ship
+    6k bytes (3x the 2k-char cap's intent); the line, per-file and
+    total patch/context bounds must hold in bytes and slicing must
+    stay on code-point boundaries (valid UTF-8, no replacement chars)."""
+    from engine import prompt as p
+
+    def u8(text: str) -> int:
+        return len(text.encode("utf-8"))
+
+    out = p.build_payload_files([{"path": "cjk.js", "patch": "+" + "漢" * 100_000}])
+    patch = out[0]["patch"]
+    assert u8(patch) <= p.MAX_LINE_CHARS
+    assert patch.encode("utf-8").decode("utf-8") == patch
+    assert "\ufffd" not in patch
+
+    # Per-file patch cap in bytes (many CJK lines, under the line cap).
+    line = "+" + "漢" * 500  # 1501 bytes, under MAX_LINE_CHARS
+    out = p.build_payload_files(
+        [{"path": "cjk.js", "patch": "\n".join([line] * 200)}]
+    )
+    patch = out[0]["patch"]
+    assert u8(patch) <= p.MAX_PATCH_CHARS
+    assert patch.encode("utf-8").decode("utf-8") == patch
+
+    # Total patch budget across files in bytes.
+    files = [
+        {"path": f"f{i}.js", "patch": "\n".join([line] * 100)}
+        for i in range(6)
+    ]
+    out = p.build_payload_files(files)
+    total = sum(u8(e["patch"]) for e in out)
+    assert total <= p.MAX_TOTAL_PATCH_CHARS
+    assert all(e["patch"].encode("utf-8").decode("utf-8") == e["patch"] for e in out)
+
+    # Context caps in bytes, single file and across files.
+    ctx_line = "漢" * 500
+    out = p.build_payload_files(
+        [
+            {
+                "path": "cjk.js",
+                "patch": "+x = 1",
+                "context": "\n".join([ctx_line] * 200),
+            }
+        ]
+    )
+    ctx = out[0]["source_context"]
+    assert u8(ctx) <= p.MAX_CONTEXT_CHARS
+    assert ctx.encode("utf-8").decode("utf-8") == ctx
+
+    files = [
+        {
+            "path": f"f{i}.js",
+            "patch": "+x = 1",
+            "context": "\n".join([ctx_line] * 100),
+        }
+        for i in range(6)
+    ]
+    out = p.build_payload_files(files)
+    contexts = [e.get("source_context", "") for e in out]
+    assert sum(u8(c) for c in contexts) <= p.MAX_TOTAL_CONTEXT_CHARS
+    assert all(
+        u8(c) <= p.MAX_CONTEXT_CHARS
+        and c.encode("utf-8").decode("utf-8") == c
+        for c in contexts
+    )
 
 
 def test_cap_line_chars_has_no_dead_source_parameter():
