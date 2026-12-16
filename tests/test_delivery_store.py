@@ -3656,3 +3656,37 @@ def test_legacy_review_results_index_on_dropped_extra_column_does_not_wedge(tmp_
     job = _enqueue(store)
     assert store.save_review_result(job.job_id, "marker-1", {"comments": []})
     assert store.begin_review_post(job.job_id, "marker-1") is True
+
+
+def test_duplicate_pascal_commands_sources_dedupe_before_unique_index(tmp_path):
+    """Regression #1638: on a legacy DB where source_kind exists but the
+    unique source index was never created, accumulated duplicate
+    (repo, source_kind, source_comment_id) rows made CREATE UNIQUE INDEX
+    raise IntegrityError inside init, wedging every startup. Init must
+    keep the earliest row per source key and delete the rest."""
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pascal_commands ("
+            "command_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+            "number INTEGER NOT NULL CHECK (number > 0), "
+            "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+            "command TEXT NOT NULL CHECK (command IN ('review', 'explain')), "
+            "argument TEXT, actor TEXT, source_comment_id INTEGER, "
+            "source_kind TEXT, created_at REAL NOT NULL, "
+            "processed_at REAL, claimed_at REAL, claim_token TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO pascal_commands (command_id, repo, number, "
+            "installation_id, command, source_comment_id, source_kind, "
+            "created_at) VALUES (?, 'owner/repo', 17, 3, 'review', 555, "
+            "'issue_comment', ?)",
+            [("earliest", 1.0), ("later", 2.0)],
+        )
+        conn.commit()
+
+    store = DeliveryStore(path)
+    pending = store.pending_commands()
+    assert [p["command_id"] for p in pending] == ["earliest"]
+    # Reopening after convergence is a stable no-op.
+    DeliveryStore(path)
