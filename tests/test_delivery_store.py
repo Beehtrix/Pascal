@@ -3780,3 +3780,91 @@ def test_nonunique_source_index_with_duplicate_rows_converges(tmp_path):
         source_comment_id=556,
         source_kind="issue_comment",
     )
+
+
+def test_legacy_comment_feedback_without_primary_key_converges(tmp_path):
+    """Regression #1640: a legacy comment_feedback table without the
+    composite PRIMARY KEY opened fine but every record_feedback raised
+    ON CONFLICT arbiter error (silently swallowed by the worker). Init
+    must restore uniqueness on the feedback key."""
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE comment_feedback ("
+            "repo TEXT NOT NULL, number INTEGER NOT NULL, "
+            "comment_id INTEGER NOT NULL, sentiment TEXT NOT NULL, "
+            "reaction_count INTEGER NOT NULL DEFAULT 0, "
+            "updated_at REAL NOT NULL)"
+        )
+        conn.commit()
+
+    store = DeliveryStore(path)
+    store.record_feedback(
+        repo="owner/repo",
+        number=17,
+        comment_id=101,
+        sentiment="positive",
+        reaction_count=3,
+        finding_key="k",
+        path="a.py",
+        finding_title="Bug",
+        now=100.0,
+    )
+    store.record_feedback(
+        repo="owner/repo",
+        number=17,
+        comment_id=101,
+        sentiment="positive",
+        reaction_count=4,
+        finding_key="k",
+        path="a.py",
+        finding_title="Bug",
+        now=101.0,
+    )
+    memory = store.feedback_memory("owner/repo")
+    assert memory[0]["positive"] == 4
+
+
+def test_legacy_comment_feedback_duplicates_dedupe_before_unique(tmp_path):
+    """Regression #1640: duplicate feedback keys accumulated without the
+    PK must be deduped (keeping the latest row) before the unique index
+    is created, or init would fail with IntegrityError."""
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE comment_feedback ("
+            "repo TEXT NOT NULL, number INTEGER NOT NULL, "
+            "comment_id INTEGER NOT NULL, sentiment TEXT NOT NULL, "
+            "reaction_count INTEGER NOT NULL DEFAULT 0, "
+            "updated_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO comment_feedback (repo, number, comment_id, "
+            "sentiment, reaction_count, updated_at) VALUES "
+            "('owner/repo', 17, 101, 'positive', 2, 10), "
+            "('owner/repo', 17, 101, 'positive', 5, 20)"
+        )
+        conn.commit()
+
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        row = conn.execute(
+            "SELECT reaction_count FROM comment_feedback "
+            "WHERE repo='owner/repo' AND number=17 AND comment_id=101 "
+            "AND sentiment='positive'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row == (5,)
+    # Now upsert works against the restored unique key.
+    store.record_feedback(
+        repo="owner/repo",
+        number=17,
+        comment_id=101,
+        sentiment="positive",
+        reaction_count=6,
+        finding_key="k",
+        path="a.py",
+        finding_title="Bug",
+    )

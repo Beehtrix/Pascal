@@ -709,6 +709,39 @@ class DeliveryStore:
                         conn.execute(
                             f"ALTER TABLE comment_feedback ADD COLUMN {column} {ddl}"
                         )
+                # #1640: a legacy comment_feedback table created without
+                # the composite PRIMARY KEY opened fine, but every
+                # record_feedback raised ON CONFLICT arbiter error
+                # (silently swallowed by the worker). Detect the unique
+                # key structurally via index_list/index_info and, when
+                # absent, dedupe (keeping the latest observation per
+                # key) then restore it as an explicit unique index.
+                feedback_key_unique = False
+                for _idx in conn.execute("PRAGMA index_list(comment_feedback)"):
+                    # (seq, name, unique, origin, partial)
+                    if not _idx[2]:
+                        continue
+                    _cols = [
+                        r[2]
+                        for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
+                    ]
+                    if _cols == ["repo", "number", "comment_id", "sentiment"]:
+                        feedback_key_unique = True
+                        break
+                if not feedback_key_unique:
+                    conn.execute(
+                        "DELETE FROM comment_feedback WHERE rowid IN ("
+                        "SELECT rowid FROM ("
+                        "SELECT rowid, ROW_NUMBER() OVER ("
+                        "PARTITION BY repo, number, comment_id, sentiment "
+                        "ORDER BY updated_at DESC, rowid DESC) AS rn "
+                        "FROM comment_feedback"
+                        ") WHERE rn > 1)"
+                    )
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_comment_feedback_key "
+                        "ON comment_feedback(repo, number, comment_id, sentiment)"
+                    )
                 budget_columns = {
                     row[1] for row in conn.execute("PRAGMA table_info(review_budgets)")
                 }
