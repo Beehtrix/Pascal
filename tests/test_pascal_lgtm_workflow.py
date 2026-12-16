@@ -346,3 +346,43 @@ def test_same_repo_partial_longer_marker_does_not_match_40_hex_head(
     )
     assert code == 0
     assert _posted_state(calls) == "failure"
+
+
+def test_forged_bare_marker_does_not_fail_valid_wrapped_approval(
+    tmp_path: Path,
+) -> None:
+    """#1802: a plain-text pascal:lgtm token earlier in the body (e.g.
+    echoed model summary) must not shadow the real appended marker."""
+    body = (
+        f"pascal:lgtm:{REPO}#{PR_NUMBER}:{'b' * 40} summary "
+        f"<!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{HEAD_SHA} -->"
+    )
+    code, calls = _run_gate(
+        tmp_path, head_repo=REPO, reviews_pages=[[_review("APPROVED", body=body)]]
+    )
+    assert code == 0
+    assert _posted_state(calls) == "success"
+
+
+def test_bare_marker_without_comment_wrapper_does_not_pass(tmp_path: Path) -> None:
+    """#1802: only the real HTML-comment-wrapped marker counts."""
+    body = f"summary pascal:lgtm:{REPO}#{PR_NUMBER}:{HEAD_SHA} done"
+    code, calls = _run_gate(
+        tmp_path, head_repo=REPO, reviews_pages=[[_review("APPROVED", body=body)]]
+    )
+    assert code == 0
+    assert _posted_state(calls) == "failure"
+
+
+def test_any_wrapped_marker_matching_pr_and_head_passes(tmp_path: Path) -> None:
+    """#1802: matching scans every wrapped marker instead of taking the
+    first one."""
+    body = (
+        f"<!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{'b' * 40} --> "
+        f"<!-- pascal:lgtm:{REPO}#{PR_NUMBER}:{HEAD_SHA} -->"
+    )
+    code, calls = _run_gate(
+        tmp_path, head_repo=REPO, reviews_pages=[[_review("APPROVED", body=body)]]
+    )
+    assert code == 0
+    assert _posted_state(calls) == "success"
