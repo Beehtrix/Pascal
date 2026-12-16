@@ -3287,7 +3287,10 @@ class DeliveryStore:
                 rows = conn.execute(
                     "SELECT r.created_at, j.number, j.repo FROM review_results r "
                     "CROSS JOIN review_jobs j ON j.job_id = r.job_id "
-                    "WHERE r.state = 'posted' ORDER BY r.created_at DESC LIMIT ?",
+                    "WHERE r.state = 'posted' "
+                    "AND typeof(r.created_at) IN ('integer', 'real') "
+                    "AND r.created_at > -9e999 AND r.created_at < 9e999 "
+                    "ORDER BY r.created_at DESC LIMIT ?",
                     (walk_limit,),
                 )
                 newest: dict[int, float] = {}
@@ -3295,14 +3298,20 @@ class DeliveryStore:
                 scanned = 0
                 for created_at, number, result_repo in rows:
                     scanned += 1
+                    # Corrupt timestamps (TEXT/BLOB/non-finite) cannot
+                    # be compared or negated for the sort (#1969);
+                    # skip them instead of crashing the walk.
+                    timestamp = _json_number(created_at)
+                    if timestamp is None:
+                        continue
                     # Finish the full timestamp cohort before picking ties.
-                    if cutoff is not None and created_at < cutoff:
+                    if cutoff is not None and timestamp < cutoff:
                         window_complete = True
                         break
                     if result_repo == repo and number not in newest:
-                        newest[number] = created_at
+                        newest[number] = timestamp
                         if len(newest) == limit:
-                            cutoff = created_at
+                            cutoff = timestamp
                 else:
                     # At the cap, we may have missed either a PR or a tie.
                     window_complete = scanned < walk_limit
@@ -3313,6 +3322,8 @@ class DeliveryStore:
                 "SELECT j.number FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND r.state = 'posted' "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
                 "GROUP BY j.number ORDER BY MAX(r.created_at) DESC, j.number LIMIT ?",
                 (repo, limit),
             ).fetchall()
