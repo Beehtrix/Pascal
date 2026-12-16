@@ -1558,11 +1558,6 @@ class DeliveryStore:
             ).fetchone()
             created = row is None
             resurrect = False
-            if prior_hit and created:
-                conn.commit()
-                return EnqueueResult(
-                    prior[1], created=False, duplicate_delivery=True
-                )
             if created:
                 job_id = uuid.uuid4().hex
                 conn.execute(
@@ -1779,7 +1774,7 @@ class DeliveryStore:
             return EnqueueResult(
                 job_id,
                 created=created,
-                duplicate_delivery=prior_hit and not resurrect,
+                duplicate_delivery=prior_hit and not created and not resurrect,
             )
         except Exception:
             conn.rollback()

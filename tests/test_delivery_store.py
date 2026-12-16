@@ -872,6 +872,41 @@ def test_reconcile_replay_ignores_breached_blocked_job(tmp_path):
     assert store.claim_next(worker_id="w") is None
 
 
+def test_reconcile_replay_prior_hit_with_unmatched_job_still_enqueues(tmp_path):
+    """#2031 review: a reconcile replay whose prior delivery points at a
+    job the current (repo, number, head, version, pass_mode) lookup does
+    not match must fall through to normal job creation instead of being
+    swallowed as a duplicate without a job row or delivery insert."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    replay_id = f"reconcile:owner/repo#17:{'a' * 40}:v5"
+    first = _enqueue(
+        store,
+        delivery_id=replay_id,
+        digest="d" * 64,
+        pass_mode="per_file",
+    )
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "orphan-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    _block_with_orphan(store, first.job_id, aged=True)
+    res = _reconcile_enqueue(store)
+    assert res.created is True and res.job_id != first.job_id
+    assert res.duplicate_delivery is False
+    conn = sqlite3.connect(store.path)
+    rows = conn.execute(
+        "SELECT job_id FROM review_jobs WHERE state = 'queued'"
+    ).fetchall()
+    conn.close()
+    assert [r[0] for r in rows] == [res.job_id]
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.job_id == res.job_id
+    assert claim.number == 17 and claim.pass_mode == "single"
+
+
 def test_resurrection_supersedes_settled_invalid_attempt(tmp_path):
     """#1904 (live #1894/#1895): a settled-but-unattested attempt
     (money accounted, attestation refused) blocks an explicitly
