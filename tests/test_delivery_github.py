@@ -1958,3 +1958,33 @@ def test_split_diff_patches_crlf_same_shape_as_lf():
     assert GitHubApp._split_diff_patches(lf.replace("\n", "\r\n")) == {
         "x.py": "@@ -1 +1 @@\n-a\n+b"
     }
+
+
+@pytest.mark.parametrize("header", ["diff --cc ", "diff --combined "])
+def test_split_diff_patches_keys_combined_diff_sections(header):
+    """Regression #2095: _split_diff_patches recognised only
+    diff --git headers, so a diff --cc / diff --combined section was
+    folded into the previous file's hunks and its own path was never
+    keyed."""
+    diff = (
+        "diff --git a/one.py b/one.py\n"
+        "--- a/one.py\n+++ b/one.py\n"
+        "@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        f"{header}two.py\n"
+        "index aaa,bbb..ccc\n"
+        "--- a/two.py\n+++ b/two.py\n"
+        "@@@ -1,1 -1,1 +1,2 @@@\n++y = 3\n"
+    )
+    assert GitHubApp._split_diff_patches(diff) == {
+        "one.py": "@@ -1 +1 @@\n-x = 1\n+x = 2",
+        "two.py": "@@@ -1,1 -1,1 +1,2 @@@\n++y = 3",
+    }
+    # Without ---/+++ headers the combined header's own path keys it.
+    bare = (
+        f"{header}dir/quoted name.py\n"
+        "index aaa,bbb..ccc\n"
+        "@@@ -1,1 -1,1 +1,2 @@@\n++y = 3\n"
+    )
+    assert GitHubApp._split_diff_patches(bare) == {
+        "dir/quoted name.py": "@@@ -1,1 -1,1 +1,2 @@@\n++y = 3"
+    }
