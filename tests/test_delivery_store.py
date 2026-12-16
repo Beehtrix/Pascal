@@ -4518,15 +4518,19 @@ def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_pat
     newest timestamp, and ORDER BY newest activity drives the order."""
     path = tmp_path / "delivery.sqlite3"
     store = DeliveryStore(path)
-    for repo, installation_id in (
-        ("old/repo", 1),
-        ("new/repo", 2),
-        ("both/repo", 4),
+    for repo, installation_id, number in (
+        ("old/repo", 1, 1),
+        ("new/repo", 2, 2),
+        ("both/repo", 4, 4),
+        # Same repo under two installations: a repo-only GROUP BY would
+        # collapse these two pairs into one and fail the assertion below.
+        ("old/repo", 5, 5),
     ):
         _enqueue(
             store,
             delivery_id=f"d-{installation_id}",
             repo=repo,
+            number=number,
             installation_id=installation_id,
         )
     store.record_command(
@@ -4538,10 +4542,11 @@ def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_pat
     conn = sqlite3.connect(path)
     try:
         conn.execute(
-            "UPDATE review_jobs SET updated_at = CASE repo "
-            "WHEN 'old/repo' THEN 100 "
-            "WHEN 'new/repo' THEN 300 "
-            "WHEN 'both/repo' THEN 150 END"
+            "UPDATE review_jobs SET updated_at = CASE "
+            "WHEN repo='old/repo' AND installation_id=1 THEN 100 "
+            "WHEN repo='old/repo' AND installation_id=5 THEN 250 "
+            "WHEN repo='new/repo' THEN 300 "
+            "WHEN repo='both/repo' THEN 150 END"
         )
         conn.execute(
             "UPDATE pascal_commands SET created_at = CASE repo "
@@ -4554,6 +4559,7 @@ def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_pat
     assert store.known_repos() == [
         ("both/repo", 4),
         ("new/repo", 2),
+        ("old/repo", 5),
         ("cmd/repo", 3),
         ("old/repo", 1),
     ]
