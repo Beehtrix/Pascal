@@ -4420,6 +4420,51 @@ def test_attestation_invalid_with_outstanding_reservation(tmp_path):
     assert worker._attestation(claim)["valid"] is False
 
 
+def test_deliver_dry_run_blocks_stored_result_before_finishing_job(tmp_path):
+    """Regression #1973: the dry_run branch in _deliver finished the job
+    blocked while leaving the review_results row in ready, unlike every
+    sibling terminal branch (and _resume's ready+dry_run guard). Drive
+    _deliver directly with dry_run=True so the branch stays pinned."""
+    store = DeliveryStore(tmp_path / "dry-deliver.sqlite3")
+    job = _job(store)
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    marker = f"marker-{job.job_id}"
+    result = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "prompt_version": PROMPT_VERSION,
+        "summary": "s",
+        "comments": [{"path": "src/a.py", "line": 1, "side": "RIGHT", "body": "b"}],
+        "rejected_comments": [],
+        "attestation": {"valid": True},
+        "outcome": "ready",
+    }
+    store.save_review_result(job.job_id, marker, result, state="ready")
+    github = FakeGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    outcome = worker._deliver(claim, marker, result, "ready", time.time())
+    assert outcome["status"] == "blocked"
+    stored = store.get_review_result(job.job_id)
+    assert stored["state"] == "blocked"
+    assert stored["reason"] == "live posting disabled on recovery"
+    conn = sqlite3.connect(store.path)
+    job_state = conn.execute(
+        "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+    ).fetchone()[0]
+    conn.close()
+    assert job_state == "blocked"
+    assert github.create_count == 0
+
+
 def test_deliver_blocks_non_dict_attestation_instead_of_crashing(tmp_path):
     """Regression #875: `result.get("attestation", {}).get("valid")`
     only defaults when the key is *absent*; a present-but-corrupt
