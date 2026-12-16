@@ -524,6 +524,13 @@ class DeliveryStore:
         # expanduser (#583): a ~/ ledger path must not become a literal
         # ./~/ directory in the cwd (different cwds = different ledgers).
         self.path = Path(path).expanduser()
+        if str(self.path) == ":memory:":
+            # A fresh connection per method cannot share a private
+            # in-memory DB, and WAL is unavailable without a file;
+            # reject explicitly instead of failing mid-init (#193).
+            raise ValueError(
+                "DeliveryStore does not support in-memory (:memory:) databases"
+            )
         if not isinstance(read_only, bool):
             raise ValueError("read_only must be a bool")
         self.read_only = read_only
