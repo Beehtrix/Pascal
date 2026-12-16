@@ -1879,6 +1879,47 @@ def test_compose_explain_reply_degrades_huge_int_line():
     assert "Finding #? of 1" in reply
 
 
+def test_compose_explain_reply_drops_the_posted_title_prefix():
+    """#1700 sibling: the stored body opens with the posted comment's
+    bold title line ``**[sev/cat] Title**``. Quoted inside the reply's
+    code span it breaks the span (and renders the reader's identity in
+    italic), so the reply strips exactly that first line and keeps the
+    rest of the body verbatim (CRLF lines untouched)."""
+    from delivery.worker import compose_explain_reply
+
+    reply = compose_explain_reply(
+        {"path": "a.py", "line": 1, "body": "**[nit/x] t**\n\nsee `code`"}, 1, 1
+    )
+    assert reply == (
+        "Finding #1 of 1 at `a.py:1`:\n\nsee `code`\n\n"
+        "— Pascal (push a new commit to re-run the review on the updated head)"
+    )
+    # Title-only body: the prefix is the whole body.
+    reply = compose_explain_reply(
+        {"path": "a.py", "line": 1, "body": "**[nit/x] t**"}, 1, 1
+    )
+    assert "**[nit" not in reply
+    # A CRLF title line is recognized too; bodies without a prefix are
+    # passed through unchanged.
+    reply = compose_explain_reply(
+        {"path": "a.py", "line": 1, "body": "**[nit/x] t**\r\nline one\r\nline two"},
+        1,
+        1,
+    )
+    assert "line one\r\nline two" in reply and "**[nit" not in reply
+    # CRLF body with a blank line after the title: the separator's
+    # carriage return is stripped too, so the quoted prose starts clean.
+    reply = compose_explain_reply(
+        {"path": "a.py", "line": 1, "body": "**[nit/x] t**\r\n\r\nsee `code`"}, 1, 1
+    )
+    assert reply == (
+        "Finding #1 of 1 at `a.py:1`:\n\nsee `code`\n\n"
+        "— Pascal (push a new commit to re-run the review on the updated head)"
+    )
+    reply = compose_explain_reply({"path": "a.py", "line": 1, "body": "plain"}, 1, 1)
+    assert "at `a.py:1`:\n\nplain\n\n" in reply
+
+
 def test_worker_explain_with_huge_int_line_posts_degraded_reply(tmp_path, monkeypatch):
     """Regression #1700 (end to end): a poisoned stored finding must
     not wedge the command in fail-and-retry. Seed the row directly
@@ -1956,7 +1997,11 @@ def test_worker_drains_explain_command_with_stored_finding_reply(tmp_path, monke
     repo, number, body = github.issue_comments[0]
     assert (repo, number) == ("owner/repo", 17)
     assert body.startswith("@alice Finding #1 of 1 at `src/a.py:1`:")
-    assert "**[major/correctness] Bug**" in body
+    # The stored body's bold title prefix is the finding identity, not
+    # prose: quoted in the reply it breaks the code span and renders the
+    # identity as italic (issue #1700 sibling), so it is stripped.
+    assert "**[major/correctness] Bug**" not in body
+    assert "It breaks." in body
     assert "push a new commit to re-run the review" in body
     assert store.pending_commands() == []
 

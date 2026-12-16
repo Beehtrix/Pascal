@@ -469,6 +469,20 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     path = finding.get("path") if isinstance(finding.get("path"), str) else "?"
     line = finding.get("line")
     body = finding.get("body") if isinstance(finding.get("body"), str) else ""
+    # The stored body opens with the posted comment's bold title line
+    # ``**[severity/category] Title**``. That prefix is the finding
+    # identity every reader parses (`_parsed_title`, metrics,
+    # finding_clusters), so quoting it inside the reply's code span treats
+    # the parenthesised suffix as a link destination and closes that span
+    # early — the prefix leaks out as raw text (a forged link/marker
+    # surface) and renders the reader's identity in italic. Strip the
+    # prefix from the quoted body (the reply already states its number
+    # and location).
+    first_line = body.split("\n", 1)[0].removesuffix("\r")
+    if _TITLE_LINE_RE.match(first_line):
+        body = (
+            body.split("\n", 1)[1].lstrip("\r\n") if "\n" in body else ""
+        )
 
     # #1700: a stored finding can carry a huge-int line (legacy/imported
     # result_json row) whose str() raises ValueError past the int digit
