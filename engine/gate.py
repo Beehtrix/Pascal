@@ -343,7 +343,13 @@ def filter_expert_agreement(
     if min_experts == 1:
         return list(comments)
 
-    attributed = [c for c in comments if c.expert_origin]
+    def _attributed(c: Comment) -> bool:
+        # A non-str expert_origin (list/dict/int/mixed) is malformed:
+        # treat it as unattributed instead of hashing/sorting a mixed
+        # type and raising TypeError (#1890).
+        return isinstance(c.expert_origin, str) and bool(c.expert_origin)
+
+    attributed = [c for c in comments if _attributed(c)]
 
     by_path: dict[str, list[tuple[int, str]]] = {}
     by_title: dict[tuple[str, str], set[str]] = {}
@@ -372,6 +378,6 @@ def filter_expert_agreement(
 
     result = [c for c in attributed if len(agreeing_experts(c)) >= min_experts]
     # Also keep comments without expert_origin (single-expert fallback)
-    result.extend(c for c in comments if not c.expert_origin)
+    result.extend(c for c in comments if not _attributed(c))
     # Dedupe result
     return dedupe(result)
