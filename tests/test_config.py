@@ -1211,6 +1211,26 @@ def test_from_env_strips_whitespace_only_and_padded_review_base_url(
     assert s.routes[0].base_url == "https://openrouter.ai/api/v1"
 
 
+def test_explicit_hatch_labels_only_openai_endpoint_as_openai(tmp_path, monkeypatch):
+    """#2064 review follow-up: the direct-OpenAI hatch carries
+    provider="openai" so budgeted pricing/temperature/attestation accept
+    it, while a generic explicit endpoint keeps provider="explicit" (the
+    padded OpenRouter assertion above covers that path)."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("REVIEW_API_KEY", "sk-test")
+    monkeypatch.setenv("REVIEW_MODEL", "gpt-6-luna")
+    s = Settings.from_env()
+    assert len(s.routes) == 1
+    assert s.routes[0].provider == "openai"
+    assert s.routes[0].base_url == "https://api.openai.com/v1"
+
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://example.invalid/v1")
+    s = Settings.from_env()
+    assert s.routes[0].provider == "explicit"
+
+
 def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):
     """Regression #878: a padded cloud REVIEW_MODEL pin was refused
     by exact-match lookup (`model in _models_of(s)` on the
