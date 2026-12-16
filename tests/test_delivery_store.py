@@ -3449,6 +3449,19 @@ def test_enqueue_webhook_deliveries_ignores_extra_or_reordered_columns(tmp_path,
     assert isinstance(row[3], float)
 
 
+def test_set_review_budget_non_str_job_id_raises_key_error(tmp_path):
+    """Regression #1957: huge-int / deep-list job ids must raise the
+    documented KeyError("unknown review job ..."), not digit-limit
+    ValueError or RecursionError from f-string formatting."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    deep = ["x"]
+    for _ in range(3000):
+        deep = [deep]
+    for job_id in (10**5000, deep, ["x"], None):
+        with pytest.raises(KeyError, match="unknown review job"):
+            store.set_review_budget(job_id, "1.00")
+
+
 def test_legacy_review_results_without_unique_regains_marker_uniqueness(tmp_path):
     """Regression #1635: a pre-UNIQUE review_results table never regained
     marker uniqueness, so two jobs could save the same marker and both

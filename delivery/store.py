@@ -630,6 +630,22 @@ def _finite_money_text(text) -> Decimal:
     return amount
 
 
+def _safe_repr(value, limit: int = 120) -> str:
+    """Bounded repr() for validation messages (#1957).
+
+    A huge int exceeds CPython's int_max_str_digits, a deep container
+    raises RecursionError, and a rambling value should not bloat the
+    message; fall back to the type name and cap the rendered text.
+    """
+    try:
+        text = repr(value)
+    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
+        return f"<{type(value).__name__}>"
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
 def _validate_request_fingerprint(value: str) -> str:
     if (
         not isinstance(value, str)
@@ -1985,7 +2001,7 @@ class DeliveryStore:
         """Set an immutable review ceiling and optionally bind it to a shared cap."""
         limit = _money(limit_usd)
         if not isinstance(job_id, str):
-            raise KeyError(f"unknown review job {job_id}")
+            raise KeyError(f"unknown review job {_safe_repr(job_id)}")
         if spend_cap_id is not None and (
             not isinstance(spend_cap_id, str)
             or not spend_cap_id.strip()
