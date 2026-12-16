@@ -39,13 +39,15 @@ def build_inline_comments(
         # Enforce the suggestion contract at the emitter too (#609):
         # to_comment guards its own producer, but any Comment reaching
         # here (direct construction, stored-result rehydration) with a
-        # fence-bearing or runaway suggestion would break out of the
-        # GitHub suggestion block and post the remainder as raw
-        # comment text. Drop such suggestions entirely.
+        # fence-bearing suggestion would break out of the GitHub
+        # suggestion block and post the remainder as raw comment text.
+        # Drop such suggestions entirely. Length is not capped
+        # (#1633/#1972): the producer keeps long suggestions and the
+        # emitter must not silently discard them.
         suggestion = comment.suggestion
         if not isinstance(suggestion, str):
             suggestion = ""
-        elif suggestion and (len(suggestion) > 500 or "```" in suggestion):
+        elif suggestion and "```" in suggestion:
             suggestion = ""
         if suggestion:
             body += f"\n\n```suggestion\n{suggestion}\n```"
