@@ -860,7 +860,7 @@ def _call_budgeted_route(
         budget.max_completion_tokens,
         bounds.completion_limit_parameter,
         temperature,
-        getattr(settings, "pass_mode", "single"),
+        budget.pass_mode,
     )
 
     from openai import DefaultHttpxClient, OpenAI
@@ -1367,6 +1367,7 @@ def _recover_budgeted_response(
                     budget.max_completion_tokens,
                     bounds.completion_limit_parameter,
                     temperature,
+                    budget.pass_mode,
                 )
                 # Token counts are required ONLY for usage pricing. The
                 # reservation-maximum branch below was journalled precisely

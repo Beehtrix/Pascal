@@ -1626,6 +1626,7 @@ class DeliveryWorker:
             max_rpc_cost_usd=(
                 claim.budget_limit if resolved_mode in ("per_file", "experts") else None
             ),
+            pass_mode=resolved_mode,
         )
         # The durably queued prompt version governs the review: settings.prompt_version
         # defaults from env, but the queue stamps PROMPT_VERSION at enqueue time.

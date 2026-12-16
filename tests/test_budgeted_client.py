@@ -4367,3 +4367,176 @@ def test_budgeted_call_route_unpriceable_last_route_propagates(
 
     assert calls == []
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+def test_budgeted_openai_recovers_journaled_usage_with_per_file_pass_mode(
+    tmp_path, monkeypatch
+):
+    """Regression #2062: the live request fingerprint recorded
+    settings.pass_mode, but OpenAI crash recovery re-derived it with the
+    default "single", terminally blocking a billed, journalled response
+    for any split pass mode. Recovery must use budget.pass_mode and
+    settle without resending."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="openai-pass-mode-recovery",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=8,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(
+        ledger=store,
+        job_id=job.job_id,
+        max_completion_tokens=1024,
+        pass_mode="per_file",
+    )
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        reasoning="medium",
+        routes=(route,),
+        pass_mode="per_file",
+    )
+    sends = []
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            sends.append(kwargs)
+            return types.SimpleNamespace(
+                id="chatcmpl-openai-pass-mode",
+                model="gpt-6-luna",
+                choices=[
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
+                ],
+                usage=types.SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+    real_settle = store.settle_attempt
+
+    def fail_settle(*args, **kwargs):
+        raise OSError("simulated interruption after response journal")
+
+    monkeypatch.setattr(store, "settle_attempt", fail_settle)
+    with pytest.raises(SpendAttemptUnsettled):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+    assert store.spend_attempts(job.job_id)[0]["state"] == "reserved"
+
+    monkeypatch.setattr(store, "settle_attempt", real_settle)
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+        == "[]"
+    )
+    assert len(sends) == 1
+    assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
+
+
+def test_budgeted_openai_reuses_settled_response_with_per_file_pass_mode(
+    tmp_path, monkeypatch
+):
+    """Regression #2062: settled reuse compared the live fingerprint
+    (settings.pass_mode) against budget.pass_mode, which the worker left
+    at the "single" default. The fingerprint must come from
+    budget.pass_mode everywhere, so a second chat() with split-mode
+    settings serves the attested settled content without a second send."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="openai-pass-mode-reuse",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=9,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    route = Route(
+        provider="openai",
+        base_url="https://api.openai.com/v1",
+        api_key="test-key",
+        models=("gpt-6-luna",),
+    )
+    settings = Settings(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.5,
+        allow_nits=False,
+        reasoning="medium",
+        routes=(route,),
+        pass_mode="per_file",
+    )
+    sends = []
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            sends.append(kwargs)
+            return types.SimpleNamespace(
+                id="chatcmpl-openai-pass-mode-reuse",
+                model="gpt-6-luna",
+                choices=[
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
+                ],
+                usage=types.SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+        == "[]"
+    )
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "openai-v1", budget=budget
+        )
+        == "[]"
+    )
+    assert len(sends) == 1
+    assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
