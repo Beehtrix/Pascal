@@ -99,16 +99,25 @@ def _resolve_bind_address(
 
     ``getaddrinfo`` with ``SOCK_STREAM`` picks the family the host
     actually resolves to, so IPv4 hosts keep today's AF_INET behavior
-    and resolvable IPv6 hosts (``::1``, a ``localhost`` that resolves
-    ``::1`` first) bind on AF_INET6 instead of tracebacking. The
-    returned address is the canonical sockaddr tuple for the family —
-    for AF_INET6 that is the 4-tuple http.server expects. An
-    unresolvable host still raises ``socket.gaierror`` from here
+    and an explicit IPv6 literal (``::1``) binds on AF_INET6 instead
+    of tracebacking. For a name that resolves to both families (a
+    ``localhost`` whose resolver answers ``::1`` first), prefer the
+    AF_INET answer when one exists: the entrypoint healthcheck probes
+    ``127.0.0.1``, which an IPv6-only ``::1`` listener refuses
+    (#1626). The returned address is the canonical sockaddr tuple for
+    the family — for AF_INET6 that is the 4-tuple http.server expects.
+    An unresolvable host still raises ``socket.gaierror`` from here
     (the #563 clean-exit surface); that is a genuinely unknown host,
     not a wrong-family one.
     """
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    family, _type, _proto, _canon, sockaddr = infos[0]
+    chosen = infos[0]
+    if ":" not in host:
+        for info in infos:
+            if info[0] == socket.AF_INET:
+                chosen = info
+                break
+    family, _type, _proto, _canon, sockaddr = chosen
     if family == socket.AF_INET6:
         return _DeliveryHTTPServerV6, sockaddr
     return _DeliveryHTTPServer, sockaddr

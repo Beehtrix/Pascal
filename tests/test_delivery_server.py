@@ -996,6 +996,35 @@ def test_create_server_binds_ipv6_loopback(tmp_path):
         server.server_close()
 
 
+def test_resolve_bind_address_localhost_prefers_ipv4_over_ipv6_first(monkeypatch):
+    """Regression #1626: on a ::1-first resolver, binding ``localhost``
+    as the first getaddrinfo result made the server IPv6-only, so the
+    entrypoint's 127.0.0.1 /healthz probe was refused. A non-literal
+    host must prefer its AF_INET result when one exists."""
+    real_getaddrinfo = socket.getaddrinfo
+
+    def ipv6_first_getaddrinfo(host, port, type=None):
+        if host == "localhost":
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
+            ]
+        return real_getaddrinfo(host, port, type=type)
+
+    monkeypatch.setattr(socket, "getaddrinfo", ipv6_first_getaddrinfo)
+    cls, addr = server_module._resolve_bind_address("localhost", 8765)
+    assert cls is server_module._DeliveryHTTPServer
+    assert addr[0] == "127.0.0.1"
+
+
+def test_resolve_bind_address_ipv6_literal_stays_ipv6():
+    """Guard for #1333/#1626: an explicit IPv6 literal still binds
+    AF_INET6 — the IPv4 preference only applies to resolved names."""
+    cls, addr = server_module._resolve_bind_address("::1", 8765)
+    assert cls is server_module._DeliveryHTTPServerV6
+    assert addr[0] == "::1"
+
+
 def test_create_server_ipv4_host_stays_ipv4(tmp_path):
     """Guard for #1333: an IPv4 host keeps the plain AF_INET server —
     family selection follows the resolved host, IPv6 only when the
