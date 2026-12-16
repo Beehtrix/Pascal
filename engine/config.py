@@ -605,6 +605,22 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
         os.environ.setdefault(key, value)
 
 
+def _safe_repr(value: object, limit: int = 120) -> str:
+    """Bounded repr() for refusal messages (#1949).
+
+    A huge int exceeds CPython's int_max_str_digits, a deep container
+    raises RecursionError, and a rambling value should not bloat the
+    message; fall back to the type name and cap the rendered text.
+    """
+    try:
+        text = repr(value)
+    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
+        return f"<{type(value).__name__}>"
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
 @dataclass(frozen=True)
 class Settings:
     """Everything one review run needs. Explicit args override env/.env.
@@ -779,7 +795,7 @@ class Settings:
             or self.pass_mode not in KNOWN_PASS_MODES
         ):
             raise ValueError(
-                f"unknown pass_mode {self.pass_mode!r}: expected one of "
+                f"unknown pass_mode {_safe_repr(self.pass_mode)}: expected one of "
                 f"{sorted(KNOWN_PASS_MODES)}"
             )
         if (
@@ -787,7 +803,7 @@ class Settings:
             or self.prompt_version not in KNOWN_PROMPT_VERSIONS
         ):
             raise ValueError(
-                f"unknown prompt_version {self.prompt_version!r}: expected one of "
+                f"unknown prompt_version {_safe_repr(self.prompt_version)}: expected one of "
                 f"{sorted(KNOWN_PROMPT_VERSIONS, key=lambda v: int(v[1:]))}"
             )
 

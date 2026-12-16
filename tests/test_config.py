@@ -287,6 +287,34 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
         Settings.from_env()
 
 
+@pytest.mark.parametrize("field", ["pass_mode", "prompt_version"])
+def test_settings_bad_mode_repr_cannot_escape_named_error(
+    tmp_path, monkeypatch, field
+):
+    """Regression #1949: formatting pass_mode/prompt_version with !r
+    must not raise the raw digit-limit ValueError or RecursionError
+    instead of the named field refusal."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    route = Settings.from_env().routes[0]
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
+    deep = []
+    for _ in range(3000):
+        deep = [deep]
+    for bad in (10**5000, deep):
+        with pytest.raises(ValueError, match=f"unknown {field}") as excinfo:
+            Settings(**base, **{field: bad})
+        assert "Exceeds the limit" not in str(excinfo.value)
+
+
 @pytest.mark.parametrize(
     "var",
     [
