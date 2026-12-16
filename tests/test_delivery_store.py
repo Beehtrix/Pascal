@@ -3550,6 +3550,100 @@ def test_schema_indexes_rescue_legacy_tables_missing_indexed_column(
     DeliveryStore(path)
 
 
+def test_legacy_spend_attempts_without_state_backfills_settled_rows(tmp_path):
+    """Regression #1976: _rescue_indexed_columns added a pre-state
+    spend_attempts.state as NOT NULL DEFAULT 'reserved', turning every
+    already-settled historical charge into an open reservation. Init
+    must backfill state from actual_usd: present -> settled (or breach
+    when actual exceeds reserved), absent -> reserved."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "1.00")
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE spend_attempts_legacy ("
+        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+        "attempt_id TEXT NOT NULL, reserved_usd TEXT NOT NULL, "
+        "actual_usd TEXT, details_json TEXT NOT NULL, "
+        "created_at REAL NOT NULL, settled_at REAL, "
+        "PRIMARY KEY (job_id, attempt_id));"
+        "DROP TABLE spend_attempts;"
+        "ALTER TABLE spend_attempts_legacy RENAME TO spend_attempts;"
+    )
+    conn.executemany(
+        "INSERT INTO spend_attempts (job_id, attempt_id, reserved_usd, "
+        "actual_usd, details_json, created_at, settled_at) "
+        "VALUES (?, ?, ?, ?, '{}', ?, ?)",
+        [
+            (job.job_id, "att-settled", "0.10", "0.07", 1.0, 2.0),
+            (job.job_id, "att-breach", "0.10", "0.15", 3.0, 4.0),
+            (job.job_id, "att-open", "0.10", None, 5.0, None),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    states = {
+        a["attempt_id"]: a["state"] for a in store.spend_attempts(job.job_id)
+    }
+    assert states == {
+        "att-settled": "settled",
+        "att-breach": "breach",
+        "att-open": "reserved",
+    }
+    summary = store.spend_state(job.job_id)
+    assert summary["charged_usd"] == "0.22"
+    assert summary["reserved_usd"] == "0.10"
+    assert summary["blocked"] is True
+
+
+def test_legacy_webhook_delivery_received_at_backfilled_from_job(tmp_path):
+    """Regression #1976: a pre-received_at webhook_deliveries table got
+    DEFAULT 0, so the retention sweep treated every legacy dedupe row as
+    ancient and deleted it on the first pass. Init must backfill
+    received_at from the job's created_at (falling back to now)."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE webhook_deliveries_legacy ("
+        "delivery_id TEXT PRIMARY KEY, payload_sha256 TEXT NOT NULL, "
+        "job_id TEXT NOT NULL REFERENCES review_jobs(job_id));"
+        "DROP TABLE webhook_deliveries;"
+        "ALTER TABLE webhook_deliveries_legacy RENAME TO webhook_deliveries;"
+    )
+    conn.execute(
+        "INSERT INTO webhook_deliveries (delivery_id, payload_sha256, job_id) "
+        "VALUES ('d1', ?, ?)",
+        ("a" * 64, job.job_id),
+    )
+    conn.execute(
+        "UPDATE review_jobs SET state = 'complete' WHERE job_id = ?",
+        (job.job_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        job_created = conn.execute(
+            "SELECT created_at FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+        received = conn.execute(
+            "SELECT received_at FROM webhook_deliveries WHERE delivery_id = 'd1'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert received == job_created
+    assert store.prune_retention(max_age_seconds=3600)["webhook_deliveries"] == 0
+
+
 def test_legacy_narrow_review_results_check_converges(tmp_path):
     """Regression #1637: a legacy review_results CHECK lacking
     'posting'/'blocked' wedged begin_review_post (and claim_next's
