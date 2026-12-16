@@ -1780,6 +1780,44 @@ def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkey
             assert len(app.list_open_pull_requests("owner/repo", 3)) == 3000
 
 
+@pytest.mark.parametrize(
+    "method, record",
+    [
+        (
+            "list_pull_files",
+            lambda i: {
+                "filename": f"f{i}.py",
+                "patch": "@@ -1 +1 @@\n-a\n+b",
+            },
+        ),
+        ("list_reviews", lambda i: {"id": i, "body": "review"}),
+        ("list_review_comments", lambda i: {"id": i, "body": "comment"}),
+    ],
+)
+def test_list_endpoints_accept_exactly_at_page_bound(method, record):
+    """Regression #1966: all three GitHub paginators raised as soon as
+    pages 1..30 were full (3000 records) without probing page 31, so a
+    valid exactly-at-the-bound result was rejected. Mirror the GitLab
+    _paged_dicts / list_open_pull_requests probe: page 31 empty (or
+    partial) succeeds, only a full probe page exceeds the bound."""
+    def run(total):
+        def fake_api_json(_http_method, path, _installation_id):
+            page = int(parse_qs(urlsplit(path).query)["page"][0])
+            start = (page - 1) * 100
+            return [
+                record(i)
+                for i in range(start + 1, min(start + 100, total) + 1)
+            ]
+
+        app = object.__new__(GitHubApp)
+        app._api_json = fake_api_json
+        return getattr(app, method)("owner/repo", 7, 1)
+
+    assert len(run(3000)) == 3000
+    with pytest.raises(ValueError, match="page bound"):
+        run(3100)
+
+
 def test_list_pull_files_fills_trailing_space_filename_from_diff(tmp_path, monkeypatch):
     """#1872: a withheld-patch row whose filename ends in a space is
     filled from the diff media type. Git tab-terminates the header

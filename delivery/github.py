@@ -517,11 +517,15 @@ class GitHubApp:
         installation_id: int,
         skip_globs: tuple[str, ...] = (),
     ) -> list[dict]:
-        """Fetch every changed file, failing rather than silently truncating."""
+        """Fetch every changed file, failing rather than silently truncating.
+
+        Probes page 31 after 30 full pages so exactly 3000 files succeeds
+        (#1966), like GitLab's _paged_dicts / list_open_pull_requests.
+        """
         self._validate_pr_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/files"
         files = []
-        for page in range(1, 31):
+        for page in range(1, 32):
             query = urlencode({"per_page": 100, "page": page})
             result = self._api_json("GET", f"{base}?{query}", installation_id)
             if not isinstance(result, list) or any(
@@ -829,11 +833,15 @@ class GitHubApp:
         return hits
 
     def list_reviews(self, repo: str, number: int, installation_id: int) -> list[dict]:
-        """List all reviews for idempotent recovery after an uncertain POST."""
+        """List all reviews for idempotent recovery after an uncertain POST.
+
+        Probes page 31 after 30 full pages so exactly 3000 reviews
+        succeeds (#1966), like GitLab's _paged_dicts.
+        """
         self._validate_pr_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/reviews"
         reviews = []
-        for page in range(1, 31):
+        for page in range(1, 32):
             query = urlencode({"per_page": 100, "page": page})
             result = self._api_json("GET", f"{base}?{query}", installation_id)
             if not isinstance(result, list) or any(
@@ -1000,12 +1008,14 @@ class GitHubApp:
         """List review (inline) comments, incl. reaction summaries.
 
         Used to poll 👍/👎 counts on Pascal's posted findings into the
-        feedback store (GitHub sends no reaction webhooks).
+        feedback store (GitHub sends no reaction webhooks). Probes page
+        31 after 30 full pages so exactly 3000 comments succeeds (#1966),
+        like GitLab's _paged_dicts.
         """
         self._validate_pr_number(number)
         base = f"{self._repo_path(repo)}/pulls/{number}/comments"
         comments = []
-        for page in range(1, 31):
+        for page in range(1, 32):
             query = urlencode({"per_page": 100, "page": page})
             result = self._api_json("GET", f"{base}?{query}", installation_id)
             if not isinstance(result, list) or any(
