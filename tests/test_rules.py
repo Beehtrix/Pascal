@@ -235,6 +235,27 @@ def test_parse_rule_file_reads_inline_paths_and_severity():
     assert rule.text == "Never raw SQL."
 
 
+def test_parse_rule_file_decodes_json_escapes_in_paths():
+    """Regression #1940: double-quoted paths are JSON strings, so the
+    escapes draft_rules emits via json.dumps must decode rather than
+    stay as literal backslash sequences that match nothing."""
+    rule = parse_rule_file(
+        "r.md",
+        '---\npaths: ["a\\"b.py", "a\\\\b.py", "tab\\t.py"]\n---\nrule',
+    )
+    assert rule.paths == ('a"b.py', "a\\b.py", "tab\t.py")
+    block = parse_rule_file(
+        "r.md",
+        '---\npaths:\n  - "a\\"b.py"\n  - "a\\\\b.py"\n---\nrule',
+    )
+    assert block.paths == ('a"b.py', "a\\b.py")
+    scalar = parse_rule_file("r.md", '---\npaths: "a\\"b.py"\n---\nrule')
+    assert scalar.paths == ('a"b.py',)
+    # Malformed JSON escapes fall back to the raw inner text.
+    malformed = parse_rule_file("r.md", '---\npaths: ["a\\q.py"]\n---\nrule')
+    assert malformed.paths == ("a\\q.py",)
+
+
 def test_parse_rule_file_reads_block_list_paths():
     rule = parse_rule_file(
         ".pascal/rules/x.md",
