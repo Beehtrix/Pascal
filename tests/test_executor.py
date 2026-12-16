@@ -311,7 +311,10 @@ def test_run_check_bare_name_not_shadowed_by_planted_workspace_binary(
 def test_ephemeral_workspace_path_repr_refuses_unrepresentable_key():
     """#1627: a huge-int or deeply nested path key must raise the documented
     ValueError (via _describe), not a raw ValueError/RecursionError from repr."""
-    for bad in (10**5000, tuple(range(3000))):
+    nested = ()
+    for _ in range(3000):
+        nested = (nested,)
+    for bad in (10**5000, nested):
         with pytest.raises(ValueError, match="unsafe workspace path"):
             with ephemeral_workspace({bad: "x"}):
                 pass
