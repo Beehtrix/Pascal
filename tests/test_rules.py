@@ -818,3 +818,14 @@ def test_parse_rule_file_block_list_skips_blank_and_comment_lines():
     assert rule.paths == ("a.py", "b.py", "c.py")
     assert rule.severity == "major"
     assert rule.text == "Body"
+
+
+def test_parse_rule_file_ignores_leading_bom():
+    """Regression #229: a UTF-8 BOM before the opening --- must not
+    defeat frontmatter detection (paths/severity lost, raw fm as body)."""
+    rule = parse_rule_file(
+        "s.md", "\ufeff---\npaths: [a.py]\nseverity: major\n---\nBody"
+    )
+    assert rule.paths == ("a.py",)
+    assert rule.severity == "major"
+    assert rule.text == "Body"
