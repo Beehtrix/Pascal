@@ -1432,6 +1432,7 @@ def test_compare_pull_files_refuses_patchless_counted_files(tmp_path, monkeypatc
     (binary/rename/mode-only) still map to \"\"."""
     path, _ = _key_file(tmp_path)
     app = GitHubApp(app_id="12345", private_key_path=path)
+    monkeypatch.setattr(app, "_api_text", _raise_no_diff)
     sha = "a" * 40
 
     def fake(payload):
@@ -1474,6 +1475,79 @@ def test_compare_pull_files_refuses_patchless_counted_files(tmp_path, monkeypatc
         {"filename": "c.py", "patch": "@@ -1 +1 @@\n-x\n+y"},
         {"filename": "d.py", "patch": ""},
     ]
+
+
+def test_compare_pull_files_fills_withheld_patch_from_diff_endpoint(
+    tmp_path, monkeypatch
+):
+    """#1874: compare_pull_files mirrors list_pull_files' #1840 fallback —
+    a counted patchless compare row is filled from the diff media type."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    prev, head = "b" * 40, "a" * 40
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: {
+            "files": [
+                {"filename": "big.py", "additions": 5, "deletions": 0, "patch": None},
+                {"filename": "b.bin", "additions": 0, "deletions": 0, "patch": None},
+            ]
+        },
+    )
+    seen = {}
+
+    def fake_diff(method, api_path, installation_id, accept=None):
+        seen.update(method=method, path=api_path, accept=accept)
+        return (
+            "diff --git a/big.py b/big.py\n"
+            "--- a/big.py\n"
+            "+++ b/big.py\n"
+            "@@ -1 +1,2 @@\n"
+            " ctx\n"
+            "+new\n"
+        )
+
+    monkeypatch.setattr(app, "_api_text", fake_diff)
+    assert app.compare_pull_files("owner/repo", 17, 3, prev, head) == [
+        {"filename": "big.py", "patch": "@@ -1 +1,2 @@\n ctx\n+new"},
+        {"filename": "b.bin", "patch": ""},
+    ]
+    assert seen == {
+        "method": "GET",
+        "path": f"/repos/owner/repo/compare/{prev}...{head}",
+        "accept": "application/vnd.github.diff",
+    }
+
+
+def test_compare_pull_files_fallback_still_fails_closed(tmp_path, monkeypatch):
+    """#1874 fail-closed: a failed diff fetch, or a diff without the
+    withheld file's hunks, still raises the #1331 ValueError."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    prev, head = "b" * 40, "a" * 40
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: {
+            "files": [
+                {"filename": "big.py", "additions": 5, "deletions": 0, "patch": None}
+            ]
+        },
+    )
+    monkeypatch.setattr(app, "_api_text", _raise_no_diff)
+    with pytest.raises(ValueError, match="omitted patch"):
+        app.compare_pull_files("owner/repo", 17, 3, prev, head)
+    monkeypatch.setattr(
+        app,
+        "_api_text",
+        lambda *a, **k: (
+            "diff --git a/other.py b/other.py\n--- a/other.py\n+++ b/other.py\n"
+            "@@ -1 +1 @@\n-a\n+b\n"
+        ),
+    )
+    with pytest.raises(ValueError, match="omitted patch"):
+        app.compare_pull_files("owner/repo", 17, 3, prev, head)
 
 
 def test_stripped_copy_never_raises_on_broken_str():
