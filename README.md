@@ -284,6 +284,8 @@ Pascal uses a **route chain** — each entry in `engine/config.py:ROUTES` define
 | `NVIDIA_API_KEY` | — | Key for the NVIDIA route (`z-ai/glm-5.3-flash`) — route commented out in `engine/config.py:ROUTES` |
 | `LOCAL_API_KEY` | — | Any non-empty string enabling the local route (see Local Model Setup) |
 | `REVIEW_LOCAL_BASE_URL` | http://localhost:8080/v1 | Local route endpoint (Ollama/vLLM/llama.cpp) |
+| `REVIEW_LOCAL_RETRY` | 1 | Enable exponential retry on the local route (0/false/off/no sends once) |
+| `REVIEW_LOCAL_RETRY_ATTEMPTS` | 5 | Attempt count for local route retries (1–20) |
 | `REVIEW_VERIFY` | false | Adversarial verification pass over findings (separate model call per review) |
 | `REVIEW_VERIFY_EXEC_CMD` | — | Optional operator check command run in an ephemeral workspace during verification; output is evidence only, never auto-approval. NOT a security sandbox (runs with worker UID + network) — enable only for trusted repos (env-only, never repo config) |
 | `REVIEW_PASS_MODE` | single | `single` \| `per_file` \| `experts` (specialist deep mode: correctness/security/performance passes, findings must be agreed by ≥2 specialists) |

@@ -99,6 +99,20 @@ logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 6
 
+
+def _route_attempts(route: Route, settings: Settings) -> int:
+    """Attempt budget for one route: configurable for the local router.
+
+    Cloud routes keep the benchmark-tuned ``MAX_ATTEMPTS``. The operator-
+    hosted local route uses ``settings.local_retry_attempts`` (default 5)
+    when ``settings.local_retry_enabled`` is on, else a single attempt.
+    """
+    if route.provider == "local":
+        if not settings.local_retry_enabled:
+            return 1
+        return settings.local_retry_attempts
+    return MAX_ATTEMPTS
+
 # Gateway statuses that prove a request was refused before dispatch
 # (nothing billed): release the reservation and fall through (#653).
 # 402 is deliberately absent — a durable refusal that retains.
@@ -344,7 +358,8 @@ def _call_route(
                     )
                     continue
                 raise
-            for retry in range(MAX_ATTEMPTS):
+            attempts = _route_attempts(route, settings)
+            for retry in range(attempts):
                 try:
                     return _call_budgeted_route(
                         route,
@@ -360,7 +375,7 @@ def _call_route(
                     if (
                         exc.status_code not in _PROVABLY_NOT_SENT_STATUSES
                         or exc.not_sent_proof is None
-                        or retry == MAX_ATTEMPTS - 1
+                        or retry == attempts - 1
                     ):
                         # Non-recoverable error, or max retries reached for this route
                         # If this was a provably-not-sent status on the last retry, try next route
@@ -441,7 +456,8 @@ def _call_route(
             kwargs["extra_body"] = extra_body
 
         last_err: Exception | None = None
-        for attempt in range(MAX_ATTEMPTS):
+        attempts = _route_attempts(route, settings)
+        for attempt in range(attempts):
             try:
                 resp = client.chat.completions.create(
                     **kwargs, timeout=settings.timeout_s
@@ -459,7 +475,7 @@ def _call_route(
                 return content
             except Exception as e:  # noqa: BLE001 — transient provider errors, retried
                 last_err = e
-                if attempt == MAX_ATTEMPTS - 1:
+                if attempt == attempts - 1:
                     raise
                 time.sleep(min(2**attempt, 30) + random.random())
         raise (

@@ -14,7 +14,7 @@ from engine import providers
 from engine.config import Route, Settings
 
 
-def _settings(reasoning=None, routes=None, max_rate=0.3):
+def _settings(reasoning=None, routes=None, max_rate=0.3, **kwargs):
     if routes is None:
         routes = (
             Route(
@@ -33,6 +33,7 @@ def _settings(reasoning=None, routes=None, max_rate=0.3):
         reasoning=reasoning,
         routes=routes,
         max_blended_rate=max_rate,
+        **kwargs,
     )
 
 
@@ -1258,6 +1259,86 @@ def test_inline_spend_details_tolerates_non_list_served_models():
     )
     assert details["attestation_valid"] is True
     assert cost == Decimal("0.0003")
+
+
+def test_local_route_retries_with_configured_exponential_backoff(
+    tmp_path, monkeypatch
+):
+    """The local route retries up to its configured attempt count with
+    exponential backoff (5 attempts by default)."""
+    monkeypatch.chdir(tmp_path)
+    sleeps: list[float] = []
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(client_mod.random, "random", lambda: 0.0)
+    calls = {"n": 0}
+    routes = (
+        Route(
+            provider="local",
+            base_url="http://localhost:8080/v1",
+            api_key="local-key",
+            models=("auto",),
+        ),
+    )
+    _install_failing_openai(monkeypatch, calls, fail_n=10**9)
+    with pytest.raises(RuntimeError, match="boom"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], _settings(routes=routes), "v1"
+        )
+    assert calls["n"] == 5
+    assert sleeps == [1.0, 2.0, 4.0, 8.0]
+
+
+def test_local_route_retry_switch_and_attempt_count(tmp_path, monkeypatch):
+    """Disabling the switch sends once; a configured count bounds attempts;
+    cloud routes keep the existing MAX_ATTEMPTS budget."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda *a, **k: None)
+    routes = (
+        Route(
+            provider="local",
+            base_url="http://localhost:8080/v1",
+            api_key="local-key",
+            models=("auto",),
+        ),
+    )
+
+    calls = {"n": 0}
+    _install_failing_openai(monkeypatch, calls, fail_n=10**9)
+    with pytest.raises(RuntimeError, match="boom"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            _settings(routes=routes, local_retry_enabled=False),
+            "v1",
+        )
+    assert calls["n"] == 1
+
+    calls = {"n": 0}
+    _install_failing_openai(monkeypatch, calls, fail_n=10**9)
+    with pytest.raises(RuntimeError, match="boom"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            _settings(routes=routes, local_retry_attempts=3),
+            "v2",
+        )
+    assert calls["n"] == 3
+
+    cloud = (
+        Route(
+            provider="t",
+            base_url="https://example.invalid/v1",
+            api_key="k",
+            models=("m",),
+        ),
+    )
+    calls = {"n": 0}
+    _install_failing_openai(monkeypatch, calls, fail_n=10**9)
+    with pytest.raises(RuntimeError, match="boom"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}],
+            _settings(routes=cloud, local_retry_enabled=False),
+            "v3",
+        )
+    assert calls["n"] == client_mod.MAX_ATTEMPTS
 
 
 def test_budget_fingerprint_hostile_messages_refuse_not_crash():
