@@ -202,25 +202,46 @@ def _create_claim(key: str, owner: str = "") -> bool:
     O_EXCL makes the create cross-process safe: exactly one caller ever
     submits for a key; every other caller adopts or stands down.
     """
-    LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+    path = _claim_path(key)
     try:
-        fd = os.open(_claim_path(key), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise BatchError(f"failed to create batch claim for {key}: {exc}") from exc
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         return False
-    with os.fdopen(fd, "w") as f:
-        f.write(
-            json.dumps(
-                {
-                    "custom_id": key,
-                    "batch_id": None,
-                    "created_at": time.time(),
-                    "owner": owner,
-                }
+    except OSError as exc:
+        raise BatchError(f"failed to create batch claim for {key}: {exc}") from exc
+    fd_owned = True
+    try:
+        f = os.fdopen(fd, "w")
+        fd_owned = False
+        with f:
+            f.write(
+                json.dumps(
+                    {
+                        "custom_id": key,
+                        "batch_id": None,
+                        "created_at": time.time(),
+                        "owner": owner,
+                    }
+                )
             )
-        )
-        f.flush()
-        os.fsync(f.fileno())
-    _fsync_dir(LEDGER_DIR)
+            f.flush()
+            os.fsync(f.fileno())
+        _fsync_dir(LEDGER_DIR)
+    except OSError as exc:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise BatchError(f"failed to create batch claim for {key}: {exc}") from exc
     return True
 
 

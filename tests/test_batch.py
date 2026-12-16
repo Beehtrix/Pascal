@@ -804,6 +804,62 @@ def test_create_claim_and_record_fsync_file_and_directory(tmp_path, monkeypatch)
     assert data["batch_id"] == "batch-abc"
 
 
+def test_claim_create_write_failure_cleans_up_and_raises_batch_error(
+    tmp_path, monkeypatch
+):
+    """Regression #1954: a write/flush/fsync OSError during _create_claim
+    must remove the fresh claim file and surface as BatchError so the
+    key is not permanently wedged as an unresolved claim."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [])
+    claim_path = tmp_path / "data" / "batch" / f"{KEY}.json"
+    real_fsync = os.fsync
+
+    def fail_fsync(fd):
+        raise OSError(28, "ENOSPC simulated")
+
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with pytest.raises(batch.BatchError, match="claim"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert not claim_path.exists()
+    assert fake.calls == []
+
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    _install(monkeypatch, [_submitted("b-1"), _completed(KEY, "answer")])
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer"
+
+
+def test_claim_create_write_failure_does_not_double_close_fd(tmp_path, monkeypatch):
+    """Regression #1954 review: once os.fdopen owns fd, the failure handler
+    must not close it again (fd number reuse could close an unrelated file)."""
+    monkeypatch.chdir(tmp_path)
+    _install(monkeypatch, [])
+    real_open = os.open
+    real_close = os.close
+    opened_fds = []
+    closed_fds = []
+
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    def tracking_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    def fail_fsync(fd):
+        raise OSError(28, "ENOSPC simulated")
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with pytest.raises(batch.BatchError, match="claim"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert opened_fds
+    assert opened_fds[0] not in closed_fds
+
+
 def _completed_truncated(key):
     return (
         200,
