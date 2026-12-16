@@ -167,6 +167,8 @@ def filter_added_line_comments(
     valid = []
     rejected = []
     for comment in comments:
+        if not isinstance(comment, Comment):
+            continue
         path = comment.path
         if not isinstance(path, str) or not path:
             reason = "invalid_path"
