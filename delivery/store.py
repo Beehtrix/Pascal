@@ -3153,14 +3153,20 @@ class DeliveryStore:
                 scanned = 0
                 for created_at, number, result_repo in rows:
                     scanned += 1
+                    # Corrupt timestamps (TEXT/BLOB/non-finite) cannot
+                    # be compared or negated for the sort (#1969);
+                    # skip them instead of crashing the walk.
+                    timestamp = _json_number(created_at)
+                    if timestamp is None:
+                        continue
                     # Finish the full timestamp cohort before picking ties.
-                    if cutoff is not None and created_at < cutoff:
+                    if cutoff is not None and timestamp < cutoff:
                         window_complete = True
                         break
                     if result_repo == repo and number not in newest:
-                        newest[number] = created_at
+                        newest[number] = timestamp
                         if len(newest) == limit:
-                            cutoff = created_at
+                            cutoff = timestamp
                 else:
                     # At the cap, we may have missed either a PR or a tie.
                     window_complete = scanned < walk_limit

@@ -3292,6 +3292,32 @@ def test_recent_posted_numbers_handles_ties_at_the_window_boundary(tmp_path):
     assert store.recent_posted_numbers("owner/repo", limit=4) == [301, 1, 2, 3]
 
 
+def test_recent_posted_numbers_skips_corrupt_created_at(tmp_path):
+    """Regression #1969: the indexed walk compared and negated raw
+    review_results.created_at values, so one TEXT/BLOB timestamp row
+    raised a raw TypeError out of the store (and disabled reaction
+    feedback polling). Corrupt timestamps must be skipped without
+    poisoning the walk or its sort."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    _seed_posted_numbers(
+        store,
+        [
+            ("owner/repo", 1, 10, "posted"),
+            ("owner/repo", 2, 20, "posted"),
+            ("owner/repo", 3, 30, "posted"),
+        ],
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_results SET created_at = 'not-a-number' "
+            "WHERE job_id = '0'"
+        )
+        conn.commit()
+    assert store.recent_posted_numbers("owner/repo", limit=1) == [3]
+    assert store.recent_posted_numbers("owner/repo", limit=4) == [3, 2]
+
+
 def test_money_write_validator_bounds_magnitude_1764(tmp_path):
     """Regression #1764: _money (write side) accepted >=1e308, writing
     rows the #1740 read guard then refuses forever — register_spend_cap
