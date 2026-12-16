@@ -803,6 +803,19 @@ def test_v16_followup_intent_scoped_to_update_diff():
     assert "update_diff" in follow[0]["content"]
 
 
+def test_followup_instruction_omitted_when_update_diff_filters_to_empty():
+    """Regression #1552: patchless update_diff entries (e.g. binary files)
+    are dropped by build_payload_files; do not emit an empty update_diff
+    array or attach the follow-up instruction pointing at it."""
+    files = [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}]
+    patchless_update = [{"filename": "assets/logo.png", "patch": ""}]
+    for builder in (build_messages_v15, build_messages_v16):
+        msgs = builder("t", "b", files, update_diff=patchless_update)
+        payload = _payload(msgs[1]["content"])
+        assert "update_diff" not in payload
+        assert "instead summarize" not in msgs[0]["content"]
+
+
 def test_non_string_linked_and_memory_fields_drop_not_str_coerce():
     """Regression #1045: non-string title/body/path/finding_title are
     dropped at the prompt boundary, never str()-coerced into repr text
