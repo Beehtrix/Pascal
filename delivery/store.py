@@ -2203,7 +2203,8 @@ class DeliveryStore:
                     raise SpendSettlementConflict("review spend cap is immutable")
                 if prior_cap is None:
                     conn.execute(
-                        "INSERT INTO review_spend_caps VALUES (?, ?)",
+                        "INSERT INTO review_spend_caps (job_id, cap_id) "
+                        "VALUES (?, ?)",
                         (job_id, spend_cap_id),
                     )
             conn.commit()
