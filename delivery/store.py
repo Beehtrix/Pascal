@@ -1638,11 +1638,17 @@ class DeliveryStore:
                     # fail closed on it before any fresh send, so an
                     # explicit retrigger could never re-review the head.
                     # Supersede it the same way — but ONLY on the
-                    # explicit-retry gate above (blocked + explicit
+                    # explicit-retry gate above (blocked/failed + explicit
                     # command), never on webhook redelivery or the
                     # reconciliation sweep, which must not loop a
                     # deterministic refusal into repeat billed sends.
-                    if row[2] == "blocked" and (explicit_retry or allow_draft):
+                    # #1953: dead-lettered (failed) jobs resurrect on any
+                    # new delivery, but their settled-invalid attempt was
+                    # left behind because this gate only matched blocked,
+                    # so explicit retry re-blocked at cached_response.
+                    if row[2] in ("blocked", "failed") and (
+                        explicit_retry or allow_draft
+                    ):
                         settled_rows = conn.execute(
                             "SELECT attempt_id, details_json FROM spend_attempts "
                             "WHERE job_id = ? AND state = 'settled'",
