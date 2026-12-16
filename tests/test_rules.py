@@ -805,3 +805,14 @@ def test_rules_fetch_failures_warn_1674(caplog):
         assert any(r.levelno == logging.DEBUG and "skipped (404)" in r.getMessage() for r in caplog.records)
         assert not any(r.levelno == logging.WARNING for r in caplog.records)
         assert "fetch failed" not in caplog.text
+
+
+def test_parse_rule_file_ignores_leading_bom():
+    """Regression #229: a UTF-8 BOM before the opening --- must not
+    defeat frontmatter detection (paths/severity lost, raw fm as body)."""
+    rule = parse_rule_file(
+        "s.md", "\ufeff---\npaths: [a.py]\nseverity: major\n---\nBody"
+    )
+    assert rule.paths == ("a.py",)
+    assert rule.severity == "major"
+    assert rule.text == "Body"
