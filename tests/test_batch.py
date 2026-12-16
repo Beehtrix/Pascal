@@ -791,6 +791,37 @@ def test_claim_create_write_failure_cleans_up_and_raises_batch_error(
     assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer"
 
 
+def test_claim_create_write_failure_does_not_double_close_fd(tmp_path, monkeypatch):
+    """Regression #1954 review: once os.fdopen owns fd, the failure handler
+    must not close it again (fd number reuse could close an unrelated file)."""
+    monkeypatch.chdir(tmp_path)
+    _install(monkeypatch, [])
+    real_open = os.open
+    real_close = os.close
+    opened_fds = []
+    closed_fds = []
+
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    def tracking_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    def fail_fsync(fd):
+        raise OSError(28, "ENOSPC simulated")
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with pytest.raises(batch.BatchError, match="claim"):
+        batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert opened_fds
+    assert opened_fds[0] not in closed_fds
+
+
 def _completed_truncated(key):
     return (
         200,

@@ -199,8 +199,11 @@ def _create_claim(key: str, owner: str = "") -> bool:
         return False
     except OSError as exc:
         raise BatchError(f"failed to create batch claim for {key}: {exc}") from exc
+    fd_owned = True
     try:
-        with os.fdopen(fd, "w") as f:
+        f = os.fdopen(fd, "w")
+        fd_owned = False
+        with f:
             f.write(
                 json.dumps(
                     {
@@ -215,10 +218,11 @@ def _create_claim(key: str, owner: str = "") -> bool:
             os.fsync(f.fileno())
         _fsync_dir(LEDGER_DIR)
     except OSError as exc:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             path.unlink()
         except OSError:
