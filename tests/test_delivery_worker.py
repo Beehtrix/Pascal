@@ -1082,6 +1082,38 @@ def test_worker_skips_repo_context_when_flag_disabled(tmp_path, monkeypatch):
     assert result is not None and result["status"] == "dry_run"
 
 
+def test_worker_fetches_repo_context_when_verify_enabled(tmp_path, monkeypatch):
+    """Regression #1815: REVIEW_VERIFY without REVIEW_REPO_CONTEXT used
+    to ship no source_context even though the verify prompt requires
+    it. Verification must still get repo context."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    class ContextGitHub(FakeGitHub):
+        def get_file_contents(self, repo, path, ref, installation_id):
+            return f"// {path}@{ref[:8]}"
+
+    captured = {}
+
+    def context_review(pr, settings, *, budget):
+        captured["files"] = pr["files"]
+        return _fake_review(store)(pr, settings, budget=budget)
+
+    monkeypatch.setattr("delivery.worker.review_pr", context_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, ContextGitHub()),
+        _settings(verify=True),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None and result["status"] == "dry_run"
+    assert captured["files"][0]["context"] == "// src/a.py@aaaaaaaa"
+
+
 def _counting_store(store, calls):
     class CountingStore:
         def __getattr__(self, name):

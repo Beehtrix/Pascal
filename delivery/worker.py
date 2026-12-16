@@ -1518,7 +1518,15 @@ class DeliveryWorker:
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
             return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
-        if self.settings.repo_context:
+        # #1815: the verifier prompt requires supplied source context
+        # to CONFIRM a finding (and REFUTE when it is missing), so
+        # verification needs repo context even when the review-side
+        # REVIEW_REPO_CONTEXT flag is off.
+        if (
+            self.settings.repo_context
+            or self.settings.verify
+            or self.settings.verify_exec_cmd
+        ):
             self._add_repo_context(claim, files)
         pr = {
             "title": pull.get("title") if isinstance(pull.get("title"), str) else "",
