@@ -1217,7 +1217,9 @@ class DeliveryStore:
                                 ),
                             )
             conn.execute(
-                "INSERT INTO webhook_deliveries VALUES (?, ?, ?, ?)",
+                "INSERT INTO webhook_deliveries "
+                "(delivery_id, payload_sha256, job_id, received_at) "
+                "VALUES (?, ?, ?, ?)",
                 (delivery_id, payload_sha256, job_id, now),
             )
             conn.commit()

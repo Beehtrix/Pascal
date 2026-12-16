@@ -3399,3 +3399,51 @@ def test_memory_path_is_rejected_with_clear_value_error():
     contract; reject it explicitly instead of RuntimeError mid-init."""
     with pytest.raises(ValueError, match="in-memory"):
         DeliveryStore(":memory:")
+
+
+@pytest.mark.parametrize("shape", ["extra_column", "reordered"])
+def test_enqueue_webhook_deliveries_ignores_extra_or_reordered_columns(tmp_path, shape):
+    """Regression #1634: enqueue wrote webhook_deliveries positionally,
+    so a legacy table with an appended column or job_id after
+    received_at crashed every enqueue while init stayed silent."""
+    path = tmp_path / "delivery.sqlite3"
+    conn = sqlite3.connect(path)
+    if shape == "extra_column":
+        conn.execute(
+            "CREATE TABLE webhook_deliveries ("
+            "delivery_id TEXT PRIMARY KEY, "
+            "payload_sha256 TEXT NOT NULL, "
+            "job_id TEXT NOT NULL REFERENCES review_jobs(job_id), "
+            "received_at REAL NOT NULL, "
+            "trace_id TEXT)"
+        )
+    else:
+        conn.execute(
+            "CREATE TABLE webhook_deliveries ("
+            "delivery_id TEXT PRIMARY KEY, "
+            "payload_sha256 TEXT NOT NULL, "
+            "received_at REAL NOT NULL, "
+            "job_id TEXT NOT NULL REFERENCES review_jobs(job_id))"
+        )
+    conn.commit()
+    conn.close()
+
+    store = DeliveryStore(path)
+    delivery_id = f"delivery-{shape}"
+    job = _enqueue(store, delivery_id=delivery_id)
+    assert job.created is True
+
+    conn = sqlite3.connect(path)
+    try:
+        row = conn.execute(
+            "SELECT delivery_id, payload_sha256, job_id, received_at "
+            "FROM webhook_deliveries WHERE delivery_id = ?",
+            (delivery_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    assert row[0] == delivery_id
+    assert row[1] == "a" * 64
+    assert row[2] == job.job_id
+    assert isinstance(row[3], float)
