@@ -642,6 +642,31 @@ class DeliveryStore:
                         "ALTER TABLE review_budgets "
                         "ADD COLUMN benchmark_experiment_id TEXT"
                     )
+                # #1635: a pre-UNIQUE review_results table never regained
+                # marker uniqueness (CREATE TABLE IF NOT EXISTS is a
+                # no-op on legacy DBs), so two jobs could save the same
+                # marker and both claim the single POST. Detect the
+                # unique(marker) constraint structurally (index_list/
+                # index_info, like #971) and restore it as an explicit
+                # unique index — semantically what fresh UNIQUE declares.
+                # Pre-existing duplicate markers then surface here as an
+                # IntegrityError instead of silently double-posting.
+                marker_unique = False
+                for _idx in conn.execute("PRAGMA index_list(review_results)"):
+                    # (seq, name, unique, origin, partial)
+                    if not _idx[2]:
+                        continue
+                    _cols = [
+                        r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
+                    ]
+                    if _cols == ["marker"]:
+                        marker_unique = True
+                        break
+                if not marker_unique:
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_results_marker "
+                        "ON review_results(marker)"
+                    )
                 conn.commit()
             except Exception:
                 conn.rollback()
