@@ -3367,6 +3367,8 @@ class DeliveryStore:
                 "SELECT r.result_json FROM review_results r "
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND j.number = ? AND r.state = 'posted' "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
                 "ORDER BY r.created_at DESC LIMIT 1",
                 (repo, number),
             ).fetchone()
@@ -3389,10 +3391,16 @@ class DeliveryStore:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT repo, installation_id FROM ("
-                "  SELECT repo, installation_id, MAX(updated_at) AS seen"
+                "  SELECT repo, installation_id, MAX(CASE"
+                "    WHEN typeof(updated_at) IN ('integer', 'real')"
+                "    AND updated_at > -9e999 AND updated_at < 9e999"
+                "    THEN updated_at END) AS seen"
                 "  FROM review_jobs GROUP BY repo, installation_id"
                 "  UNION ALL"
-                "  SELECT repo, installation_id, MAX(created_at) AS seen"
+                "  SELECT repo, installation_id, MAX(CASE"
+                "    WHEN typeof(created_at) IN ('integer', 'real')"
+                "    AND created_at > -9e999 AND created_at < 9e999"
+                "    THEN created_at END) AS seen"
                 "  FROM pascal_commands GROUP BY repo, installation_id"
                 ") GROUP BY repo, installation_id"
                 " ORDER BY MAX(seen) DESC, repo, installation_id"
@@ -3481,6 +3489,8 @@ class DeliveryStore:
                 "JOIN review_jobs j ON j.job_id = r.job_id "
                 "WHERE j.repo = ? AND j.number = ? AND j.head_sha != ? "
                 "AND r.state = 'posted' "
+                "AND typeof(r.created_at) IN ('integer', 'real') "
+                "AND r.created_at > -9e999 AND r.created_at < 9e999 "
                 "ORDER BY r.created_at DESC LIMIT 1",
                 (repo, number, exclude_head_sha),
             ).fetchone()

@@ -384,6 +384,91 @@ def _save_posted(store, job, marker, result):
     store.mark_review_posted(job.job_id, marker, 42)
 
 
+@pytest.mark.parametrize("corrupt", ["not-a-number", b"blob-bytes"])
+def test_posted_readers_skip_corrupt_created_at(tmp_path, corrupt):
+    """Regression #2040: TEXT/BLOB timestamps sort above numeric ones in
+    SQLite, so a corrupt older posted row won ORDER BY created_at DESC
+    LIMIT 1 in latest_review_comments and previous_review_result. The
+    #1969 typeof+finite filter must apply here too: the valid newest row
+    wins and an all-corrupt history reads as no posted review."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    valid = _enqueue(store, delivery_id="d-valid", digest="b" * 64, head_sha="b" * 40)
+    corrupt_job = _enqueue(
+        store, delivery_id="d-corrupt", digest="c" * 64, head_sha="c" * 40
+    )
+    _save_posted(store, valid, "marker-valid", {"comments": [{"body": "valid"}]})
+    _save_posted(
+        store,
+        corrupt_job,
+        "marker-corrupt",
+        {"comments": [{"body": "corrupt-comment"}]},
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_results SET created_at = ? WHERE job_id = ?",
+            (corrupt, corrupt_job.job_id),
+        )
+        conn.commit()
+    assert store.latest_review_comments("owner/repo", 17) == [{"body": "valid"}]
+    assert store.previous_review_result(
+        "owner/repo", 17, exclude_head_sha="d" * 40
+    ) == {"head_sha": "b" * 40, "result": {"comments": [{"body": "valid"}]}}
+
+    # Only corrupt posted rows remain: read as no posted review.
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_results SET created_at = ? WHERE job_id = ?",
+            (corrupt, valid.job_id),
+        )
+        conn.commit()
+    assert store.latest_review_comments("owner/repo", 17) == []
+    assert (
+        store.previous_review_result("owner/repo", 17, exclude_head_sha="d" * 40)
+        is None
+    )
+
+
+@pytest.mark.parametrize("corrupt", ["zzz-corrupt", b"blob-bytes"])
+def test_known_repos_orders_ignore_corrupt_timestamps(tmp_path, corrupt):
+    """Regression #2040: known_repos took MAX(updated_at)/MAX(created_at)
+    without a typeof filter, so one corrupt TEXT/BLOB timestamp pinned
+    its repo first in every sweep window. MAX over numeric rows only
+    lets the valid activity ordering win."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    _enqueue(store, delivery_id="d-corrupt", repo="corrupt/repo", number=1)
+    _enqueue(store, delivery_id="d-old", repo="old/repo", number=2)
+    store.record_command(
+        repo="cmd-corrupt/repo", number=3, installation_id=1, command="review"
+    )
+    store.record_command(
+        repo="cmd-valid/repo", number=4, installation_id=1, command="review"
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET updated_at = CASE repo "
+            "WHEN 'corrupt/repo' THEN ? "
+            "ELSE 100 END",
+            (corrupt,),
+        )
+        conn.execute(
+            "UPDATE pascal_commands SET created_at = CASE repo "
+            "WHEN 'cmd-corrupt/repo' THEN ? "
+            "ELSE 50 END",
+            (corrupt,),
+        )
+        conn.commit()
+    repos = [repo for repo, _ in store.known_repos()]
+    assert repos[:2] == ["old/repo", "cmd-valid/repo"]
+    assert set(repos) == {
+        "old/repo",
+        "corrupt/repo",
+        "cmd-valid/repo",
+        "cmd-corrupt/repo",
+    }
+
+
 def test_previous_review_result_excludes_current_head(tmp_path):
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     old = _enqueue(store, delivery_id="d-old", digest="c" * 64, head_sha="c" * 40)
