@@ -680,6 +680,35 @@ def test_passes_gate_rejects_an_unhashable_category(bad):
     assert apply_gate([junk], 0.5, True, {"style": 0.5}) == []
 
 
+def test_passes_gate_validates_min_confidence_and_category_thresholds():
+    """Regression #1927: unvalidated thresholds crashed raw TypeError/
+    AttributeError or failed open on NaN; both now raise the named
+    ValueError at the gate boundary while valid inputs are unchanged."""
+    good = _comment(confidence=0.99)
+    for bad in ("0.7", None, float("nan"), float("inf"), True, [], 10**400):
+        with pytest.raises(ValueError, match="min_confidence"):
+            passes_gate(good, bad, True)
+    for bad in (
+        ["bug"],
+        {"bug": "high"},
+        {"bug": float("nan")},
+        {"bug": float("inf")},
+        {"bug": None},
+        {"bug": True},
+    ):
+        with pytest.raises(ValueError, match="category_thresholds"):
+            passes_gate(good, 0.7, True, bad)
+    with pytest.raises(ValueError, match="min_confidence"):
+        apply_gate([good], float("nan"), True)
+    with pytest.raises(ValueError, match="category_thresholds"):
+        apply_gate([good], 0.7, True, {"bug": "high"})
+    # Valid inputs retain their existing semantics.
+    assert passes_gate(good, 0.7, True) is True
+    assert passes_gate(good, 0.7, True, {"bug": 0.5}) is True
+    assert passes_gate(good, 0.7, True, {"bug": 0.99}) is True
+    assert passes_gate(good, 0.7, True, {"bug": 1.0}) is False
+
+
 def test_filter_expert_agreement_drops_malformed_comments():
     assert filter_expert_agreement([_comment(line=None, expert_origin="x")]) == []
 
