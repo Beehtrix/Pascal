@@ -222,6 +222,32 @@ def test_draft_rules_cli_missing_db_is_clean_error(tmp_path, capsys):
     assert "Error opening delivery ledger" in capsys.readouterr().err
 
 
+def test_draft_rules_cli_empty_ledger_is_clean_error(tmp_path, capsys):
+    """Regression #204: a 0-byte ledger is a clean exit-1 error, not a
+    sqlite3.OperationalError traceback."""
+    empty = tmp_path / "empty.sqlite3"
+    empty.write_bytes(b"")
+    assert draft_rules.main(["--db", str(empty)]) == 1
+    err = capsys.readouterr().err
+    assert "Error reading delivery ledger" in err
+    assert "Traceback" not in err
+
+
+def test_draft_rules_cli_out_dir_file_is_clean_error(tmp_path, capsys):
+    """Regression #204: --out-dir pointing at an existing file is a
+    clean exit-1 error, not a FileExistsError traceback."""
+    db_path = _seed(tmp_path)
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    assert draft_rules.main([
+        "--db", str(db_path), "--repo", "owner/repo",
+        "--out-dir", str(blocker),
+    ]) == 1
+    err = capsys.readouterr().err
+    assert "Error creating output directory" in err
+    assert "Traceback" not in err
+
+
 @pytest.mark.parametrize("path", ["app/users/[id]/page.tsx", "src/café.py", "a*b?.py"])
 def test_drafted_rule_applies_to_the_file_it_was_drafted_from(path):
     text = draft_rule_text(
