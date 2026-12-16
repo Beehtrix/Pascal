@@ -1038,6 +1038,28 @@ def test_rules_payload_skips_malformed_non_dict_entries():
     assert out == [{"source": "r.md", "text": "be nice"}]
 
 
+def test_rules_payload_rejects_non_string_fields():
+    """Regression #1937: the dict branch must not str()-coerce
+    text/source/severity — containers were laundered into prompt text
+    and a huge-int raised the digit-limit ValueError past the prompt
+    boundary. Non-string text/source drop the rule; non-string
+    severity is skipped."""
+    from engine.prompt import _rules_payload
+
+    assert _rules_payload([{"source": "r.md", "text": 123}]) == []
+    assert _rules_payload([{"source": "r.md", "text": 10**5000}]) == []
+    assert _rules_payload([{"source": {"a": 1}, "text": "ok"}]) == []
+    assert _rules_payload([{"source": "r.md", "text": "ok"}]) == [
+        {"source": "r.md", "text": "ok"}
+    ]
+    assert _rules_payload([{"source": "r.md", "text": "ok", "severity": 5}]) == [
+        {"source": "r.md", "text": "ok"}
+    ]
+    assert _rules_payload(
+        [{"source": "r.md", "text": "ok", "severity": 10**5000}]
+    ) == [{"source": "r.md", "text": "ok"}]
+
+
 def test_rules_payload_caps_text_per_entry_and_total():
     """Regression #153 arm: rule text is unbounded at the prompt
         boundary (the fetch-side 8k cap covers only fetched rules, not
