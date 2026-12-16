@@ -401,6 +401,28 @@ def test_cross_pin_claim_is_not_adopted(tmp_path, monkeypatch):
     assert fake.calls == []  # never polled/submitted under wrong pin
 
 
+def test_cross_pin_refusal_survives_unrepresentable_owner(tmp_path, monkeypatch):
+    """Regression #1902: the refusal message must not format a corrupt
+    claim owner with a bare repr() that raises past the BatchError
+    contract (digit-limit ValueError / deep-container RecursionError)."""
+    monkeypatch.chdir(tmp_path)
+    fake = _install(monkeypatch, [])
+    monkeypatch.setattr(
+        batch, "_read_claim", lambda key: {"owner": 10**5000, "batch_id": "b-9"}
+    )
+    with pytest.raises(batch.BatchError, match="cross-pin"):
+        batch.call(
+            base_url=OR,
+            api_key="k",
+            model="m/x:batch",
+            custom_id=KEY,
+            request_body={"messages": []},
+            provider_only=["OpenAI"],
+            wait_s=1,
+        )
+    assert fake.calls == []
+
+
 def test_unresolved_claim_never_resubmits(tmp_path, monkeypatch):
     """The hard invariant: a claim whose POST's fate is unknown (crash
     window; the list endpoint cannot find it) blocks batch for that key
