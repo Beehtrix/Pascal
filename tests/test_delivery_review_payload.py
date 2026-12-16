@@ -216,6 +216,55 @@ def test_build_inline_comments_strips_bracket_from_category():
     assert valid[2]["body"].startswith("**[major/correctness] Clean**")
 
 
+def test_build_inline_comments_sanitises_markdown_in_category():
+    """Regression #2053: a category carved with `*`/backtick/`_`/`[`
+    forged the bold title line (posted `**[minor/**x] t**` bolds only
+    `[minor/`), breaking every reader of the canonical
+    `**[severity/category] Title**` header. The emitter must strip
+    markdown-active characters and fall back to `correctness` when
+    nothing header-safe remains."""
+    import re
+    from dataclasses import replace
+
+    hostiles = (
+        "**x",
+        "a`b",
+        "a_b",
+        "a[b",
+        "***",
+        "``",
+        "[]",
+        "**",
+    )
+    patch_lines = "\n".join(f"+l{i}" for i in range(len(hostiles)))
+    files = [
+        {"filename": "src/a.py", "patch": f"@@ -1 +1,{len(hostiles)} @@\n{patch_lines}"}
+    ]
+    comments = [
+        replace(
+            _comment(line=i + 1, title="Hostile"),
+            severity="minor",
+            category=cat,
+        )
+        for i, cat in enumerate(hostiles)
+    ]
+    valid, _ = build_inline_comments(comments, files)
+    assert len(valid) == len(hostiles)
+    # The header keeps only header-safe characters ([\w. /-], #2053):
+    # no `*`/backtick/bracket can forge or close the bold marker early.
+    pattern = re.compile(r"^\*\*\[[a-z]+/[^\]*`[]+\] .+\*\*$")
+    assert pattern.match("**[minor/a_b] Hostile**")
+    for body, cat in zip((v["body"] for v in valid), hostiles):
+        first_line = body.splitlines()[0]
+        assert pattern.match(first_line), (cat, first_line)
+    # The exact forged header from the issue now posts safely.
+    valid, _ = build_inline_comments(
+        [replace(_comment(line=2, title="t"), severity="minor", category="**x")],
+        files,
+    )
+    assert valid[0]["body"].startswith("**[minor/x] t**")
+
+
 def test_non_string_body_emits_title_only_comment():
     """Regression #963: the `isinstance(comment.body, str)` guard in
     build_inline_comments is load-bearing — a Comment reaching the

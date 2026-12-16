@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from engine.gate import (
     changed_right_lines as changed_right_lines,
     filter_added_line_comments,
@@ -32,7 +34,14 @@ def build_inline_comments(
         category = comment.category
         if not isinstance(category, str):
             category = "correctness"
-        category = category.replace("]", "")
+        # Sanitise markdown-active characters at the emitter (#2053,
+        # #991): a `]` terminates the header early, and `*`, `_`,
+        # backtick, or `[` forge/break the bold title line every
+        # reader parses (posted `**[minor/**x] t**` bolds only the
+        # prefix and skews finding identity/metrics). Keep only
+        # header-safe characters; an empty result falls back to the
+        # producer's default so the canonical pattern still matches.
+        category = re.sub(r"[^\w. /-]", "", category).strip() or "correctness"
         title_line = f"**[{comment.severity}/{category}] {comment.title}**"
         body_text = comment.body.strip() if isinstance(comment.body, str) else ""
         body = f"{title_line}\n\n{body_text}" if body_text else title_line
