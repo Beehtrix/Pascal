@@ -3401,6 +3401,24 @@ def test_memory_path_is_rejected_with_clear_value_error():
         DeliveryStore(":memory:")
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        ":memory:",
+        "file::memory:",
+        "file::memory:?cache=shared",
+        "file:memdb1?mode=memory&cache=shared",
+        "file:memdb1?mode=me%6Dory",
+        "file:%3Amemory:",
+    ],
+)
+def test_memory_path_spellings_are_rejected_with_clear_value_error(target):
+    """Regression #193/#1958: every SQLite in-memory URI spelling gets
+    the same actionable ValueError instead of a WAL RuntimeError."""
+    with pytest.raises(ValueError, match="in-memory"):
+        DeliveryStore(target)
+
+
 @pytest.mark.parametrize("shape", ["extra_column", "reordered"])
 def test_enqueue_webhook_deliveries_ignores_extra_or_reordered_columns(tmp_path, shape):
     """Regression #1634: enqueue wrote webhook_deliveries positionally,

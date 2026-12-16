@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
+from urllib.parse import unquote
 
 from engine.config import KNOWN_PASS_MODES
 
@@ -640,6 +641,32 @@ def _validate_request_fingerprint(value: str) -> str:
     return value
 
 
+def _is_in_memory_sqlite_path(path: str) -> bool:
+    """Whether ``path`` names an in-memory SQLite DB (#193/#1958).
+
+    Covers plain ``:memory:`` and SQLite URI spellings that resolve to
+    memory — ``file::memory:``, percent-encoded ``file:%3Amemory:``, or
+    a ``file:`` URI whose effective query ``mode`` is ``memory``.
+    """
+    if path == ":memory:":
+        return True
+    if not path.startswith("file:"):
+        return False
+    uri = path[5:].split("#", 1)[0]
+    raw_path, sep, query = uri.partition("?")
+    if unquote(raw_path) == ":memory:":
+        return True
+    if not sep:
+        return False
+    mode = None
+    for pair in query.split("&"):
+        key, eq, value = pair.partition("=")
+        if not eq or unquote(key) != "mode":
+            continue
+        mode = unquote(value)
+    return mode == "memory"
+
+
 class DeliveryStore:
     """Durable queue with delivery and PR-head idempotency boundaries."""
 
@@ -649,7 +676,7 @@ class DeliveryStore:
         # expanduser (#583): a ~/ ledger path must not become a literal
         # ./~/ directory in the cwd (different cwds = different ledgers).
         self.path = Path(path).expanduser()
-        if str(self.path) == ":memory:":
+        if _is_in_memory_sqlite_path(str(self.path)):
             # A fresh connection per method cannot share a private
             # in-memory DB, and WAL is unavailable without a file;
             # reject explicitly instead of failing mid-init (#193).
