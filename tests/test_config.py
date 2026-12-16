@@ -770,6 +770,28 @@ def test_settings_rejects_bool_numeric_knobs(tmp_path, monkeypatch, field, bad):
         replace(settings, **{field: bad})
 
 
+def test_env_example_documents_gitlab_delivery_settings():
+    """Regression #2060: README documented PASCAL_PLATFORM,
+    GITLAB_TOKEN and GITLAB_API_URL (GitLab delivery is implemented),
+    but the .env.example template had no GitLab block at all, so an
+    operator copying it could not discover the GitLab settings. The
+    template must also note that X-Gitlab-Token equals
+    GITHUB_WEBHOOK_SECRET and that PASCAL_PLATFORM must match on server
+    and worker."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / ".env.example").read_text()
+    for line in (
+        "PASCAL_PLATFORM=github",
+        "GITLAB_TOKEN=",
+        "GITLAB_API_URL=https://gitlab.com/api/v4",
+    ):
+        assert line in text.splitlines(), line
+    assert "X-Gitlab-Token" in text
+    assert "GITHUB_WEBHOOK_SECRET" in text
+    assert "Must match on both the" in text
+
+
 def test_env_example_model_examples_name_served_models():
     """Regression #771: .env.example advertised kimi-k3 / nemotron-3-ultra
     examples that the router refuses as not in the Hermes model set.
