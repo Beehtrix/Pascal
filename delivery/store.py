@@ -84,6 +84,13 @@ def _json_number(value):
     return value if _is_finite(value) else None
 
 
+def _coerce_text(value):
+    """Decode BLOB text values losslessly for JSON serialization (#1643)."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", "replace")
+    return value
+
+
 def _loads_spend_details(raw) -> dict:
     """Tolerant parse of persisted spend_attempts.details_json (#1042).
 
@@ -3595,6 +3602,11 @@ class DeliveryStore:
         ):
             raise ValueError("comments_limit must be a non-negative integer or None")
         with closing(self._connect()) as conn:
+            # #1643: a TEXT column holding invalid UTF-8 raised
+            # OperationalError during fetchall and dropped the history
+            # request. Decode-replace on this read connection; BLOB
+            # values are coerced below (they arrive as bytes).
+            conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
             rows = conn.execute(
                 "SELECT j.job_id, j.repo, j.number, j.head_sha, j.state, "
                 "j.prompt_version, j.pass_mode, j.attempt_count, "
@@ -3609,8 +3621,9 @@ class DeliveryStore:
             comments: list[dict] = []
             comments_count = 0
             verify_failed = False
-            if row[10]:
-                result = _loads_result_json(row[10])
+            raw_result_json = _coerce_text(row[10])
+            if raw_result_json:
+                result = _loads_result_json(raw_result_json)
                 raw = result.get("comments") if isinstance(result, dict) else None
                 # #1677: surface the worker-recorded verify_failed flag
                 # so a silently broken verifier is visible in the
@@ -3626,19 +3639,19 @@ class DeliveryStore:
                     comments_count = total
             jobs.append(
                 {
-                    "job_id": row[0],
-                    "repo": row[1],
+                    "job_id": _coerce_text(row[0]),
+                    "repo": _coerce_text(row[1]),
                     "number": _json_number(row[2]),
-                    "head_sha": row[3],
-                    "state": row[4],
-                    "prompt_version": row[5],
-                    "pass_mode": row[6],
+                    "head_sha": _coerce_text(row[3]),
+                    "state": _coerce_text(row[4]),
+                    "prompt_version": _coerce_text(row[5]),
+                    "pass_mode": _coerce_text(row[6]),
                     "attempt_count": _json_number(row[7]),
                     "created_at": _json_number(row[8]),
                     "updated_at": _json_number(row[9]),
-                    "comments_count": comments_count if row[10] else 0,
+                    "comments_count": comments_count if raw_result_json else 0,
                     "comments": comments,
-                    "result_state": row[11],
+                    "result_state": _coerce_text(row[11]),
                     "verify_failed": verify_failed,
                 }
             )
