@@ -646,11 +646,21 @@ def _rules_payload(rules: list | None) -> list[dict]:
         if remaining <= 0:
             break
         if isinstance(rule, dict):
-            text = str(rule.get("text") or "")
+            # (#1937) Require strings instead of str()-coercing: coercion
+            # launders malformed values into prompt text and a huge-int
+            # value raises the digit-limit ValueError past the boundary.
+            text = rule.get("text")
+            source = rule.get("source")
+            if text is None:
+                text = ""
+            if source is None:
+                source = ""
+            if not isinstance(text, str) or not isinstance(source, str):
+                continue
             if not text:
                 continue
             entry = {
-                "source": str(rule.get("source") or ""),
+                "source": source,
                 "text": text,
             }
             raw_paths = rule.get("paths")
@@ -662,8 +672,9 @@ def _rules_payload(rules: list | None) -> list[dict]:
                 ]
                 if paths:
                     entry["paths"] = paths
-            if rule.get("severity"):
-                entry["severity"] = str(rule["severity"])
+            severity = rule.get("severity")
+            if isinstance(severity, str) and severity:
+                entry["severity"] = severity
         else:
             as_payload = getattr(rule, "as_payload", None)
             if not callable(as_payload):
