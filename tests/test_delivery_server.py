@@ -780,6 +780,37 @@ def test_set_env_model_refuses_model_with_line_breaks_or_quotes(tmp_path):
     )
 
 
+def test_set_env_model_refuses_to_overwrite_non_plain_existing_value(tmp_path):
+    """Regression #2047: an existing REVIEW_MODEL line whose value is not
+    a plain token (contains a quote, whitespace, or line-separator
+    character) must not be silently overwritten with the dashboard
+    choice; the writer refuses and leaves the file untouched."""
+    import pytest
+
+    from delivery.server import _set_env_model
+
+    for existing in (
+        "/home/ops/'model'",
+        '"/quoted/model"',
+        "model with space",
+        "model\ttab",
+        "old-model\u2028b",
+        "old-model\x0cb",
+    ):
+        env_path = tmp_path / ".env"
+        original = f"A=1\nREVIEW_MODEL={existing}\n"
+        env_path.write_text(original)
+        with pytest.raises(ValueError, match="REVIEW_MODEL"):
+            _set_env_model(env_path, "m")
+        assert env_path.read_text() == original, existing
+
+    # A plain-token line is still rewritten as before.
+    env_path = tmp_path / ".env"
+    env_path.write_text("A=1\nREVIEW_MODEL=model-a\n")
+    _set_env_model(env_path, "model-b")
+    assert env_path.read_text() == "A=1\nREVIEW_MODEL=model-b\n"
+
+
 def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
     """Regression #870: the backup-model route collapsed missing
     AND non-decimal Content-Length into 413 body_too_large,

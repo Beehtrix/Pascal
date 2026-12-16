@@ -193,7 +193,7 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
     out: list[str] = []
     replaced = False
     last_terminator = "\n"
-    for piece in raw_pieces:
+    for line_number, piece in enumerate(raw_pieces, start=1):
         if piece.endswith("\r\n"):
             content, terminator = piece[:-2], "\r\n"
         elif piece.endswith("\n"):
@@ -206,6 +206,26 @@ def _set_env_model(env_path: str | Path, model: str) -> None:
         if stripped.startswith("export "):
             stripped = stripped[len("export ") :].lstrip()
         if stripped.startswith("REVIEW_MODEL="):
+            # #2047: the existing value must be a plain token before we
+            # replace the line. The -<model> guard above protects the
+            # new value; without the same check on the old value, an
+            # operator's quoted/whitespace line (e.g. /home/ops/'model')
+            # was silently overwritten with the dashboard choice. Refuse
+            # and leave the file untouched rather than corrupt a line we
+            # did not author. Exotic separators (e.g. U+2028) never split
+            # a line here because the file was split on "\n" only above.
+            existing = stripped[len("REVIEW_MODEL=") :]
+            if any(
+                ch.isspace()
+                or ord(ch) < 0x20
+                or ord(ch) == 0x7F
+                or ch in "\"'"
+                for ch in existing
+            ):
+                raise ValueError(
+                    f"existing REVIEW_MODEL line {line_number} is not a plain "
+                    f"token; refusing to overwrite: {stripped!r}"
+                )
             out.append(f"REVIEW_MODEL={model}{terminator}")
             replaced = True
         else:
