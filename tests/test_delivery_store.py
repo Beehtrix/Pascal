@@ -3690,3 +3690,50 @@ def test_duplicate_pascal_commands_sources_dedupe_before_unique_index(tmp_path):
     assert [p["command_id"] for p in pending] == ["earliest"]
     # Reopening after convergence is a stable no-op.
     DeliveryStore(path)
+
+
+def test_nonunique_pascal_commands_source_index_is_recreated_unique(tmp_path):
+    """Regression #1639: a legacy idx_pascal_commands_source that exists
+    non-unique (right columns, wrong uniqueness) passed the substring
+    gate, so every record_command raised ON CONFLICT arbiter error.
+    Init must detect uniqueness structurally and recreate the index."""
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pascal_commands ("
+            "command_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+            "number INTEGER NOT NULL CHECK (number > 0), "
+            "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+            "command TEXT NOT NULL CHECK (command IN ('review', 'explain')), "
+            "argument TEXT, actor TEXT, source_comment_id INTEGER, "
+            "source_kind TEXT, created_at REAL NOT NULL, "
+            "processed_at REAL, claimed_at REAL, claim_token TEXT)"
+        )
+        conn.execute(
+            "CREATE INDEX idx_pascal_commands_source "
+            "ON pascal_commands(repo, source_kind, source_comment_id) "
+            "WHERE source_comment_id IS NOT NULL AND source_kind IS NOT NULL"
+        )
+        conn.commit()
+
+    store = DeliveryStore(path)
+    command_id = store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="review",
+        source_comment_id=555,
+        source_kind="issue_comment",
+    )
+    assert command_id
+    # The index is now unique: a duplicate insert is rejected, not queued.
+    conn = sqlite3.connect(path)
+    try:
+        unique = False
+        for idx in conn.execute("PRAGMA index_list(pascal_commands)"):
+            if idx[1] == "idx_pascal_commands_source" and idx[2]:
+                cols = [r[2] for r in conn.execute("PRAGMA index_info(idx_pascal_commands_source)")]
+                unique = cols == ["repo", "source_kind", "source_comment_id"]
+        assert unique
+    finally:
+        conn.close()

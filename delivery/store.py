@@ -663,6 +663,30 @@ class DeliveryStore:
                         "WHERE source_comment_id IS NOT NULL "
                         "AND source_kind IS NOT NULL"
                     )
+                # #1639: gate on uniqueness structurally, not on the
+                # stored index SQL substring — a legacy index with the
+                # right columns but non-unique passes a substring check
+                # yet leaves record_command's ON CONFLICT arbiter with
+                # no matching unique constraint, killing every command.
+                has_source_unique = False
+                for _idx in conn.execute("PRAGMA index_list(pascal_commands)"):
+                    # (seq, name, unique, origin, partial)
+                    if not _idx[2]:
+                        continue
+                    _cols = [
+                        r[2] for r in conn.execute(f"PRAGMA index_info({_idx[1]!r})")
+                    ]
+                    if _cols == ["repo", "source_kind", "source_comment_id"]:
+                        has_source_unique = True
+                        break
+                if not has_source_unique:
+                    conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
+                        "ON pascal_commands(repo, source_kind, source_comment_id) "
+                        "WHERE source_comment_id IS NOT NULL "
+                        "AND source_kind IS NOT NULL"
+                    )
                 if "claimed_at" not in command_columns:
                     conn.execute(
                         "ALTER TABLE pascal_commands ADD COLUMN claimed_at REAL"
