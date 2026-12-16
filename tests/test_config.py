@@ -112,6 +112,23 @@ def test_load_dotenv_unreadable_file_is_noop_with_warning(
     assert "could not read .env" in caplog.text
 
 
+def test_load_dotenv_undecodable_file_is_noop_with_warning(
+    tmp_path, monkeypatch, caplog
+):
+    """Regression #1935: a non-UTF-8 .env raises UnicodeDecodeError,
+    which is not an OSError; it must no-op with a warning like the
+    unreadable-file case rather than crash-loop startup."""
+    import logging
+
+    monkeypatch.delenv("X1935", raising=False)
+    target = tmp_path / "latin1.env"
+    target.write_bytes(b"X1935=caf\xe9\n")
+    with caplog.at_level(logging.WARNING, logger="engine.config"):
+        load_dotenv(target)  # must not raise
+    assert "X1935" not in os.environ
+    assert "could not read .env" in caplog.text
+
+
 def test_load_dotenv_missing_file_is_noop(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REVIEW_BASE_URL", raising=False)

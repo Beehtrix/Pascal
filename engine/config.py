@@ -570,7 +570,10 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
     # real vars still take precedence and unset keys fall through.
     try:
         text = p.read_text(encoding="utf-8-sig")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        # UnicodeDecodeError is a ValueError, not OSError: a latin-1 /
+        # UTF-16 / stray-byte .env must no-op like the unreadable case
+        # rather than crash-loop every entrypoint (#1935).
         logging.getLogger(__name__).warning(
             "could not read .env at %s; starting without it", p
         )
