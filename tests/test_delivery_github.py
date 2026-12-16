@@ -1739,9 +1739,9 @@ def test_list_open_pull_requests_rejects_malformed(tmp_path, monkeypatch):
 
 
 def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkeypatch):
-    """Pascal on #1774: exactly 30 full pages (3000 open PRs) must be
-    accepted via a probe at page 31, like GitLab's list; only a full
-    probe page means the list exceeds the supported bound."""
+    """Pascal on #1774/#1806: exactly 30 full pages (3000 open PRs) is
+    accepted via an EMPTY probe at page 31; any non-empty probe page
+    (partial or full) means the list exceeds the supported bound."""
     path, _ = _key_file(tmp_path)
 
     def responder(total):
@@ -1762,7 +1762,12 @@ def test_list_open_pull_requests_exactly_at_page_bound_succeeds(tmp_path, monkey
 
         return open_
 
-    for total, should_raise in ((3000, False), (3100, True)):
+    for total, should_raise in (
+        (3000, False),
+        (3050, True),
+        (3099, True),
+        (3100, True),
+    ):
 
         class FakeOpener:
             def open(self, request, timeout):

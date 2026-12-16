@@ -23,6 +23,7 @@ GITHUB_API_VERSION = "2022-11-28"
 _TOKEN_SKEW_S = 60.0
 _MAX_TOKEN_LOCKS = 256
 _JWT_TTL_S = 540
+_MAX_PAGES = 30
 # Max bytes of one file's contents fetched for review source context; the
 # prompt truncates context lines anyway, this bounds the GitHub fetch.
 MAX_CONTENT_BYTES = 65536
@@ -488,8 +489,7 @@ class GitHubApp:
         GitLab's; raw GitHub PR records already carry the protocol
         shape ({number, state, draft, head {sha}}) the sweep validates.
         """
-        pulls = []
-        for page in range(1, 32):
+        def fetch(page: int) -> list[dict]:
             query = urlencode({"state": "open", "per_page": 100, "page": page})
             # Query in the same literal as the path: a bare .../pulls
             # literal is the PR-creation shape the capability boundary
@@ -501,14 +501,22 @@ class GitHubApp:
                 not isinstance(pr, dict) for pr in result
             ):
                 raise ValueError("GitHub returned invalid open pull requests")
-            if page == 31 and len(result) >= 100:
-                break
+            return result
+
+        pulls = []
+        for page in range(1, _MAX_PAGES + 1):
+            result = fetch(page)
             pulls.extend(result)
             if len(result) < 100:
                 return pulls
-        raise ValueError(
-            "open pull requests exceed the supported 3000-record page bound"
-        )
+        # Exactly _MAX_PAGES full pages: only an EMPTY probe page confirms
+        # "exactly at the bound"; a partial probe page means >3000 records
+        # and must raise instead of overshooting (#1806).
+        if fetch(_MAX_PAGES + 1):
+            raise ValueError(
+                "open pull requests exceed the supported 3000-record page bound"
+            )
+        return pulls
 
     def list_pull_files(
         self,

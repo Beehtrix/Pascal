@@ -207,13 +207,12 @@ class GitLabClient:
             mrs.extend(result)
             if len(result) < 100:
                 return [self._mr_to_pr(mr) for mr in mrs]
-        # Exactly _MAX_PAGES full pages: probe one more page to tell
-        # "exactly at the bound" (success) from "exceeds it" (raise).
-        result = fetch(_MAX_PAGES + 1)
-        if len(result) < 100:
-            mrs.extend(result)
-            return [self._mr_to_pr(mr) for mr in mrs]
-        raise ValueError("GitLab response exceeds the supported page bound")
+        # Exactly _MAX_PAGES full pages: only an EMPTY probe page confirms
+        # "exactly at the bound"; a partial probe page means >3000 records
+        # and must raise instead of overshooting (#1806).
+        if fetch(_MAX_PAGES + 1):
+            raise ValueError("GitLab response exceeds the supported page bound")
+        return [self._mr_to_pr(mr) for mr in mrs]
 
     @staticmethod
     def _diffs_to_files(
