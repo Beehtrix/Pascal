@@ -1413,6 +1413,28 @@ def test_load_dotenv_unicode_line_separator_not_a_boundary_1814(tmp_path, monkey
     assert os.environ["OTHER"] == "ok"
 
 
+def test_resolve_routes_non_str_model_raises_named_value_error(tmp_path, monkeypatch):
+    """Regression #1962: a huge-int/deep-container/non-str model must hit
+    the named Hermes-set refusal, not digit-limit ValueError, RecursionError,
+    or AttributeError from _local_route's .strip()."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    deep = ["x"]
+    for _ in range(3000):
+        deep = [deep]
+    cases = (10**5000, deep, ["x"], 42, 0)
+    for model in cases:
+        with pytest.raises(ValueError, match="not in the Hermes model set"):
+            config._resolve_routes(model=model)
+    monkeypatch.setenv("LOCAL_API_KEY", "local-key")
+    for model in cases:
+        with pytest.raises(ValueError, match="not in the Hermes model set"):
+            config._resolve_routes(model=model)
+        with pytest.raises(ValueError, match="not in the Hermes model set"):
+            Settings.from_env(model=model)
+    assert config._local_route(42) is None
+
+
 def test_log_file_expands_tilde_in_review_delivery_db(tmp_path, monkeypatch):
     """#1801: log_file must expanduser REVIEW_DELIVERY_DB like the
     store does (#583), or a ~/ ledger anchors logs in a literal

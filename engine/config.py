@@ -237,6 +237,22 @@ def _validate_base_url(value: str, env_name: str) -> str:
     return value
 
 
+def _safe_repr(value: object, limit: int = 120) -> str:
+    """Bounded repr() for refusal messages (#1962).
+
+    A huge int exceeds CPython's int_max_str_digits, a deep container
+    raises RecursionError, and a rambling value should not bloat the
+    message; fall back to the type name and cap the rendered text.
+    """
+    try:
+        text = repr(value)
+    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
+        return f"<{type(value).__name__}>"
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
 # Cost guardrail: a route whose known cheapest blended rate exceeds this is
 # refused instead of billed. Units are $ per million tokens (the display unit
 # on OpenRouter's pricing pages), blended 50/50 prompt/completion; converted
@@ -323,6 +339,8 @@ def _local_route(model: str | None = None) -> Route | None:
     key there is no local route — a keyless local pin is refused loudly
     rather than silently billed to a cloud provider.
     """
+    if model is not None and not isinstance(model, str):
+        return None
     api_key = os.environ.get("LOCAL_API_KEY", "").strip()
     if not api_key:
         return None
@@ -406,6 +424,14 @@ def _resolve_routes(
     """
     keyed = _keyed_routes()
 
+    if model is not None and not isinstance(model, str):
+        all_models = [m for s in ROUTES for m in _models_of(s)]
+        raise ValueError(
+            f"REVIEW_MODEL={_safe_repr(model)} is not in the Hermes model set "
+            f"({', '.join(all_models)}). Add it to ROUTES in "
+            f"engine/config.py and to ~/.hermes/config.yaml first."
+        )
+
     if base_url:
         _validate_base_url(base_url, "REVIEW_BASE_URL")
         # Explicit single-route override; the key may come from REVIEW_API_KEY
@@ -438,7 +464,7 @@ def _resolve_routes(
                 return (local, *keyed)
             all_models = [m for s in ROUTES for m in _models_of(s)]
             raise ValueError(
-                f"REVIEW_MODEL={model!r} is not in the Hermes model set "
+                f"REVIEW_MODEL={_safe_repr(model)} is not in the Hermes model set "
                 f"({', '.join(all_models)}). Add it to ROUTES in "
                 f"engine/config.py and to ~/.hermes/config.yaml first."
             )
@@ -447,7 +473,7 @@ def _resolve_routes(
             # A key_env="" entry is keyless by design (and keyed_match is
             # None only for a keyed entry) — name the env var to set.
             raise ValueError(
-                f"REVIEW_MODEL={model!r} is in the Hermes set but its key env var "
+                f"REVIEW_MODEL={_safe_repr(model)} is in the Hermes set but its key env var "
                 f"({entry.key_env}) is not set in the project .env — refusing to run keyless."
             )
         rest = [r for r in keyed if r is not keyed_match]
@@ -830,12 +856,16 @@ class Settings:
         default_prompt_version: str = "v6",
     ) -> "Settings":
         load_dotenv(install_dir=dotenv_install_dir)
-        routes = _resolve_routes(
-            model=(
+        if model is None or isinstance(model, str):
+            requested_model = (
                 (model or "").strip()
                 or os.environ.get("REVIEW_MODEL", "").strip()
                 or None
-            ),
+            )
+        else:
+            requested_model = model
+        routes = _resolve_routes(
+            model=requested_model,
             base_url=(os.environ.get("REVIEW_BASE_URL", "").strip() or None),
             api_key=os.environ.get("REVIEW_API_KEY") or None,
         )
