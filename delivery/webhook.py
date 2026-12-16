@@ -152,7 +152,9 @@ def handle_webhook(
     expected = (
         "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
     )
-    if not hmac.compare_digest(signature, expected):
+    if not hmac.compare_digest(
+        signature.encode("utf-8", errors="surrogatepass"), expected.encode("utf-8")
+    ):
         logger.warning(
             "webhook %s event=%s rejected: invalid_signature",
             delivery_id,
