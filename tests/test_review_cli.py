@@ -1285,3 +1285,13 @@ def test_format_findings_degrades_huge_int_line_and_confidence():
     assert payload[0]["line"] is None and payload[0]["confidence"] is None
     finite = cli.format_findings([_comment()], prompt_only=False)
     assert finite.startswith("src/a.py:2 [minor/correctness] Issue")
+
+
+def test_parse_unified_diff_headerless_filename_containing_space_b():
+    """Regression #207: header-less binary entry whose path contains
+    ' b/' must keep the full path, not split at the first marker."""
+    diff = (
+        "diff --git a/dir b/file.bin b/dir b/file.bin\n"
+        "Binary files a/dir b/file.bin and b/dir b/file.bin differ\n"
+    )
+    assert cli.parse_unified_diff(diff)[0]["filename"] == "dir b/file.bin"

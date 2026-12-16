@@ -172,10 +172,19 @@ def parse_unified_diff(diff: str) -> list[dict]:
                     fallback = _bare_name(b_side)
                 else:
                     # Bare token may itself contain spaces (#352/#207):
-                    # the ` b/` boundary delimits it, and partition
-                    # already consumed that one prefix.
+                    # the ` b/` boundary delimits it. When the path
+                    # itself contains " b/", prefer a boundary whose
+                    # a-side and b-side halves match (binary/mode-only
+                    # entries carry the same path twice).
                     _head, sep, b_rest = rest.partition(" b/")
                     fallback = b_rest.strip('"') if sep else ""
+                    if rest.startswith("a/"):
+                        pos = rest.find(" b/")
+                        while pos != -1:
+                            if rest[2:pos] and rest[2:pos] == rest[pos + 3:]:
+                                fallback = rest[pos + 3:].strip('"')
+                                break
+                            pos = rest.find(" b/", pos + 1)
             current = {"filename": fallback, "patch": ""}
             files.append(current)
             old_path = ""
