@@ -1323,8 +1323,31 @@ def test_category_thresholds_normalize_keys_before_the_gate(tmp_path, monkeypatc
     assert not passes_gate(comment, 0.3, False, settings.category_thresholds)
     direct = replace(settings, category_thresholds={" SECURITY ": 0.95})
     assert direct.category_thresholds == {"security": 0.95}
-    
-    
+
+
+def test_category_thresholds_huge_int_key_named_error(tmp_path, monkeypatch):
+    """Regression #1946: huge-int category keys must not escape raw
+    digit-limit ValueError from either the threshold error message or
+    key normalization."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVIDIA_API_KEY", "nv")
+    route = Settings.from_env().routes[0]
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
+    huge = 10**5000
+    for threshold in (0.5, 2.0):
+        with pytest.raises(ValueError, match="category_thresholds") as excinfo:
+            Settings(**base, category_thresholds={huge: threshold})
+        assert "Exceeds the limit" not in str(excinfo.value)
+
+
 def test_timeout_rejects_values_too_large_for_the_sdk(tmp_path, monkeypatch):
     """Reject an unsendable request before a budget reservation is made."""
     _clear_route_env(monkeypatch)

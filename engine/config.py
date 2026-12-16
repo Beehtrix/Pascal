@@ -608,6 +608,22 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
         os.environ.setdefault(key, value)
 
 
+def _safe_repr(value: object, limit: int = 120) -> str:
+    """Bounded repr() for refusal messages (#1946).
+
+    A huge int exceeds CPython's int_max_str_digits, a deep container
+    raises RecursionError, and a rambling value should not bloat the
+    message; fall back to the type name and cap the rendered text.
+    """
+    try:
+        text = repr(value)
+    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
+        return f"<{type(value).__name__}>"
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
 @dataclass(frozen=True)
 class Settings:
     """Everything one review run needs. Explicit args override env/.env.
@@ -713,10 +729,16 @@ class Settings:
                     finite = False
                 if not finite or not 0.0 <= thresh <= 1.0:
                     raise ValueError(
-                        f"category_thresholds[{cat!r}] must be a finite "
+                        f"category_thresholds[{_safe_repr(cat)}] must be a finite "
                         f"number in [0, 1], got {thresh!r}"
                     )
-                key = str(cat).strip().lower()
+                try:
+                    key = str(cat).strip().lower()
+                except (ValueError, RecursionError):
+                    raise ValueError(
+                        f"category_thresholds[{_safe_repr(cat)}] key cannot "
+                        f"be normalized to text"
+                    ) from None
                 # If spellings collide, retain the stricter threshold.
                 normalized_thresholds[key] = max(normalized_thresholds.get(key, 0), thresh)
             object.__setattr__(self, "category_thresholds", normalized_thresholds)
