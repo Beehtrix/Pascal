@@ -72,6 +72,22 @@ _SEVERITIES = {"blocker", "major", "minor", "nit"}
 _REF_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 
 
+def _safe_repr(value, limit: int = 120) -> str:
+    """repr() for validation messages without escaping the named error (#1963).
+
+    A huge int exceeds CPython's int_max_str_digits, a deep container
+    raises RecursionError, and a rambling value should not bloat the
+    message; fall back to the type name and cap the rendered text.
+    """
+    try:
+        text = repr(value)
+    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
+        return f"<{type(value).__name__}>"
+    if len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
 @dataclass(frozen=True)
 class RepoConfig:
     """Validated `.pascal/review.toml`; ``None`` fields mean "not set"."""
@@ -135,10 +151,12 @@ class Rule:
                 raise TypeError(
                     f"Rule.paths entries must be str, got {type(glob).__name__}"
                 )
-        if self.severity is not None and self.severity not in _SEVERITIES:
+        if self.severity is not None and (
+            not isinstance(self.severity, str) or self.severity not in _SEVERITIES
+        ):
             raise ValueError(
                 f"Rule.severity must be one of {sorted(_SEVERITIES)} or None, "
-                f"got {self.severity!r}"
+                f"got {_safe_repr(self.severity)}"
             )
         # One combined regex per rule (#749): at the documented caps
         # (53 rules x 100 globs x 3000 files) per-glob fnmatch spent

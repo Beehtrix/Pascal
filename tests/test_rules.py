@@ -706,6 +706,20 @@ def test_rule_validation_refuses_unscoped_and_poisoned_fields():
     assert _Rule(source="s", text="t", severity="nit").as_payload()["severity"] == "nit"
 
 
+def test_rule_severity_invalid_shapes_raise_named_value_error():
+    """Regression #1963: non-str / huge-int / deep-list severities must
+    hit the named Rule.severity ValueError, not an unhashable TypeError
+    from set membership or a digit-limit/RecursionError from !r."""
+    from engine.rules import Rule
+
+    deep = ["major"]
+    for _ in range(3000):
+        deep = [deep]
+    for severity in (10**5000, ["major"], deep, 3, {"major"}):
+        with pytest.raises(ValueError, match=r"Rule\.severity must be one of"):
+            Rule(source="s", text="t", severity=severity)
+
+
 def test_context_files_invalid_entries_do_not_evict_valid_tail():
     """Regression #158: _clean_context_files capped (5) BEFORE
     filtering invalid paths — five ../ entries evicted the valid
