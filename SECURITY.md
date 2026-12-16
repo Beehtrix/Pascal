@@ -56,10 +56,16 @@ Pascal is designed with strict trust boundaries. The key invariants (from
 
 ## Known Non-Goals (Documented for Transparency)
 
-These are deliberately out of scope and not security concerns:
-- Multi-platform git hosting (GitLab/Bitbucket/Azure/Forgejo) — GitHub-only
+These are deliberately out of scope:
+- Multi-platform git hosting beyond the experimental GitLab mode
+  (Bitbucket/Azure/Forgejo are not supported; GitLab intake/client/statuses
+  ship with the token and best-effort caveats above, while `@pascal` comment
+  commands and reaction-feedback polling remain GitHub-only)
 - Fix-PR agent that iterates until CI passes — auto-push + unbounded spend
-- Sandboxed code execution — heavy and security-sensitive for a single container
+- Sandboxed execution for `REVIEW_VERIFY_EXEC_CMD` — the operator-configured
+  verify command runs with the worker UID and network access in an ephemeral
+  workspace (see the operator-only Execution boundary above); it is not a
+  security sandbox and is opt-in for trusted repos only
 - External knowledge base / web search — broad and unbounded
 
 ## Dependencies
