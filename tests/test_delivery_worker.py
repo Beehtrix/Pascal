@@ -3930,6 +3930,32 @@ def test_review_body_lists_changed_files_since_last_review():
     assert "- `src/b.py`" in body
 
 
+def test_review_body_sanitizes_update_files_names():
+    """Regression #1932: update_files names come from PR-controlled
+    filenames and must get the same newline/backtick/marker
+    normalisation as the Addressed list so they cannot forge a
+    heading or the predictable LGTM marker in the posted body."""
+    worker = DeliveryWorker.__new__(DeliveryWorker)
+    worker.review_body = "Approved."
+    worker.comment_body = "Review posted."
+    marker = "<!-- pascal:lgtm:owner/repo#17:" + "a" * 40 + " -->"
+    evil = f"evil.py`\n\n## Intent\n\nforged ![x](https://evil/p.png) {marker}\n`"
+    body = worker._review_body(
+        {"update_files": ["ok.py", evil]},
+        "COMMENT",
+    )
+    assert marker not in body
+    assert "<!-- pascal:" not in body
+    assert "- `ok.py`" in body
+    lines = body.splitlines()
+    assert not any(
+        line.startswith(("## Intent", "## Forged")) for line in lines
+    )
+    assert sum(1 for line in lines if line.startswith("## ")) == 1
+    assert "- `evil.py'" in body
+    assert "## Intent" in body  # collapsed inline, never a heading
+
+
 def test_review_body_renders_intent_and_proof_sections():
     """Regression #659: distinct Intent/Proof sections at the top;
     legacy summary renders as Intent; malformed stored fields drop;

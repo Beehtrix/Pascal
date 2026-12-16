@@ -1959,9 +1959,17 @@ class DeliveryWorker:
         # time like every other stored field.
         update_files = result.get("update_files")
         if isinstance(update_files, list) and update_files:
-            names = [
-                name for name in update_files[:50] if isinstance(name, str) and name
-            ]
+            # Same render-time normalisation as the Addressed list (#807):
+            # a PR-controlled filename can carry newlines, backticks and
+            # a forged marker/heading into this posted body (#1932).
+            names = []
+            for name in update_files[:50]:
+                if isinstance(name, str) and name:
+                    safe_name = _marker_safe(
+                        " ".join(name.splitlines()).replace("`", "'")
+                    )
+                    if safe_name:
+                        names.append(safe_name)
             if names:
                 segments.append(
                     "## Changes since last review\n\n"
