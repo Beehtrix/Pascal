@@ -290,20 +290,20 @@ def ephemeral_workspace(files: dict[str, str]):
             or relative.startswith("/")
             or any(part in ("", ".", "..") for part in relative.split("/"))
         ):
-            raise ValueError(f"unsafe workspace path {relative!r}")
+            raise ValueError(f"unsafe workspace path {_describe(relative)}")
         if relative in seen_targets:
-            raise ValueError(f"duplicate workspace path {relative!r}")
+            raise ValueError(f"duplicate workspace path {_describe(relative)}")
         parts = relative.split("/")
         for i in range(1, len(parts)):
             prefix = "/".join(parts[:i])
             if prefix in seen_targets:
                 raise ValueError(
-                    f"workspace path {relative!r} collides with file {prefix!r}"
+                    f"workspace path {_describe(relative)} collides with file {_describe(prefix)}"
                 )
         for other in seen_targets:
             if relative.startswith(other + "/") or other.startswith(relative + "/"):
                 raise ValueError(
-                    f"workspace path {relative!r} collides with file {other!r}"
+                    f"workspace path {_describe(relative)} collides with file {_describe(other)}"
                 )
         seen_targets.add(relative)
         validated.append((relative, content))
@@ -316,10 +316,10 @@ def ephemeral_workspace(files: dict[str, str]):
                 or relative.startswith("/")
                 or any(part in ("", ".", "..") for part in relative.split("/"))
             ):
-                raise ValueError(f"unsafe workspace path {relative!r}")
+                raise ValueError(f"unsafe workspace path {_describe(relative)}")
             target = (root / relative).resolve()
             if not target.is_relative_to(root):
-                raise ValueError(f"workspace path escapes root: {relative!r}")
+                raise ValueError(f"workspace path escapes root: {_describe(relative)}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
         yield root

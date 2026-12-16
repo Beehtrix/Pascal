@@ -308,6 +308,18 @@ def test_run_check_bare_name_not_shadowed_by_planted_workspace_binary(
         assert "PLANTED-EXECUTED" not in result.evidence_text()
 
 
+def test_ephemeral_workspace_path_repr_refuses_unrepresentable_key():
+    """#1627: a huge-int or deeply nested path key must raise the documented
+    ValueError (via _describe), not a raw ValueError/RecursionError from repr."""
+    nested = ()
+    for _ in range(3000):
+        nested = (nested,)
+    for bad in (10**5000, nested):
+        with pytest.raises(ValueError, match="unsafe workspace path"):
+            with ephemeral_workspace({bad: "x"}):
+                pass
+
+
 def test_ephemeral_workspace_prefix_collision_raises_valueerror_before_write():
     """#1250: file/dir prefix collision ({"a","a/b"}) must raise the
     documented ValueError up front, not a raw FileExistsError mid-write."""
