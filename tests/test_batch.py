@@ -911,6 +911,20 @@ def test_extract_refuses_a_malformed_result(body):
         batch._extract(_completed_body(body), "b-1", KEY)
 
 
+def test_extract_huge_int_error_raises_batch_request_error():
+    """#1899: formatting the provider error must never raise a raw
+    ValueError out of _extract — a >int-max-str-digits error value is
+    still the documented BatchRequestError."""
+    import sys
+
+    huge = 10 ** (sys.get_int_max_str_digits() + 1)
+    with pytest.raises(batch.BatchRequestError, match="request failed"):
+        batch._extract({"results": [{"custom_id": KEY, "error": huge}]}, "b-1", KEY)
+    # Control: an ordinary string error stays verbatim.
+    with pytest.raises(batch.BatchRequestError, match="request failed: boom"):
+        batch._extract({"results": [{"custom_id": KEY, "error": "boom"}]}, "b-1", KEY)
+
+
 def test_extract_refuses_a_malformed_response_object():
     body = {"results": [{"custom_id": KEY, "response": "x"}]}
     with pytest.raises(batch.BatchRequestError, match="malformed response body"):
