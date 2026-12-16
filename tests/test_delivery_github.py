@@ -143,6 +143,88 @@ def test_api_json_refuses_oversized_response(tmp_path, monkeypatch):
         app._api_json("GET", "/repos/o/r/pulls/1", 3)
 
 
+def test_api_text_sends_headers_and_decodes_strict_utf8(tmp_path, monkeypatch):
+    """Regression #1983: the real _api_text twin was never executed —
+    every diff test monkeypatched it. Drive it through a fake opener
+    and pin the request method/headers, timeout, and UTF-8 decode."""
+    path, _ = _key_file(tmp_path)
+    seen = {}
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            seen["request"] = request
+            seen["timeout"] = timeout
+            return _Response("diff café".encode("utf-8"))
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
+
+    out = app._api_text(
+        "GET", "/repos/o/r/pulls/1", 3, accept="application/vnd.github.diff"
+    )
+
+    assert out == "diff café"
+    request = seen["request"]
+    assert request.get_method() == "GET"
+    assert request.full_url.endswith("/repos/o/r/pulls/1")
+    assert request.get_header("Accept") == "application/vnd.github.diff"
+    assert request.get_header("Authorization") == "Bearer tok"
+    assert seen["timeout"] == app._timeout_s
+
+
+def test_api_text_refuses_invalid_utf8_and_diff_keeps_withheld_marking(
+    tmp_path, monkeypatch
+):
+    """Regression #1983: _api_text must decode strictly — decoding with
+    errors='replace' would smuggle U+FFFD into a reviewable patch. Direct
+    call raises UnicodeDecodeError, and list_pull_files' real diff
+    fallback catches it and keeps patch_omitted (fail-closed)."""
+    path, _ = _key_file(tmp_path)
+    app = GitHubApp(app_id="12345", private_key_path=path)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(b"diff --git a/a.py b/a.py\n\xff\xfe")
+
+    app._opener = FakeOpener()
+    monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
+    with pytest.raises(UnicodeDecodeError):
+        app._api_text(
+            "GET", "/repos/o/r/pulls/1", 3, accept="application/vnd.github.diff"
+        )
+
+    monkeypatch.setattr(
+        app,
+        "_api_json",
+        lambda *a, **k: [
+            {"filename": "big.py", "additions": 5, "deletions": 0, "patch": None}
+        ],
+    )
+    assert app.list_pull_files("owner/repo", 17, 3) == [
+        {"filename": "big.py", "patch": "", "patch_omitted": True}
+    ]
+
+
+def test_api_text_refuses_oversized_response(tmp_path, monkeypatch):
+    """Regression #1983: _api_text's bounded read (via _read_bounded)
+    must refuse an over-cap body, same as _api_json."""
+    path, _ = _key_file(tmp_path)
+    oversized = b"x" * (github.MAX_RESPONSE_BYTES + 1)
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            return _Response(oversized)
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    monkeypatch.setattr(app, "installation_token", lambda _installation_id: "tok")
+    with pytest.raises(ValueError, match="exceeds"):
+        app._api_text(
+            "GET", "/repos/o/r/pulls/1", 3, accept="application/vnd.github.diff"
+        )
+
+
 def test_installation_token_refuses_oversized_response(tmp_path, monkeypatch):
     """#144: the token fetch is bounded like every other read."""
     path, _ = _key_file(tmp_path)
