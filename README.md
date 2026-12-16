@@ -146,11 +146,11 @@ python -m delivery.server
 1. Open a PR in a repo where the app is installed
 2. Watch the webhook server logs: you should see `webhook ... queued job=...`
 2. Run the worker: `python -m delivery.worker --once`
-3. Check the PR: Pascal should post a review (dry-run by default, set `REVIEW_DRY_RUN=false` for live)
+3. Check the PR: Pascal posts a review (live by default; set `REVIEW_DRY_RUN=true` for dry-run)
 
 ### Dry-run vs Live Mode
-- **Dry-run** (default): fetches PR, reviews, stores result, **does not post** to GitHub
-- **Live**: set `REVIEW_DRY_RUN=false` in `.env` → posts inline comments (or APPROVE on clean PRs)
+- **Live** (default): posts inline comments (or APPROVE on clean PRs) when `REVIEW_DRY_RUN` is unset/false
+- **Dry-run**: set `REVIEW_DRY_RUN=true` in `.env` → fetches PR, reviews, stores result, **does not post** to GitHub
 
 ### Webhook Events Handled
 | Event | Action | Description |
@@ -229,7 +229,7 @@ close that gap:
                            ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                      GitHub Review API                           │
-│   • Posts inline comments (dry-run by default)                   │
+│   • Posts inline comments (live by default; dry-run opt-in)      │
 └─────────────────────────────────────────────────────────────────┘
 ```
 

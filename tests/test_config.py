@@ -1123,6 +1123,29 @@ def test_readme_local_model_prerequisite_uses_model_port_not_webhook_port():
     assert "8765" not in prereq
 
 
+def test_readme_documents_live_posting_as_default_dry_run_opt_in():
+    """Regression #2063: the Quick Start and Dry-run vs Live Mode
+    sections called dry-run the default and told operators to set
+    REVIEW_DRY_RUN=false for live posting, contradicting the worker
+    (unset/false posts live) and the README's own env table. README
+    must state live is the default and REVIEW_DRY_RUN=true enables
+    dry-run."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    assert "dry-run by default" not in text
+    assert "**Dry-run** (default)" not in text
+    section = text.split("### Dry-run vs Live Mode", 1)[1].split("### ", 1)[0]
+    assert "Live** (default)" in section
+    assert "REVIEW_DRY_RUN=true" in section
+    assert "REVIEW_DRY_RUN=false" not in section
+    quick = next(
+        line for line in text.splitlines() if "Check the PR: Pascal" in line
+    )
+    assert "dry-run by default" not in quick
+    assert "REVIEW_DRY_RUN=true" in quick
+
+
 def test_docker_local_model_docs_use_review_local_base_url(tmp_path, monkeypatch):
     """Regression #885: README + .env.example routed Docker operators
     to the host model via REVIEW_BASE_URL (the experiment hatch in
