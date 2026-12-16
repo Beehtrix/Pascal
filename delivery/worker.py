@@ -867,7 +867,10 @@ class DeliveryWorker:
                 exc,
             )
             return False
-        return bool(result.created)
+        # #2058: a rescued dead-lettered/blocked job is queued work
+        # (it will be claimed and billed) just like a fresh job, so it
+        # must consume the per-pass reconcile enqueue budget.
+        return bool(result.created or result.resurrected)
 
     def _renew_lease_loop(
         self,
