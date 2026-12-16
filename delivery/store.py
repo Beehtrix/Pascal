@@ -332,6 +332,12 @@ CREATE TABLE IF NOT EXISTS spend_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_spend_attempts_job_state
     ON spend_attempts(job_id, state);
+-- Startup repair looks for legacy rows left 'reserved' with an actual
+-- cost (#1976); a partial index keeps that check from full-scanning
+-- the ledger on every open when no rows need repair.
+CREATE INDEX IF NOT EXISTS idx_spend_attempts_reserved_actual
+    ON spend_attempts(state)
+    WHERE state = 'reserved' AND actual_usd IS NOT NULL;
 CREATE TABLE IF NOT EXISTS review_results (
     job_id       TEXT PRIMARY KEY REFERENCES review_jobs(job_id),
     marker       TEXT NOT NULL UNIQUE,
@@ -415,16 +421,79 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
     transaction, rolling everything back and wedging every startup.
     Add the missing columns before the schema runs — only when the
     table already exists (fresh tables get the full definition from
-    _SCHEMA itself).
+    _SCHEMA itself). Backfill the added columns so the blanket ALTER
+    defaults do not rewrite history (#1976).
     """
-    for table, column, ddl in (
-        ("webhook_deliveries", "received_at", "REAL NOT NULL DEFAULT 0"),
-        ("spend_attempts", "state", "TEXT NOT NULL DEFAULT 'reserved'"),
-        ("pascal_commands", "processed_at", "REAL"),
-    ):
-        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-        if columns and column not in columns:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(webhook_deliveries)")}
+    if columns and "received_at" not in columns:
+        conn.execute(
+            "ALTER TABLE webhook_deliveries "
+            "ADD COLUMN received_at REAL NOT NULL DEFAULT 0"
+        )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(webhook_deliveries)")}
+    if columns and "received_at" in columns:
+        # Repair rows stuck at the blanket ALTER default 0: a DB opened by
+        # the buggy #1636 rescue already has the column, so the repair
+        # cannot be gated on the column being newly added. The job was
+        # enqueued when this delivery arrived, so its created_at is the
+        # closest known age. Without this, the retention sweep saw
+        # received_at=0 on every legacy row and deleted them all on the
+        # first pass. A legacy row whose job is genuinely older than the
+        # retention window is still pruned on the next sweep — that is
+        # normal retention semantics; only the false age of 0 is repaired.
+        has_review_jobs = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_jobs'"
+        ).fetchone()
+        if has_review_jobs:
+            conn.execute(
+                "UPDATE webhook_deliveries SET received_at = COALESCE("
+                "(SELECT j.created_at FROM review_jobs j "
+                "WHERE j.job_id = webhook_deliveries.job_id), ?) "
+                "WHERE received_at = 0",
+                (time.time(),),
+            )
+        else:
+            conn.execute(
+                "UPDATE webhook_deliveries SET received_at = ? "
+                "WHERE received_at = 0",
+                (time.time(),),
+            )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(spend_attempts)")}
+    if columns and "state" not in columns:
+        conn.execute(
+            "ALTER TABLE spend_attempts "
+            "ADD COLUMN state TEXT NOT NULL DEFAULT 'reserved'"
+        )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(spend_attempts)")}
+    if columns and {"state", "reserved_usd", "actual_usd"} <= columns:
+        # A pre-state ledger recorded settlement only via actual_usd; rows
+        # with an actual cost were already settled charges (an overrun is
+        # a breach), and leaving them 'reserved' hid them from charged
+        # totals and left jobs permanently blocked. Repair reserved rows
+        # with an actual_usd whether the column was just added or an
+        # earlier buggy #1636 rescue already created it with the default.
+        rows = conn.execute(
+            "SELECT rowid, reserved_usd, actual_usd FROM spend_attempts "
+            "WHERE state = 'reserved' AND actual_usd IS NOT NULL"
+        ).fetchall()
+        for rowid, reserved_usd, actual_usd in rows:
+            state = "settled"
+            try:
+                if _finite_money_text(actual_usd) > _finite_money_text(reserved_usd):
+                    state = "breach"
+            except (SpendError, InvalidOperation, ValueError):
+                # Corrupt stored money raises SpendError (InvalidOperation
+                # is wrapped there; ValueError covers non-str shapes).
+                # Keep the catch narrow so a real bug in the comparison
+                # is not hidden during the startup migration.
+                pass
+            conn.execute(
+                "UPDATE spend_attempts SET state = ? WHERE rowid = ?",
+                (state, rowid),
+            )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(pascal_commands)")}
+    if columns and "processed_at" not in columns:
+        conn.execute("ALTER TABLE pascal_commands ADD COLUMN processed_at REAL")
 
 
 def _dedupe_review_result_markers(conn: sqlite3.Connection) -> None:
