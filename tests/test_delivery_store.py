@@ -3961,3 +3961,45 @@ def test_recent_jobs_survives_blob_or_bad_utf8_result_json(tmp_path, expr):
     assert len(rows) == 1
     assert rows[0]["comments"] == []
     json.dumps(rows, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    "raw_line, expected",
+    [
+        (10**400, None),
+        (2**53, None),
+        (2**53 - 1, 2**53 - 1),
+        (-1, None),
+        (True, None),
+        ("5", None),
+        (None, None),
+    ],
+)
+def test_recent_jobs_projects_comment_line_to_safe_int(tmp_path, raw_line, expected):
+    """Regression #1645: huge stored comment line values overflow JS
+    JSON.parse to Infinity and render as 'src/x.py:Infinity'. Project
+    comments to path/line/body with line in [0, 2**53-1] or None."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.save_review_result(
+        job.job_id,
+        "marker-1",
+        {
+            "comments": [
+                {
+                    "path": "src/x.py",
+                    "line": raw_line,
+                    "body": "finding",
+                    "extra_field": "drop-me",
+                }
+            ]
+        },
+    )
+
+    rows = store.recent_jobs(limit=1)
+    comment = rows[0]["comments"][0]
+    assert set(comment) == {"path", "line", "body"}
+    assert comment["path"] == "src/x.py"
+    assert comment["body"] == "finding"
+    assert comment["line"] == expected
+    json.dumps(rows, allow_nan=False)

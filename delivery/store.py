@@ -84,6 +84,27 @@ def _json_number(value):
     return value if _is_finite(value) else None
 
 
+def _history_comment(comment: dict) -> dict:
+    """Project a stored comment to the fields the dashboard uses (#1645).
+
+    ``line`` must stay a JS-safe integer: a huge stored int serializes
+    fine in Python but overflows JSON.parse to Infinity in the browser.
+    Out-of-range / non-int values become None (rendered as '?').
+    """
+    line = comment.get("line")
+    if (
+        isinstance(line, bool)
+        or not isinstance(line, int)
+        or not 0 <= line <= 2**53 - 1
+    ):
+        line = None
+    return {
+        "path": comment.get("path"),
+        "line": line,
+        "body": comment.get("body"),
+    }
+
+
 def _coerce_text(value):
     """Decode BLOB text values losslessly for JSON serialization (#1643)."""
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -3633,9 +3654,10 @@ class DeliveryStore:
                 if isinstance(raw, list):
                     parsed = [c for c in raw if isinstance(c, dict)]
                     total = len(parsed)
-                    comments = (
+                    selected = (
                         parsed if comments_limit is None else parsed[:comments_limit]
                     )
+                    comments = [_history_comment(c) for c in selected]
                     comments_count = total
             jobs.append(
                 {
