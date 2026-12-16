@@ -807,6 +807,19 @@ def test_rules_fetch_failures_warn_1674(caplog):
         assert "fetch failed" not in caplog.text
 
 
+def test_parse_rule_file_block_list_skips_blank_and_comment_lines():
+    """Regression #228: blank/comment lines inside a paths: block list
+    must not terminate it (empty paths would scope the rule repo-wide)."""
+    rule = parse_rule_file(
+        "r.md",
+        "---\npaths:\n\n  - a.py\n  - b.py\n  # pick files\n  - c.py\n"
+        "severity: major\n---\nBody\n",
+    )
+    assert rule.paths == ("a.py", "b.py", "c.py")
+    assert rule.severity == "major"
+    assert rule.text == "Body"
+
+
 def test_parse_rule_file_ignores_leading_bom():
     """Regression #229: a UTF-8 BOM before the opening --- must not
     defeat frontmatter detection (paths/severity lost, raw fm as body)."""
