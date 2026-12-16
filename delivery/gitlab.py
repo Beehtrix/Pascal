@@ -134,6 +134,26 @@ class GitLabClient:
             raise ValueError("GitLab returned an invalid merge request record")
         return result
 
+    def _get_mr_changes(self, repo: str, number: int) -> list:
+        """Fetch the MR's file changes for rename lookups (#214).
+
+        The single-MR endpoint does not include a ``changes`` list; the
+        ``/changes`` sub-resource does. Missing/non-list payloads yield an
+        empty list so positions fall back to ``old_path == new_path``.
+        """
+        self._validate_number(number)
+        try:
+            result = self._api_json(
+                "GET",
+                f"/projects/{self._project_path(repo)}/merge_requests/{number}/changes",
+            )
+        except Exception:  # noqa: BLE001 — auxiliary lookup: fall back to new_path
+            return []
+        if not isinstance(result, dict):
+            return []
+        changes = result.get("changes")
+        return changes if isinstance(changes, list) else []
+
     # ── DeliveryClient protocol ────────────────────────────────────────
 
     @staticmethod
@@ -470,7 +490,24 @@ class GitLabClient:
         # anything, so a malformed payload fails clean with no partials.
         positions: list[dict] = []
         if comments:
-            diff_refs = self._get_mr(repo, number).get("diff_refs")
+            # Fetch changes before the single-MR record so the diff_refs
+            # validation below runs against a fresh read; a mid-fetch
+            # advancement then fails the head_sha check cleanly (#214).
+            changes = self._get_mr_changes(repo, number)
+            mr = self._get_mr(repo, number)
+            diff_refs = mr.get("diff_refs")
+            old_paths: dict[str, str] = {}
+            for change in changes:
+                if not isinstance(change, dict):
+                    continue
+                old_p = change.get("old_path")
+                new_p = change.get("new_path")
+                if (
+                    isinstance(old_p, str) and old_p
+                    and isinstance(new_p, str) and new_p
+                    and old_p != new_p
+                ):
+                    old_paths[new_p] = old_p
             # The refs must describe the reviewed commit (#351): if the
             # MR advanced between the worker head-check and this fetch,
             # base/start would come from the new version while head_sha
@@ -519,7 +556,7 @@ class GitLabClient:
                     "base_sha": base_sha,
                     "head_sha": commit_id,
                     "start_sha": start_sha,
-                    "old_path": path,
+                    "old_path": old_paths.get(path, path),
                     "new_path": path,
                 }
                 # Deleted-line (LEFT) anchors reference the old version.
