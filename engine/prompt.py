@@ -1895,8 +1895,19 @@ def build_messages_expert(
     contracts: list | None = None,
 ) -> list[dict]:
     """Build messages for a category-specific expert reviewer."""
-    if expert_category not in EXPERT_SYSTEMS:
-        raise ValueError(f"Unknown expert category: {expert_category}")
+    if not isinstance(expert_category, str):
+        # Don't hash unhashable categories or repr() a huge int (#1968).
+        label = f"<{type(expert_category).__name__}>"
+    elif expert_category not in EXPERT_SYSTEMS:
+        label = (
+            expert_category
+            if len(expert_category) <= 80
+            else expert_category[:77] + "..."
+        )
+    else:
+        label = None
+    if label is not None:
+        raise ValueError(f"Unknown expert category: {label}")
     return _build_messages_with_system(
         EXPERT_SYSTEMS[expert_category],
         title,
