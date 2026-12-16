@@ -371,6 +371,12 @@ def parse_rule_file(source: str, text: str) -> Rule:
                     if item:
                         collected.append(item)
                     continue
+                # Blank lines and YAML comments are legal inside a block
+                # sequence and must not terminate the paths list (#228).
+                if current_key == "paths" and (
+                    not stripped or stripped.startswith("#")
+                ):
+                    continue
                 current_key = None
                 if ":" not in line:
                     continue
