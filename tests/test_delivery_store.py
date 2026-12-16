@@ -3737,3 +3737,46 @@ def test_nonunique_pascal_commands_source_index_is_recreated_unique(tmp_path):
         assert unique
     finally:
         conn.close()
+
+
+def test_nonunique_source_index_with_duplicate_rows_converges(tmp_path):
+    """Regression #1639 coexistence: a legacy non-unique source index
+    plus duplicate sourced rows must still converge (init dedupes before
+    _execute_schema and recreates the unique index) rather than raising
+    IntegrityError."""
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pascal_commands ("
+            "command_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+            "number INTEGER NOT NULL CHECK (number > 0), "
+            "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+            "command TEXT NOT NULL CHECK (command IN ('review', 'explain')), "
+            "argument TEXT, actor TEXT, source_comment_id INTEGER, "
+            "source_kind TEXT, created_at REAL NOT NULL, "
+            "processed_at REAL, claimed_at REAL, claim_token TEXT)"
+        )
+        conn.execute(
+            "CREATE INDEX idx_pascal_commands_source "
+            "ON pascal_commands(repo, source_kind, source_comment_id) "
+            "WHERE source_comment_id IS NOT NULL AND source_kind IS NOT NULL"
+        )
+        conn.executemany(
+            "INSERT INTO pascal_commands (command_id, repo, number, "
+            "installation_id, command, source_comment_id, source_kind, "
+            "created_at) VALUES (?, 'owner/repo', 17, 3, 'review', 555, "
+            "'issue_comment', ?)",
+            [("earliest", 1.0), ("later", 2.0)],
+        )
+        conn.commit()
+
+    store = DeliveryStore(path)
+    assert [p["command_id"] for p in store.pending_commands()] == ["earliest"]
+    assert store.record_command(
+        repo="owner/repo",
+        number=18,
+        installation_id=3,
+        command="review",
+        source_comment_id=556,
+        source_kind="issue_comment",
+    )

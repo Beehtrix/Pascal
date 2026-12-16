@@ -680,6 +680,7 @@ class DeliveryStore:
                         has_source_unique = True
                         break
                 if not has_source_unique:
+                    _dedupe_pascal_command_sources(conn)
                     conn.execute("DROP INDEX IF EXISTS idx_pascal_commands_source")
                     conn.execute(
                         "CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source "
