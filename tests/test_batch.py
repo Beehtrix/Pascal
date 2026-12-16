@@ -925,6 +925,26 @@ def test_extract_huge_int_error_raises_batch_request_error():
         batch._extract({"results": [{"custom_id": KEY, "error": "boom"}]}, "b-1", KEY)
 
 
+def test_extract_huge_or_deep_ids_raise_batch_error():
+    """#1952: formatting huge-int/deep-container batch_id/custom_id must
+    not escape the BatchError family with raw digit-limit ValueError or
+    RecursionError."""
+    import sys
+
+    huge = 10 ** (sys.get_int_max_str_digits() + 1)
+    deep = ["x"]
+    for _ in range(3000):
+        deep = [deep]
+    body = {"results": [{"custom_id": KEY, "error": "boom"}]}
+    for bad in (huge, deep):
+        with pytest.raises(batch.BatchRequestError, match="request failed"):
+            batch._extract(body, bad, KEY)
+        with pytest.raises(batch.BatchError, match="has no result"):
+            batch._extract({}, "b-1", bad)
+        with pytest.raises(batch.BatchError, match="has no result"):
+            batch._extract({}, bad, bad)
+
+
 def test_extract_refuses_a_malformed_response_object():
     body = {"results": [{"custom_id": KEY, "response": "x"}]}
     with pytest.raises(batch.BatchRequestError, match="malformed response body"):
