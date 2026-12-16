@@ -305,7 +305,10 @@ def _handle_comment_event(
     Bot-authored comments are ignored so Pascal can never command
     itself, and non-PR issue comments are ignored.
     """
-    if payload.get("action") != "created":
+    # #1900: a command added or fixed by editing a comment is a normal way
+    # to invoke it; record_command dedupes on the source comment id so a
+    # second edit of the same comment cannot queue it twice.
+    if payload.get("action") not in ("created", "edited"):
         return _response(202, "ignored")
     comment = payload.get("comment")
     if not isinstance(comment, dict):
