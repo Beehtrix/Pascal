@@ -278,7 +278,7 @@ class GitLabClient:
                 if not mark_omitted:
                     raise ValueError(
                         "GitLab diff incomplete for "
-                        f"{diff.get('new_path') or diff.get('old_path')!r} "
+                        f"{filename!r} "
                         "(too_large/collapsed): refusing empty patch"
                     )
                 record["patch_omitted"] = True
