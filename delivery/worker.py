@@ -284,7 +284,11 @@ _TITLE_LINE_RE = re.compile(r"^\*\*\[[^\]]*\]\s*(.*?)\*\*\s*$")
 def _parsed_title(comment: dict) -> str:
     """Finding title parsed from the posted body's first line."""
     body = comment.get("body") if isinstance(comment.get("body"), str) else ""
-    first_line = body.splitlines()[0] if body else ""
+    # Split on LF only: splitlines() breaks on \x0c/\x0b/\u2028 etc. and
+    # truncates titles carrying them (#1901).
+    first_line = body.split("\n", 1)[0] if body else ""
+    if first_line.endswith("\r"):
+        first_line = first_line[:-1]
     match = _TITLE_LINE_RE.match(first_line)
     return match.group(1).strip() if match else first_line.strip()
 
@@ -420,7 +424,9 @@ def _changed_symbols(files: list[dict], *, cap: int = 10) -> list[str]:
         patch = f.get("patch") if isinstance(f, dict) else None
         if not isinstance(patch, str):
             continue
-        for line in patch.splitlines():
+        for line in patch.split("\n"):
+            if line.endswith("\r"):
+                line = line[:-1]
             match = _DEF_LINE_RE.match(line)
             if not match:
                 continue
