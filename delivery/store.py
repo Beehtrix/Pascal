@@ -423,13 +423,17 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
             "ALTER TABLE webhook_deliveries "
             "ADD COLUMN received_at REAL NOT NULL DEFAULT 0"
         )
-        # The job was enqueued when this delivery arrived, so its
-        # created_at is the closest known age. Without this, the
-        # retention sweep saw received_at=0 on every legacy row and
-        # deleted them all on the first pass. A legacy row whose job is
-        # genuinely older than the retention window is still pruned on
-        # the next sweep — that is normal retention semantics; only the
-        # false age of 0 is repaired.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(webhook_deliveries)")}
+    if columns and "received_at" in columns:
+        # Repair rows stuck at the blanket ALTER default 0: a DB opened by
+        # the buggy #1636 rescue already has the column, so the repair
+        # cannot be gated on the column being newly added. The job was
+        # enqueued when this delivery arrived, so its created_at is the
+        # closest known age. Without this, the retention sweep saw
+        # received_at=0 on every legacy row and deleted them all on the
+        # first pass. A legacy row whose job is genuinely older than the
+        # retention window is still pruned on the next sweep — that is
+        # normal retention semantics; only the false age of 0 is repaired.
         has_review_jobs = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'review_jobs'"
         ).fetchone()
@@ -437,12 +441,14 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "UPDATE webhook_deliveries SET received_at = COALESCE("
                 "(SELECT j.created_at FROM review_jobs j "
-                "WHERE j.job_id = webhook_deliveries.job_id), ?)",
+                "WHERE j.job_id = webhook_deliveries.job_id), ?) "
+                "WHERE received_at = 0",
                 (time.time(),),
             )
         else:
             conn.execute(
-                "UPDATE webhook_deliveries SET received_at = ?",
+                "UPDATE webhook_deliveries SET received_at = ? "
+                "WHERE received_at = 0",
                 (time.time(),),
             )
     columns = {row[1] for row in conn.execute("PRAGMA table_info(spend_attempts)")}
@@ -451,20 +457,24 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
             "ALTER TABLE spend_attempts "
             "ADD COLUMN state TEXT NOT NULL DEFAULT 'reserved'"
         )
-        # A pre-state ledger recorded settlement only via actual_usd.
-        # Rows with an actual cost were already settled charges (an
-        # overrun is a breach); leaving them 'reserved' hid them from
-        # charged totals and left jobs permanently blocked.
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(spend_attempts)")}
+    if columns and {"state", "reserved_usd", "actual_usd"} <= columns:
+        # A pre-state ledger recorded settlement only via actual_usd; rows
+        # with an actual cost were already settled charges (an overrun is
+        # a breach), and leaving them 'reserved' hid them from charged
+        # totals and left jobs permanently blocked. Repair reserved rows
+        # with an actual_usd whether the column was just added or an
+        # earlier buggy #1636 rescue already created it with the default.
         rows = conn.execute(
             "SELECT rowid, reserved_usd, actual_usd FROM spend_attempts "
-            "WHERE actual_usd IS NOT NULL"
+            "WHERE state = 'reserved' AND actual_usd IS NOT NULL"
         ).fetchall()
         for rowid, reserved_usd, actual_usd in rows:
             state = "settled"
             try:
                 if _finite_money_text(actual_usd) > _finite_money_text(reserved_usd):
                     state = "breach"
-            except SpendError:
+            except Exception:  # noqa: BLE001 — corrupt stored money must not wedge startup
                 # Corrupt stored money is a separate reader concern;
                 # settlement state is still known from actual_usd.
                 pass

@@ -3670,6 +3670,86 @@ def test_legacy_webhook_delivery_received_at_backfilled_from_job(tmp_path):
     assert remaining == ["d1"]
 
 
+def test_already_rescued_legacy_rows_are_repaired_on_reopen(tmp_path):
+    """Regression #1976 review: a DB already opened by the buggy #1636
+    rescue has the columns present but wrong values — spend_attempts.state
+    'reserved' on settled rows and webhook_deliveries.received_at 0.
+    Reopening must repair those rows even though no ALTER is needed, and
+    corrupt stored money must not wedge startup."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    job_created = conn.execute(
+        "SELECT created_at FROM review_jobs WHERE job_id = ?", (job.job_id,)
+    ).fetchone()[0]
+    conn.execute(
+        "UPDATE webhook_deliveries SET received_at = 0 WHERE job_id = ?",
+        (job.job_id,),
+    )
+    conn.executemany(
+        "INSERT INTO spend_attempts (job_id, attempt_id, reserved_usd, "
+        "actual_usd, state, details_json, created_at, settled_at) "
+        "VALUES (?, ?, ?, ?, 'reserved', '{}', ?, ?)",
+        [
+            (job.job_id, "att-settled", "0.10", "0.07", 1.0, 2.0),
+            (job.job_id, "att-breach", "9.00", "10.00", 3.0, 4.0),
+            (job.job_id, "att-open", "0.10", None, 5.0, None),
+            (job.job_id, "att-corrupt", "0.10", "not-money", 7.0, 8.0),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        states = dict(
+            conn.execute(
+                "SELECT attempt_id, state FROM spend_attempts WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchall()
+        )
+        received = conn.execute(
+            "SELECT received_at FROM webhook_deliveries WHERE job_id = ?",
+            (job.job_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert states == {
+        "att-settled": "settled",
+        "att-breach": "breach",
+        "att-open": "reserved",
+        "att-corrupt": "settled",
+    }
+    assert received == job_created
+    # Reopening after repair is a stable no-op.
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        assert (
+            dict(
+                conn.execute(
+                    "SELECT attempt_id, state FROM spend_attempts "
+                    "WHERE job_id = ?",
+                    (job.job_id,),
+                ).fetchall()
+            )
+            == states
+        )
+        assert (
+            conn.execute(
+                "SELECT received_at FROM webhook_deliveries WHERE job_id = ?",
+                (job.job_id,),
+            ).fetchone()[0]
+            == job_created
+        )
+    finally:
+        conn.close()
+
+
 def test_legacy_narrow_review_results_check_converges(tmp_path):
     """Regression #1637: a legacy review_results CHECK lacking
     'posting'/'blocked' wedged begin_review_post (and claim_next's
