@@ -391,6 +391,18 @@ class GitHubApp:
             accept="application/vnd.github.diff",
         )
 
+    def _fetch_compare_diff(
+        self, repo: str, prev_head_sha: str, head_sha: str, installation_id: int
+    ) -> str:
+        """The compare diff via the diff media type (#1874), the #1840
+        fallback twin for compare_pull_files."""
+        return self._api_text(
+            "GET",
+            f"{self._repo_path(repo)}/compare/{prev_head_sha}...{head_sha}",
+            installation_id,
+            accept="application/vnd.github.diff",
+        )
+
     @staticmethod
     def _diff_target_path(target: str, prefix: str) -> str:
         """Path from a '+++ b/<path>' / '--- a/<path>' diff header.
@@ -601,6 +613,7 @@ class GitHubApp:
             if not isinstance(f, dict):
                 raise ValueError("GitHub returned an invalid compare record")
             patch = f.get("patch")
+            projected = self._project_file(f, patch)
             if not isinstance(patch, str) or not patch.strip():
                 # #1331 (the #968 twin — list_pull_files failed closed,
                 # compare didn't; #1382: an empty/whitespace patch on a
@@ -610,8 +623,8 @@ class GitHubApp:
                 # diff-size limit on real text changes, and mapping
                 # those to "" makes the prompt skip the file (a
                 # false-clean follow-up scope that can annotate
-                # findings as addressed). Refuse when the counted
-                # additions/deletions say a real change has no patch;
+                # findings as addressed). Mark the counted row and let
+                # the diff-media fallback below fill it (#1874);
                 # legitimately patchless zero-count entries map to "".
                 def _count(key, _f=f):
                     v = _f.get(key)
@@ -622,12 +635,33 @@ class GitHubApp:
                     )
 
                 if _count("additions") + _count("deletions") > 0:
-                    raise ValueError(
-                        "GitHub omitted patch for a changed text file "
-                        f"({f.get('filename')!r}): additions/deletions > 0 "
-                        "with no patch — refusing to review an incomplete compare"
+                    projected["patch_omitted"] = True
+            files.append(projected)
+        # #1874: mirror list_pull_files' #1840 recovery — a withheld
+        # counted patch is filled from one bounded compare diff fetch.
+        # On any failure or a row still missing its patch, raise as
+        # before (fail-closed; the worker degrades to no follow-up
+        # scope rather than reviewing an incomplete diff).
+        if any(f.get("patch_omitted") for f in files):
+            try:
+                patches = self._split_diff_patches(
+                    self._fetch_compare_diff(
+                        repo, prev_head_sha, head_sha, installation_id
                     )
-            files.append(self._project_file(f, patch))
+                )
+            except Exception:  # noqa: BLE001 — fallback only; raise below
+                patches = {}
+            for f in files:
+                if f.get("patch_omitted") and f["filename"] in patches:
+                    f["patch"] = patches[f["filename"]]
+                    del f["patch_omitted"]
+        for f in files:
+            if f.get("patch_omitted"):
+                raise ValueError(
+                    "GitHub omitted patch for a changed text file "
+                    f"({f['filename']!r}): additions/deletions > 0 "
+                    "with no patch — refusing to review an incomplete compare"
+                )
         return files
 
     def get_file_contents(
