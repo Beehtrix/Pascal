@@ -5325,6 +5325,39 @@ def test_reconcile_enqueues_missed_open_pr_head(tmp_path, monkeypatch):
     assert claim is not None and claim.number == 99 and claim.head_sha == "c" * 40
 
 
+def test_reconcile_enqueues_long_repo_name_with_bounded_delivery_id(tmp_path):
+    """Regression #1786: a repo name over ~70 chars made the synthetic
+    reconcile delivery id exceed the store's 128-char cap, so the sweep
+    silently skipped it forever. Digest the identity instead."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    repo = "a" * 39 + "/" + "b" * 40  # 80 chars, valid GitHub owner/repo
+    store.enqueue_review(
+        delivery_id="seed-long",
+        payload_sha256="b" * 64,
+        repo=repo,
+        number=1,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    github = ReconcilingGitHub([_open_pull(1234, "c" * 40)])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)
+    assert github.list_calls == [(repo, 3)]
+    assert store.claim_next(worker_id="a", now=t0) is not None
+    claim = store.claim_next(worker_id="b", now=t0)
+    assert claim is not None and claim.number == 1234
+    assert claim.repo == repo and claim.head_sha == "c" * 40
+    assert store.claim_next(worker_id="c", now=t0) is None
+
+
 def test_reconcile_is_idempotent_and_skips_draft_closed_and_junk(tmp_path):
     """Re-scanning an already-queued head is a no-op (enqueue dedupe);
     draft/closed/malformed records are skipped, never enqueued."""

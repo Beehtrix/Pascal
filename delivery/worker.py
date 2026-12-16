@@ -772,7 +772,13 @@ class DeliveryWorker:
             or not _SHA_RE.fullmatch(head["sha"])
         ):
             return False
-        delivery_id = f"reconcile:{repo}#{number}:{head['sha']}:{PROMPT_VERSION}"
+        # Digest the identity so long repo names cannot exceed the
+        # store's 128-char delivery-id cap (#1786); deterministic per head
+        # so rescans still dedupe at the delivery row.
+        seed = f"{repo}#{number}:{head['sha']}:{PROMPT_VERSION}"
+        delivery_id = (
+            f"reconcile:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
+        )
         try:
             result = self.store.enqueue_review(
                 delivery_id=delivery_id,
