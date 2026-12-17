@@ -869,8 +869,8 @@ def test_worker_loop_polls_until_interrupted_and_one_shot_runs_once(monkeypatch)
     calls = []
 
     class FakeWorker:
-        def run_once(self):
-            calls.append(1)
+        def run_once(self, *, once=False):
+            calls.append(once)
             if len(calls) == 3:
                 raise KeyboardInterrupt
             return None
@@ -879,8 +879,10 @@ def test_worker_loop_polls_until_interrupted_and_one_shot_runs_once(monkeypatch)
     monkeypatch.setattr("delivery.worker.time.sleep", sleeps.append)
     worker = FakeWorker()
 
+    # #1822: one-shot ticks are flagged so run_once can skip the
+    # per-process reconciliation sweep; continuous ticks are not.
     run_worker_loop(worker, once=True)
-    assert len(calls) == 1
+    assert calls == [True]
     with pytest.raises(KeyboardInterrupt):
         run_worker_loop(worker, poll_seconds=0.25)
     assert len(calls) == 3
@@ -896,7 +898,7 @@ def test_worker_loop_rejects_implausible_poll_seconds(bad_poll):
     startup (ValueError), not crash-loop the container."""
 
     class FakeWorker:
-        def run_once(self):
+        def run_once(self, *, once=False):
             raise AssertionError("must not poll with a bad interval")
 
     with pytest.raises(ValueError, match="poll_seconds"):
@@ -908,15 +910,15 @@ def test_worker_loop_accepts_poll_seconds_at_bounds(monkeypatch):
     calls = []
 
     class FakeWorker:
-        def run_once(self):
-            calls.append(1)
+        def run_once(self, *, once=False):
+            calls.append(once)
             raise KeyboardInterrupt
 
     sleeps = []
     monkeypatch.setattr("delivery.worker.time.sleep", sleeps.append)
     with pytest.raises(KeyboardInterrupt):
         run_worker_loop(FakeWorker(), poll_seconds=3600)
-    assert calls == [1]
+    assert calls == [False]
 
 
 def test_worker_fetches_repo_context_when_flag_enabled(tmp_path, monkeypatch):
@@ -5735,6 +5737,54 @@ def test_reconcile_enqueues_missed_open_pr_head(tmp_path, monkeypatch):
     # The seeded job claimed first; the reconciled head is next in queue.
     claim = store.claim_next(worker_id="next", now=t0)
     assert claim is not None and claim.number == 99 and claim.head_sha == "c" * 40
+
+
+def test_once_tick_skips_reconcile_sweep(tmp_path, monkeypatch):
+    """Regression #1822: `worker --once` is documented as "process one
+    job and exit", but its per-process reconciliation throttle starts
+    unset, so every short-lived --once invocation listed open PRs for
+    up to 20 known repos and enqueued up to 100 jobs before its claim.
+    One-shot ticks must skip the sweep; continuous ticks still run it."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub([_open_pull(99, "c" * 40)])
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    # fresh worker: its in-memory throttle is unset, exactly the state
+    # every short-lived --once process starts in.
+    once_worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    run_worker_loop(once_worker, once=True)
+    assert github.list_calls == []
+
+    # A continuous tick still sweeps and enqueues the missed head: seed
+    # one queued job so the tick claims that one and leaves PR 99 queued.
+    store.enqueue_review(
+        delivery_id="delivery-2",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    github = ReconcilingGitHub([_open_pull(99, "c" * 40)], head_sha="b" * 40)
+    cont_worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    cont_worker.run_once(worker_id="cont", now=t0 + 1000.0)
+    assert github.list_calls == [("owner/repo", 3)]
+    claim = store.claim_next(worker_id="next", now=t0 + 1000.0)
+    assert claim is not None and claim.number == 99
 
 
 def test_reconcile_enqueues_long_repo_name_with_bounded_delivery_id(tmp_path):
