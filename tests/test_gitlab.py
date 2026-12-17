@@ -160,6 +160,16 @@ def test_get_pull_request_maps_merge_request():
     assert "group%2Fsub%2Fproj" in client._opener.requests[0].full_url
 
 
+@pytest.mark.parametrize("number", [0, -1, True, False, "7"])
+def test_get_pull_request_rejects_non_positive_or_non_int_number(number):
+    """#1601: mirror the GitHub twin's _validate_pr_number test — an invalid
+    MR number must raise before any HTTP request is made."""
+    client = _client([("/merge_requests/", MR)])
+    with pytest.raises(ValueError, match="positive integer"):
+        client.get_pull_request("group/proj", number, 99)
+    assert client._opener.requests == []
+
+
 def test_list_pull_files_maps_diffs():
     client = _client(
         [
