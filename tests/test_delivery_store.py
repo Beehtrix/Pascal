@@ -4018,6 +4018,59 @@ def test_legacy_duplicate_marker_prefers_already_posted_row_over_newer_in_flight
     assert newer["reason"] == "duplicate legacy review marker"
 
 
+def test_legacy_duplicate_blob_review_markers_converge_on_init(tmp_path):
+    """Regression #2125: a legacy ledger holding two rows with the same
+    BLOB marker reached _dedupe_review_result_markers with bytes and
+    raised TypeError on bytes + str, wedging DeliveryStore init. Init
+    must repair BLOB duplicates into distinct TEXT markers, block the
+    in-flight duplicate, and restore the unique marker index."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job1 = _enqueue(store, delivery_id="d1", digest="a" * 64, head_sha="a" * 40)
+    job2 = _enqueue(store, delivery_id="d2", digest="b" * 64, head_sha="b" * 40)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.executescript(
+        "CREATE TABLE review_results_legacy ("
+        "job_id TEXT PRIMARY KEY, marker TEXT NOT NULL, "
+        "result_json TEXT NOT NULL, state TEXT NOT NULL, "
+        "review_id INTEGER, reason TEXT, "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL);"
+        "DROP TABLE review_results;"
+        "ALTER TABLE review_results_legacy RENAME TO review_results;"
+    )
+    conn.executemany(
+        "INSERT INTO review_results (job_id, marker, result_json, state, "
+        "created_at, updated_at) VALUES (?, ?, '{}', ?, ?, ?)",
+        [
+            (job1.job_id, b"same-bytes", "posted", 1.0, 2.0),
+            (job2.job_id, b"same-bytes", "ready", 3.0, 4.0),
+        ],
+    )
+    conn.commit()
+    assert conn.execute(
+        "SELECT DISTINCT typeof(marker) FROM review_results"
+    ).fetchall() == [("blob",)]
+    conn.close()
+
+    store = DeliveryStore(path)
+    posted = store.get_review_result(job1.job_id)
+    newer = store.get_review_result(job2.job_id)
+    assert isinstance(newer["marker"], str)
+    assert newer["marker"] != posted["marker"]
+    assert newer["state"] == "blocked"
+    assert newer["reason"] == "duplicate legacy review marker"
+    # The unique marker index is restored: save_review_result on a fresh
+    # job succeeds and a duplicate TEXT marker is rejected.
+    job3 = _enqueue(store, delivery_id="d3", digest="c" * 64, head_sha="c" * 40)
+    assert store.save_review_result(job3.job_id, "fresh-marker", {"comments": []})
+    job4 = _enqueue(store, delivery_id="d4", digest="d" * 64, head_sha="d" * 40)
+    with pytest.raises(SpendSettlementConflict, match="already belongs"):
+        store.save_review_result(job4.job_id, "fresh-marker", {"comments": []})
+    # Reopening after convergence is a stable no-op.
+    DeliveryStore(path)
+
+
 @pytest.mark.parametrize(
     "table, missing_column, create_sql, index_name",
     [

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import json
@@ -529,6 +530,21 @@ def _rescue_indexed_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE pascal_commands ADD COLUMN processed_at REAL")
 
 
+def _marker_text(marker) -> str:
+    """Render any stored review_results.marker as comparison text (#2125).
+
+    SQLite TEXT affinity does not convert a bytes binding, so a legacy
+    or imported ledger can hold BLOB markers. Comparing and slicing
+    those as str raised TypeError on bytes + str inside init.
+    """
+    if isinstance(marker, str):
+        return marker
+    if isinstance(marker, (bytes, bytearray, memoryview)):
+        digest = hashlib.sha256(bytes(marker)).hexdigest()[:16]
+        return f"blob:{digest}"
+    return f"legacy:{type(marker).__name__}"
+
+
 def _dedupe_review_result_markers(conn: sqlite3.Connection) -> None:
     """Give legacy duplicate review_results markers unique values (#1977).
 
@@ -540,7 +556,9 @@ def _dedupe_review_result_markers(conn: sqlite3.Connection) -> None:
     rowid tie-break). Rewrite other duplicates to a deterministic
     unique marker derived from the original and their job_id; block
     remaining in-flight (ready/posting) duplicates so they cannot
-    double-post.
+    double-post. BLOB markers (#2125) are rendered as text before
+    building the replacement so the repair never concatenates bytes
+    with str.
     """
     rows = conn.execute(
         "SELECT job_id, marker, state FROM review_results "
@@ -551,14 +569,18 @@ def _dedupe_review_result_markers(conn: sqlite3.Connection) -> None:
     ).fetchall()
     if not rows:
         return
-    taken = {row[0] for row in conn.execute("SELECT marker FROM review_results")}
+    taken = {
+        _marker_text(row[0])
+        for row in conn.execute("SELECT marker FROM review_results")
+    }
     kept = set()
     for job_id, marker, state in rows:
-        if marker not in kept:
-            kept.add(marker)
+        key = _marker_text(marker)
+        if key not in kept:
+            kept.add(key)
             continue
         suffix = f"#legacy-duplicate:{job_id}"
-        base = marker[: max(0, 256 - len(suffix))]
+        base = key[: max(0, 256 - len(suffix))]
         candidate = base + suffix
         counter = 1
         while candidate in taken:
