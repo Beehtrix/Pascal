@@ -2177,12 +2177,11 @@ class DeliveryStore:
           then, so the #1904/#1953 supersede rules keep their reach).
 
         A ``not_sent`` row stays ``reserved`` when the process dies
-        between the provider's refusal and ``release_attempt``
-        (#2098/#2101 review): the release is best effort there, so the
-        money side must never treat "failed before dispatch" as
-        settled. The worker uses this to tell "nothing to settle, worth
-        a fresh incarnation" (``released_attempts`` > 0, nothing
-        blocked) from "a reservation may still stand" (0).
+        between the provider's refusal and ``release_attempt``; the
+        worker uses this to tell "nothing to settle, worth a fresh
+        incarnation" (``released_attempts`` > 0, nothing blocked) from
+        "a reservation may still stand" (0), and ramps a takeover by one
+        interval rather than settling money it cannot vouch for.
         """
         self._validate_command(repo, number)
         if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
@@ -2217,77 +2216,6 @@ class DeliveryStore:
                 for _job_id, state, results in jobs
             ),
         }
-
-    def settle_released_reservations(
-        self, repo: str, number: int, head_sha: str, *, reason: str
-    ) -> int:
-        """Settle a superseded head's aged provably-not-sent leftovers.
-
-        A refusal the provider proved was not sent leaves the attempt
-        ``reserved`` when the process dies before ``release_attempt``
-        (#2098/#2101 review). Nothing can bill it, so once the leash has
-        run and the worker re-queued the head itself, the row is settled
-        at zero instead of waiting for a webhook redelivery to price it
-        as an orphan at its full reserved bound (#1838). Only rows older
-        than RESURRECTION_ORPHAN_MIN_AGE_S are touched, so a live send
-        is never settled underneath its worker. Returns the count.
-        """
-        self._ensure_writable()
-        self._validate_command(repo, number)
-        if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
-            raise ValueError("head_sha must be a 40- or 64-character hex SHA")
-        if not isinstance(reason, str) or not reason.strip():
-            raise ValueError("settlement reason is required")
-        now = time.time()
-        with closing(self._connect()) as conn:
-            job_ids = [
-                row[0]
-                for row in conn.execute(
-                    "SELECT job_id FROM review_jobs "
-                    "WHERE repo = ? AND number = ? AND head_sha = ?",
-                    (repo, number, head_sha),
-                )
-            ]
-            settled = 0
-            for job_id in job_ids:
-                rows = conn.execute(
-                    "SELECT attempt_id, details_json, created_at "
-                    "FROM spend_attempts WHERE job_id = ? AND state = 'reserved'",
-                    (job_id,),
-                ).fetchall()
-                for attempt_id, details_json, created_at in rows:
-                    details = _loads_spend_details(details_json)
-                    proof = details.get("not_sent_proof") is not None
-                    if not proof:
-                        # A refusal inside a try that failed to release
-                        # journals no proof: only a row with no response
-                        # identity at all can be proved to have never
-                        # been billed.
-                        proof = not details.get(
-                            "generation_id"
-                        ) and not isinstance(details.get("response_content"), str)
-                    if not proof:
-                        continue
-                    # A provably-nothing row needs no ageing: nothing can
-                    # bill it, and leaving it reserved keeps the head out
-                    # of the queue for the orphan bound (#2101). Only a
-                    # row that might still be billed waits for its bound.
-                    if (
-                        not proof
-                        and _is_finite(created_at)
-                        and now - created_at < RESURRECTION_ORPHAN_MIN_AGE_S
-                    ):
-                        continue
-                    settled += self._settle_reserved_at_zero(
-                        conn,
-                        job_id,
-                        attempt_id,
-                        details,
-                        now,
-                        reason=reason,
-                    )
-            conn.commit()
-        return settled
 
     def claim_next(
         self,
