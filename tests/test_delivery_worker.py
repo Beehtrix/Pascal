@@ -6218,7 +6218,45 @@ def test_reconcile_permanently_failing_repo_does_not_pin_window(tmp_path):
     # Only the carried failing repo occupies the retry slot; the other
     # 19 come from the next window, so tail repos are reached.
     assert len(set(retried) - first_window) == 19
-    assert worker._reconcile_cursor == 40
+    # #2114: the cursor advances only over the 19 ordered entries
+    # actually consumed, not the full 20-slot stride.
+    assert worker._reconcile_cursor == 39
+
+
+def test_reconcile_carried_failure_does_not_skip_tail_repos(tmp_path):
+    """Regression #2114: a persistently carried failing repo consumes a
+    window slot but must not consume a rotating position — over repeated
+    passes every known repo (including the tail) is still listed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i in range(40):
+        store.enqueue_review(
+            delivery_id=f"seed-{i}",
+            payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}",
+            number=1,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v15",
+            pass_mode="single",
+        )
+    known = store.known_repos()
+    failing = known[0][0]
+    github = _ListFakeGitHub({failing: RuntimeError("revoked")})
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t = time.time()
+    seen: set[str] = set()
+    for pass_no in range(10):
+        github.list_calls.clear()
+        worker._maybe_reconcile(t + pass_no * 60.0)
+        seen.update(r for r, _ in github.list_calls)
+    missing = {repo for repo, _ in known} - seen
+    assert missing == set()
 
 
 def test_reconcile_non_list_response_is_failed_pass(tmp_path):
@@ -6643,6 +6681,93 @@ def test_pending_follow_up_survives_a_tick_that_claims_a_job(tmp_path):
     # The tick claimed `other`, so the mark was never delivered; it must
     # still be queued for the next tick.
     assert worker._follow_up == (follow, "leash")
+
+
+def test_reconcile_cursor_always_advances_for_any_carried_layout(tmp_path):
+    """#2114 (Pascal review): the cursor formula (offset + last + 1) %
+    total can only fail to advance if last == total - 1, which requires
+    consuming every non-carried entry in the rotated ordering. A rotated
+    pass has total > 20 while the window holds at most 20 entries and
+    carried pairs consume at least one slot whenever they displace the
+    tail, so that can never happen; assert it across carried layouts."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i in range(21):
+        store.enqueue_review(
+            delivery_id=f"seed-{i}",
+            payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}",
+            number=1,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v15",
+            pass_mode="single",
+        )
+    known = store.known_repos()
+    for failing_index in range(len(known)):
+        failing = known[failing_index][0]
+        github = _ListFakeGitHub({failing: RuntimeError("revoked")})
+        worker = DeliveryWorker(
+            store,
+            cast(GitHubApp, github),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
+        )
+        worker._reconcile_pair_next_try = {
+            (failing, known[failing_index][1]): 0.0
+        }
+        start = worker._reconcile_cursor
+        worker._maybe_reconcile(time.time() + failing_index * 301.0)
+        # The cursor moved and the tail repos stay reachable.
+        assert worker._reconcile_cursor != start
+        assert len(github.list_calls) <= worker_module._RECONCILE_MAX_REPOS
+
+
+def test_reconcile_carried_pairs_never_fill_the_whole_window(tmp_path):
+    """#2114 (Pascal review): 20+ permanently failing carried pairs must not
+    fill every window slot, or the rotating ordering would never advance and
+    other repos would never be scanned. At least one ordered entry always
+    enters the window, so the cursor advances over it and the sweep reaches
+    repos beyond the carried prefix."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i in range(21):
+        store.enqueue_review(
+            delivery_id=f"seed-{i}",
+            payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}",
+            number=1,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v15",
+            pass_mode="single",
+        )
+    known = store.known_repos()
+    # Every repo in the carried set fails permanently; the 21st repo is
+    # healthy and must eventually be listed.
+    carried = known[:20]
+    healthy = known[20]
+    github = _ListFakeGitHub({repo: RuntimeError("revoked") for repo, _ in carried})
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    now = time.time()
+    worker._reconcile_retry = carried
+    worker._reconcile_pair_next_try = {pair: now + 10_000.0 for pair in carried}
+    worker._reconcile_cursor = 0
+    seen_healthy = False
+    for _ in range(25):
+        github.list_calls.clear()
+        worker._reconcile_cursor = (worker._reconcile_cursor) % len(known)
+        worker._maybe_reconcile(now + _ * 301.0)
+        assert len(github.list_calls) <= worker_module._RECONCILE_MAX_REPOS
+        if healthy in github.list_calls:
+            seen_healthy = True
+            break
+    assert seen_healthy
 
 
 def test_reconcile_survives_has_other_prompt_version_jobs_failure(

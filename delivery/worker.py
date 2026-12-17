@@ -1003,12 +1003,40 @@ class DeliveryWorker:
         # permanently sick repo cannot pin the window and starve the
         # tail.
         carried = [pair for pair in self._reconcile_retry if pair in known]
-        carried_set = set(carried)
-        window = (carried + [pair for pair in ordered if pair not in carried_set])[
-            :_RECONCILE_MAX_REPOS
-        ]
+        # #2114 (Pascal review): cap carried pairs at MAX - 1 so the
+        # window always keeps at least one slot for the rotating
+        # ordering. Otherwise 20+ permanently failing pairs would fill the
+        # window every pass and the ordered set would never move, so
+        # other repos would never be scanned.
+        carried_slot = carried[: _RECONCILE_MAX_REPOS - 1]
+        carried_set = set(carried_slot)
+        ordered_new = [
+            pair for pair in ordered if pair not in carried_set
+        ][: _RECONCILE_MAX_REPOS - len(carried_slot)]
+        window = carried_slot + ordered_new
         if rotated:
-            self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
+            # #2114: advance the cursor only over the ordered entries
+            # actually consumed in this window. Carried (failed) pairs
+            # occupy window slots but must not consume rotating
+            # positions, or the displaced tail is skipped forever.
+            # Every rotated pass has total > 20 while the window holds
+            # at most 20 entries, so at least one non-carried entry is
+            # left for the next window and last < total - 1; the cursor
+            # therefore always moves forward and never wraps to offset.
+            if ordered_new:
+                positions = {pair: i for i, pair in enumerate(ordered)}
+                advance = max(positions[pair] for pair in ordered_new) + 1
+                # Clamp the advance to a single position should it ever
+                # reach the end of the rotated ordering (which would wrap
+                # the cursor back onto offset and stall the sweep).
+                if advance >= total:
+                    advance = 1
+                self._reconcile_cursor = (offset + advance) % total
+            else:
+                # Every slot was carried; still rotate by one position so
+                # other repos are not starved by permanently failing
+                # pairs, without striding past unscanned ones.
+                self._reconcile_cursor = (offset + 1) % total
         failed_repos: list[tuple[str, int]] = []
         for repo, installation_id in window:
             # Enqueue budget spent: stop listing further repos too, not
