@@ -1560,3 +1560,33 @@ def test_builders_tolerate_files_none():
         none_msgs = builder("t", "b", None)
         empty_msgs = builder("t", "b", [])
         assert none_msgs == empty_msgs
+
+def test_allocation_helpers_preserve_shares_on_large_input():
+    """Regression #2115: hoisting per-file sum(caps)/sum(counts) out of
+    the comprehensions must preserve the exact allocations (shares,
+    water-fill, remainder order) while avoiding O(n²) shaping."""
+    from engine.prompt import _char_caps, _context_allocation_with_texts
+
+    counts = [185, 198, 131, 166, 192, 161]
+    files = [{"path": f"f{i}.py", "patch": "x" * n} for i, n in enumerate(counts)]
+    assert _char_caps(files, 1000) == [179, 182, 131, 166, 181, 161]
+
+    ctx_files = [
+        {"path": f"f{i}.py", "context": "c" * n} for i, n in enumerate(counts)
+    ]
+    _, caps, _ = _context_allocation_with_texts(ctx_files, 1000)
+    assert caps == [179, 182, 131, 166, 181, 161]
+
+    # Large-N sanity: thousands of files complete quickly and stay within
+    # the total budget (the pre-fix per-file recomputation was quadratic).
+    big = [{"path": f"f{i}.py", "patch": "x" * (100 + i % 50)} for i in range(6000)]
+    caps = _char_caps(big, 150_000)
+    assert len(caps) == 6000
+    assert sum(caps) <= 150_000
+    assert all(c <= min(len(f["patch"]), 2_000_000) for c, f in zip(caps, big))
+    big_ctx = [
+        {"path": f"f{i}.py", "context": "c" * (100 + i % 50)} for i in range(6000)
+    ]
+    _, ctx_caps, _ = _context_allocation_with_texts(big_ctx, 150_000)
+    assert len(ctx_caps) == 6000
+    assert sum(ctx_caps) <= 150_000
