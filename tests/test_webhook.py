@@ -41,7 +41,12 @@ def _payload(action="opened"):
 
 
 def _comment_payload(
-    body="@pascal review", *, number=17, user_type="User", action="created"
+    body="@pascal review",
+    *,
+    number=17,
+    user_type="User",
+    action="created",
+    author_association="OWNER",
 ):
     return {
         "action": action,
@@ -55,6 +60,7 @@ def _comment_payload(
             "id": 555,
             "body": body,
             "user": {"login": "alice", "type": user_type},
+            "author_association": author_association,
         },
     }
 
@@ -453,6 +459,54 @@ def test_comment_command_ignores_malformed_user_shapes(tmp_path):
         {"status": "command_queued"},
     )
     assert len(store.pending_commands()) == 1
+
+
+def test_comment_command_requires_trusted_author_association(tmp_path):
+    """Regression #1919: any GitHub user who can comment could queue
+    @pascal review and resurrect dead-lettered jobs with a fresh spend
+    budget. The payload's author_association must be OWNER/MEMBER/
+    COLLABORATOR; NONE, FIRST_TIME_CONTRIBUTOR, missing or non-string
+    associations are ignored."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    untrusted = [
+        "NONE",
+        "FIRST_TIME_CONTRIBUTOR",
+        "FIRST_TIMER",
+        "MANNEQUIN",
+        "none",
+        "",
+        None,
+        ["OWNER"],
+        123,
+    ]
+    for i, assoc in enumerate(untrusted):
+        payload = _comment_payload(author_association=assoc)
+        headers, raw = _request(
+            payload, delivery=f"assoc-bad-{i}", event="issue_comment"
+        )
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "ignored"},
+        ), assoc
+        payload.pop("pull_request", None)
+    # Missing key entirely.
+    payload = _comment_payload()
+    del payload["comment"]["author_association"]
+    headers, raw = _request(payload, delivery="assoc-missing", event="issue_comment")
+    assert handle_webhook(headers, raw, SECRET, store) == (202, {"status": "ignored"})
+    assert store.pending_commands() == []
+
+    for i, assoc in enumerate(["OWNER", "MEMBER", "COLLABORATOR"]):
+        store = DeliveryStore(tmp_path / f"trusted-{i}.sqlite3")
+        payload = _comment_payload(author_association=assoc)
+        headers, raw = _request(
+            payload, delivery=f"assoc-ok-{i}", event="issue_comment"
+        )
+        assert handle_webhook(headers, raw, SECRET, store) == (
+            202,
+            {"status": "command_queued"},
+        ), assoc
+        assert len(store.pending_commands()) == 1
 
 
 def test_comment_event_ignores_missing_or_nondict_comment(tmp_path):
