@@ -1899,3 +1899,46 @@ def test_parse_versioned_v15_fallback_scopes_v8_to_batch(monkeypatch):
     }
     reviewer._parse_versioned("v15", "[]", pr, files_override=pr["files"][:1])
     assert seen == [1]
+
+
+def test_to_comment_finding_field_aliases_filename_and_file_path():
+    """#1607: model finding dicts using filename/file_path instead of path
+    must not be dropped to a false-clean; a non-string path must not shadow
+    a valid filename."""
+    c = reviewer.to_comment(
+        {"filename": "src/a.py", "line": 2, "severity": "major",
+         "confidence": 0.9, "title": "t", "body": "b"}
+    )
+    assert c is not None and c.path == "src/a.py" and c.line == 2
+    c2 = reviewer.to_comment(
+        {"file_path": "src/b.py", "line": 3, "confidence": 0.9,
+         "title": "t", "body": "b"}
+    )
+    assert c2 is not None and c2.path == "src/b.py"
+    # Non-string path must not shadow a valid filename.
+    c3 = reviewer.to_comment(
+        {"path": 123, "filename": "src/c.py", "line": 4, "confidence": 0.9,
+         "title": "t", "body": "b"}
+    )
+    assert c3 is not None and c3.path == "src/c.py"
+    # Whitespace-only path falls through to a valid filename.
+    c4 = reviewer.to_comment(
+        {"path": "   ", "filename": "src/d.py", "line": 4, "confidence": 0.9,
+         "title": "t", "body": "b"}
+    )
+    assert c4 is not None and c4.path == "src/d.py"
+
+
+def test_to_comment_finding_field_alias_line_number():
+    """#1607: line_number is used only when `line` is absent; a present
+    `line` wins (including 0)."""
+    c = reviewer.to_comment(
+        {"path": "src/a.py", "line_number": 7, "confidence": 0.9,
+         "title": "t", "body": "b"}
+    )
+    assert c is not None and c.line == 7
+    c2 = reviewer.to_comment(
+        {"path": "src/a.py", "line": 0, "line_number": 7, "confidence": 0.9,
+         "title": "t", "body": "b"}
+    )
+    assert c2 is not None and c2.line == 0
