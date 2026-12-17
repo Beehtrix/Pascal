@@ -3399,6 +3399,30 @@ class DeliveryStore:
             ).fetchall()
         return [(row[0], row[1]) for row in rows]
 
+    def has_other_prompt_version_jobs(
+        self, repo: str, number: int, head_sha: str, prompt_version: str
+    ) -> bool:
+        """True when this head has review_jobs only under OTHER prompt versions (#1785).
+
+        The reconciliation sweep uses this to skip heads already
+        reviewed under an earlier prompt version: a routine
+        PROMPT_VERSION bump must not turn the background sweep into a
+        mass paid re-review of every open head. A head with a job at
+        the current prompt_version is NOT skipped, so enqueue_review's
+        normal dedupe/resurrection (e.g. #2031 aged-unsettled blocked
+        jobs) still runs.
+        """
+        with closing(self._connect()) as conn:
+            versions = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT DISTINCT prompt_version FROM review_jobs "
+                    "WHERE repo = ? AND number = ? AND head_sha = ?",
+                    (repo, number, head_sha),
+                ).fetchall()
+            }
+        return bool(versions) and prompt_version not in versions
+
     def recent_posted_numbers(self, repo: str, *, limit: int) -> list[int]:
         """PR numbers of the repo's newest posted reviews (#1236)."""
         self._validate_command(repo)
