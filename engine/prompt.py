@@ -581,10 +581,12 @@ def _char_caps(files: list[dict], total_chars: int) -> list[int]:
     # scaled down when the file count is high so reservations fit.
     floor = min(MIN_FILE_CHARS, global_cap // len(files)) if files else 0
     caps = [min(MAX_PATCH_CHARS, floor, n) for n in counts]
-    caps = [c + (global_cap - sum(caps)) * n // total for c, n in zip(caps, counts)]
+    freed = global_cap - sum(caps)
+    caps = [c + freed * n // total for c, n in zip(caps, counts)]
     caps = [min(MAX_PATCH_CHARS, c, n) for c, n in zip(caps, counts)]
+    used = sum(caps)
     while True:
-        freed = global_cap - sum(caps)
+        freed = global_cap - used
         over = [i for i, n in enumerate(counts) if caps[i] < n]
         if freed <= 0 or not over:
             break
@@ -597,12 +599,14 @@ def _char_caps(files: list[dict], total_chars: int) -> list[int]:
                       MAX_PATCH_CHARS - caps[i])
             if add > 0:
                 caps[i] += add
+                used += add
                 progressed = True
         if not progressed:
             for i in sorted(over, key=lambda i: -(counts[i] - caps[i])):
-                if sum(caps) >= global_cap or caps[i] >= MAX_PATCH_CHARS:
+                if used >= global_cap or caps[i] >= MAX_PATCH_CHARS:
                     continue
                 caps[i] += 1
+                used += 1
             break
     return caps
 
@@ -625,15 +629,18 @@ def _context_allocation_with_texts(files: list[dict], total_chars: int):
         for f, cap in zip(files, line_caps)
     ]
     counts = [_utf8_len(t) for t in texts]
-    if sum(counts) <= total_chars:
+    total = sum(counts)
+    if total <= total_chars:
         return line_caps, [min(MAX_CONTEXT_CHARS, n) for n in counts], texts
     global_cap = total_chars
     floor = min(MIN_FILE_CONTEXT_CHARS, global_cap // len(files)) if files else 0
     caps = [min(MAX_CONTEXT_CHARS, floor, n) for n in counts]
-    caps = [c + (global_cap - sum(caps)) * n // sum(counts) for c, n in zip(caps, counts)]
+    freed = global_cap - sum(caps)
+    caps = [c + freed * n // total for c, n in zip(caps, counts)]
     caps = [min(MAX_CONTEXT_CHARS, c, n) for c, n in zip(caps, counts)]
+    used = sum(caps)
     while True:
-        freed = global_cap - sum(caps)
+        freed = global_cap - used
         over = [i for i, n in enumerate(counts) if caps[i] < n]
         if freed <= 0 or not over:
             break
@@ -646,12 +653,14 @@ def _context_allocation_with_texts(files: list[dict], total_chars: int):
                       MAX_CONTEXT_CHARS - caps[i])
             if add > 0:
                 caps[i] += add
+                used += add
                 progressed = True
         if not progressed:
             for i in sorted(over, key=lambda i: -(counts[i] - caps[i])):
-                if sum(caps) >= global_cap or caps[i] >= MAX_CONTEXT_CHARS:
+                if used >= global_cap or caps[i] >= MAX_CONTEXT_CHARS:
                     continue
                 caps[i] += 1
+                used += 1
             break
     return line_caps, caps, texts
 
