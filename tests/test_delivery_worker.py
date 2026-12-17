@@ -1360,6 +1360,54 @@ def test_worker_blocks_at_once_on_withheld_diff(tmp_path, monkeypatch):
     assert captured == {}
 
 
+def test_worker_logs_withheld_diff_block_reason(tmp_path, monkeypatch, caplog):
+    """Regression #1841: a pre-result block from the early _review paths
+    must log its reason (the status POST is best-effort and often fails),
+    so operators can tell a withheld-diff block from a stale-head block."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = OmittedPatchGitHub(
+        files={},
+        pull_files=[
+            {"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"},
+            {"filename": "package-lock.json", "patch": "", "patch_omitted": True},
+        ],
+    )
+    captured = {}
+    worker = _repo_rules_worker(store, github, monkeypatch, captured)
+    with caplog.at_level("INFO", logger="delivery.worker"):
+        result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert any(
+        "package-lock.json" in rec.getMessage()
+        and "blocked" in rec.getMessage()
+        for rec in caplog.records
+    ), [rec.getMessage() for rec in caplog.records]
+
+
+def test_worker_logs_and_returns_stale_head_block_reason(tmp_path, monkeypatch, caplog):
+    """Regression #1841: a stale-head block carries its reason in the
+    result and the worker log line, not just the best-effort status."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = FakeGitHub(head_sha="b" * 40)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    with caplog.at_level("INFO", logger="delivery.worker"):
+        result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "blocked"
+    assert result.get("reason") == "PR head changed or no longer open"
+    assert any(
+        "PR head changed or no longer open" in rec.getMessage()
+        for rec in caplog.records
+    ), [rec.getMessage() for rec in caplog.records]
+
+
 def test_worker_blocks_on_withheld_diff_with_blank_filename(tmp_path, monkeypatch):
     """Regression #1829: a withheld counted change with a missing/
     non-str filename must still block the review — never be filtered
