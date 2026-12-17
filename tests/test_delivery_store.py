@@ -745,6 +745,26 @@ def test_blocked_no_result_job_resurrects_only_on_explicit_retry(tmp_path):
     assert claim.attempt == 1
 
 
+def test_request_fingerprint_shape_is_validated(tmp_path):
+    """#1600: reserve_attempt and request_response refuse non-SHA-256
+    fingerprints at write/lookup time, before any row or scan depends on
+    them, so recovery can never silently miss a reservation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    store.set_review_budget(job.job_id, "0.50")
+    for bad in ("junk", "Z" * 64, "A" * 64, "a" * 63, "a" * 65, 123):
+        with pytest.raises(ValueError, match="SHA-256"):
+            store.reserve_attempt(
+                job.job_id, "bad-fp", "0.10", request_fingerprint=bad
+            )
+    assert store.spend_attempts(job.job_id) == []
+    for bad in ("short", "Z" * 64, 123):
+        with pytest.raises(ValueError, match="SHA-256"):
+            store.request_response(job.job_id, bad)
+    # A well-formed fingerprint with no matching attempt simply returns None.
+    assert store.request_response(job.job_id, "a" * 64) is None
+
+
 def _block_with_orphan(store, job_id, *, aged, journalled=False):
     """Block a job (no result) leaving one fingerprint-only reserved
     spend attempt behind — the live #1818 shape (#1838)."""
