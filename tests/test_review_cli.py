@@ -308,7 +308,7 @@ def test_fetch_diff_unborn_head_diffs_against_empty_tree():
     assert cli.fetch_diff(runner=runner) == SAMPLE_DIFF
     assert calls == [
         ["git", "rev-parse", "--verify", "HEAD"],
-        ["git", "hash-object", "-t", "tree", "/dev/null"],
+        ["git", "hash-object", "-t", "tree", os.devnull],
         ["git", "diff", cli._EMPTY_TREE_HASH],
     ]
 
