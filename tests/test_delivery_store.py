@@ -5055,20 +5055,7 @@ def test_known_repos_aggregation_uses_covering_indexes(tmp_path):
         plan = "\n".join(
             r[-1]
             for r in conn.execute(
-                "EXPLAIN QUERY PLAN SELECT repo, installation_id FROM ("
-                "  SELECT repo, installation_id, MAX(CASE"
-                "    WHEN typeof(updated_at) IN ('integer', 'real')"
-                "    AND updated_at > -9e999 AND updated_at < 9e999"
-                "    THEN updated_at END) AS seen"
-                "  FROM review_jobs GROUP BY repo, installation_id"
-                "  UNION ALL"
-                "  SELECT repo, installation_id, MAX(CASE"
-                "    WHEN typeof(created_at) IN ('integer', 'real')"
-                "    AND created_at > -9e999 AND created_at < 9e999"
-                "    THEN created_at END) AS seen"
-                "  FROM pascal_commands GROUP BY repo, installation_id"
-                ") GROUP BY repo, installation_id"
-                " ORDER BY MAX(seen) DESC, repo, installation_id"
+                f"EXPLAIN QUERY PLAN {_store_module.KNOWN_REPOS_SQL}"
             )
         )
     finally:

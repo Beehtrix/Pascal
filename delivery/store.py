@@ -46,6 +46,26 @@ RESURRECTION_ORPHAN_MIN_AGE_S = 3600.0
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
+# #1793: known_repos() aggregation query, kept as a module constant so
+# the covering-index regression test explains the REAL production query
+# (not a hand-copied SQL string that could drift from it).
+KNOWN_REPOS_SQL = (
+    "SELECT repo, installation_id FROM ("
+    "  SELECT repo, installation_id, MAX(CASE"
+    "    WHEN typeof(updated_at) IN ('integer', 'real')"
+    "    AND updated_at > -9e999 AND updated_at < 9e999"
+    "    THEN updated_at END) AS seen"
+    "  FROM review_jobs GROUP BY repo, installation_id"
+    "  UNION ALL"
+    "  SELECT repo, installation_id, MAX(CASE"
+    "    WHEN typeof(created_at) IN ('integer', 'real')"
+    "    AND created_at > -9e999 AND created_at < 9e999"
+    "    THEN created_at END) AS seen"
+    "  FROM pascal_commands GROUP BY repo, installation_id"
+    ") GROUP BY repo, installation_id"
+    " ORDER BY MAX(seen) DESC, repo, installation_id"
+)
+
 
 def _to_float(value) -> float:
     """float() that maps OverflowError to ValueError (#608).
@@ -3819,22 +3839,7 @@ class DeliveryStore:
         before a dormant one when the sweep budget is tight.
         """
         with closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT repo, installation_id FROM ("
-                "  SELECT repo, installation_id, MAX(CASE"
-                "    WHEN typeof(updated_at) IN ('integer', 'real')"
-                "    AND updated_at > -9e999 AND updated_at < 9e999"
-                "    THEN updated_at END) AS seen"
-                "  FROM review_jobs GROUP BY repo, installation_id"
-                "  UNION ALL"
-                "  SELECT repo, installation_id, MAX(CASE"
-                "    WHEN typeof(created_at) IN ('integer', 'real')"
-                "    AND created_at > -9e999 AND created_at < 9e999"
-                "    THEN created_at END) AS seen"
-                "  FROM pascal_commands GROUP BY repo, installation_id"
-                ") GROUP BY repo, installation_id"
-                " ORDER BY MAX(seen) DESC, repo, installation_id"
-            ).fetchall()
+            rows = conn.execute(KNOWN_REPOS_SQL).fetchall()
         return [(row[0], row[1]) for row in rows]
 
     def has_other_prompt_version_jobs(
