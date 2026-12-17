@@ -733,8 +733,11 @@ class Settings:
         bounds = (
             ("min_confidence", 0.0, 1.0),
             ("timeout_s", 0.0, 86400.0, True),  # > 0, at most one day
-            ("max_blended_rate", 0.0, None),
-            ("batch_wait_s", 0.0, None),
+            # #1596: a finite-but-absurd ceiling (1e308) silently
+            # disables the price guardrail or wedges the batch poll
+            # deadline for ~10^300 years; cap both at sane magnitudes.
+            ("max_blended_rate", 0.0, 1000.0),  # $/Mtok, <= $1000/Mtok
+            ("batch_wait_s", 0.0, 604800.0),  # at most seven days
         )
         for entry in bounds:
             name, low, high = entry[0], entry[1], entry[2]
