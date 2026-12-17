@@ -757,6 +757,83 @@ def test_clean_pr_posts_approve_lgtm_without_comments(tmp_path, monkeypatch):
     assert store.get_review_result(job.job_id)["state"] == "posted"
 
 
+def test_pre_review_lgtm_marker_skips_model_call(tmp_path, monkeypatch):
+    """Regression #1794: a head that already carries the head-stable
+    LGTM marker on GitHub (e.g. after a ledger reset) must be recorded
+    posted without paying for a full model review first."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = FakeGitHub()
+    tag = "<!-- pascal:lgtm:owner/repo#17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->"
+    github.reviews.append(
+        {
+            "id": 99,
+            "body": f"Pascal approves this change 🐶\n\n{tag}",
+            "state": "APPROVED",
+        }
+    )
+    model_calls = []
+
+    def billed_review(pr, settings, *, budget):
+        model_calls.append(1)
+        return []
+
+    monkeypatch.setattr("delivery.worker.review_pr", billed_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert result["status"] == "posted"
+    assert result["review_id"] == 99
+    assert model_calls == []
+    assert github.create_count == 0
+    assert store.get_review_result(job.job_id)["state"] == "posted"
+
+
+def test_pre_review_lgtm_marker_ambiguous_falls_through_to_review(
+    tmp_path, monkeypatch
+):
+    """Control for #1794: two matching LGTM markers for the same head are
+    ambiguous; the pre-check must fall through to the normal path rather
+    than picking one."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = FakeGitHub()
+    tag = "<!-- pascal:lgtm:owner/repo#17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->"
+    for rid in (98, 99):
+        github.reviews.append(
+            {"id": rid, "body": f"Pascal approves this change 🐶\n\n{tag}"}
+        )
+    model_calls = []
+
+    def billed_review(pr, settings, *, budget):
+        model_calls.append(1)
+        return []
+
+    monkeypatch.setattr("delivery.worker.review_pr", billed_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert model_calls == [1]
+
+
 def test_clean_pr_approve_is_deduped_when_lgtm_tag_already_posted(
     tmp_path, monkeypatch
 ):
