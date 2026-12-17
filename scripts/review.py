@@ -850,7 +850,23 @@ def _run_check_command(command: str) -> tuple[int, str]:
     _kill_group(proc)
     for reader in readers:
         reader.join(timeout=5)
-    output = (tails.get("out", "") + tails.get("err", ""))[-_CHECK_TAIL_CHARS:]
+    out_tail = tails.get("out", "")
+    err_tail = tails.get("err", "")
+    # #1620: split the combined budget between streams instead of
+    # re-slicing the concatenation — a stderr tail that alone fills
+    # _CHECK_TAIL_CHARS evicted the entire stdout segment, silently
+    # discarding the failing assertion printed to stdout. A short or
+    # empty stream donates its unused budget to the other; a single
+    # non-empty stream keeps the old tail-only behavior.
+    if out_tail and err_tail:
+        err_budget = min(_CHECK_TAIL_CHARS // 2, len(err_tail))
+        out_budget = _CHECK_TAIL_CHARS - err_budget
+        if len(out_tail) < out_budget:
+            out_budget = len(out_tail)
+            err_budget = min(_CHECK_TAIL_CHARS - out_budget, len(err_tail))
+        output = out_tail[-out_budget:] + err_tail[-err_budget:]
+    else:
+        output = (out_tail + err_tail)[-_CHECK_TAIL_CHARS:]
     # 124 matches timeout(1): the killed child's -SIGKILL is not a
     # meaningful exit code to hand back to the fix loop.
     # Restore handlers: our handlers delegate to the defaults via

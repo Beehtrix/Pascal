@@ -1508,3 +1508,35 @@ def test_apply_suggestions_revalidates_symlink_swap_before_replace(tmp_path, mon
     )
     assert applied == []
     assert (outside / "a.py").read_text() == "PWNED\n"
+
+
+def test_run_check_command_keeps_stdout_when_stderr_fills_tail():
+    """Regression #1620: a stderr tail that alone fills
+    _CHECK_TAIL_CHARS must not evict the entire stdout segment — the
+    failing assertion on stdout is the evidence the next review needs."""
+    import sys
+
+    emit = (
+        "import sys;sys.stdout.write('STDOUT-FAIL-MARKER\\n');"
+        "sys.stdout.flush();"
+        "sys.stderr.write('E'*3000);sys.stderr.flush();"
+        "sys.exit(3)"
+    )
+    cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(emit)}"
+    returncode, output = cli._run_check_command(cmd)
+    assert returncode == 3
+    assert len(output) <= cli._CHECK_TAIL_CHARS
+    assert "STDOUT-FAIL-MARKER" in output
+    assert "E" * 500 in output  # stderr still represented
+
+
+def test_run_check_command_small_both_streams_preserved():
+    """Both small streams are preserved verbatim (combined)."""
+    import sys
+
+    emit = "import sys;sys.stdout.write('OUTSMALL\\n');sys.stderr.write('ERRSMALL\\n')"
+    cmd = f"{shlex.quote(sys.executable)} -c {shlex.quote(emit)}"
+    returncode, output = cli._run_check_command(cmd)
+    assert returncode == 0
+    assert "OUTSMALL" in output
+    assert "ERRSMALL" in output
