@@ -1279,6 +1279,19 @@ def test_explicit_hatch_normalizes_equivalent_openai_urls(
     assert providers.normalize_base_url("https://API.OPENAI.COM:443/v1/") == (
         "https://api.openai.com/v1"
     )
+    # Malformed ports must not raise out of the normalizer (#2135 review):
+    # SplitResult.port raises ValueError; fall back to the stripped URL.
+    for bad in (
+        "https://api.openai.com:abc/v1",
+        "https://api.openai.com:99999/v1",
+    ):
+        assert providers.normalize_base_url(bad) == bad.rstrip("/")
+        assert providers.is_direct_openai_base_url(bad) is False
+        assert providers.is_openrouter(bad) is False
+    # An empty port is accepted by urlsplit as "no port" and canonicalizes.
+    assert providers.normalize_base_url("https://api.openai.com:/v1") == (
+        "https://api.openai.com/v1"
+    )
 
 
 def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):

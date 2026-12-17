@@ -528,7 +528,12 @@ def normalize_base_url(base_url: str) -> str:
     hostname = parsed.hostname
     if not scheme or not hostname:
         return stripped.rstrip("/")
-    port = parsed.port
+    try:
+        port = parsed.port
+    except ValueError:
+        # Malformed port (`:abc`, `:99999`) — SplitResult.port raises
+        # ValueError; fall back to the stripped string per the docstring.
+        return stripped.rstrip("/")
     default_port = {"http": 80, "https": 443}.get(scheme)
     netloc = f"[{hostname}]" if ":" in hostname else hostname
     if port is not None and port != default_port:
