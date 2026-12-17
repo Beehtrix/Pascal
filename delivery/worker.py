@@ -803,11 +803,15 @@ class DeliveryWorker:
             else:
                 if result is not None:
                     self._launch_after_leash(claim, current, result)
-            return result
         finally:
             stop_renewal.handle_depth = 0
             stop_renewal.set()
             renewal.join(timeout=1)
+        if isinstance(result, dict) and result.get("status") == "blocked":
+            reason = result.get("reason")
+            detail = reason if isinstance(reason, str) and reason else "unknown"
+            logger.warning("delivery job %s blocked: %s", claim.job_id, detail)
+        return result
 
     def _launch_after_leash(self, claim: JobClaim, now: float, result: dict) -> None:
         """Hand a head on after an incarnation that may have leaked (#2101).
@@ -1407,7 +1411,11 @@ class DeliveryWorker:
                 )
                 if not self._finish(claim, now=current, state="blocked"):
                     return {"job_id": claim.job_id, "status": "lease_lost"}
-                return {"job_id": claim.job_id, "status": "blocked"}
+                return {
+                    "job_id": claim.job_id,
+                    "status": "blocked",
+                    "reason": "spend attempt unsettled",
+                }
             logger.warning("review job %s awaiting spend reconciliation", claim.job_id)
             return {"job_id": claim.job_id, "status": "retry_later"}
         except (
@@ -1449,7 +1457,7 @@ class DeliveryWorker:
             )
             if not self._finish(claim, now=current, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "blocked"}
+            return {"job_id": claim.job_id, "status": "blocked", "reason": reason}
         except Exception as exc:  # noqa: BLE001 — leave lease to expire for safe recovery
             logger.warning(
                 "review job %s deferred (%s)", claim.job_id, type(exc).__name__
@@ -2831,6 +2839,13 @@ class DeliveryWorker:
         if state == "blocked":
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
+            stored_reason = prior.get("reason")
+            if isinstance(stored_reason, str) and stored_reason:
+                return {
+                    "job_id": claim.job_id,
+                    "status": "blocked",
+                    "reason": stored_reason,
+                }
             return {"job_id": claim.job_id, "status": "blocked"}
         if state == "ready" and self.dry_run:
             self.store.block_review_result(
@@ -2838,7 +2853,11 @@ class DeliveryWorker:
             )
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "blocked"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "live posting disabled on recovery",
+            }
         result = prior["result"]
         if not isinstance(result, dict):
             # Corrupt-row guard (#1076): `get_review_result` returns
@@ -2963,7 +2982,11 @@ class DeliveryWorker:
                 )
                 if not self._finish(claim, now=now, state="blocked"):
                     return {"job_id": claim.job_id, "status": "lease_lost"}
-                return {"job_id": claim.job_id, "status": "blocked"}
+                return {
+                    "job_id": claim.job_id,
+                    "status": "blocked",
+                    "reason": "review marker is ambiguous on GitHub",
+                }
             self.store.mark_review_posted(claim.job_id, marker, review_id)
             if not self._finish(claim, now=now, state="complete"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
@@ -2976,7 +2999,11 @@ class DeliveryWorker:
             )
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "blocked"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "previous GitHub POST outcome unresolved; not resubmitting",
+            }
         if self.dry_run:
             # Keep the stored result consistent with the blocked job,
             # mirroring _resume's ready+dry_run guard (#1973): never
@@ -2987,7 +3014,11 @@ class DeliveryWorker:
                 )
             if not self._finish(claim, now=now, state="blocked"):
                 return {"job_id": claim.job_id, "status": "lease_lost"}
-            return {"job_id": claim.job_id, "status": "blocked"}
+            return {
+                "job_id": claim.job_id,
+                "status": "blocked",
+                "reason": "live posting disabled on recovery",
+            }
         # Build the body BEFORE the one-shot claim (#876): a local
         # build failure must never strand the result in `posting`
         # with no POST attempted (reclaim would block it under a
@@ -3158,7 +3189,14 @@ def run_worker_loop(
         if result is None:
             logger.debug("delivery queue empty")
         else:
-            logger.info("delivery job %s: %s", result["job_id"], result["status"])
+            reason = result.get("reason")
+            detail = f" ({reason})" if isinstance(reason, str) and reason else ""
+            logger.info(
+                "delivery job %s: %s%s",
+                result["job_id"],
+                result["status"],
+                detail,
+            )
         if once:
             return result
         if result is None or result["status"] in {
