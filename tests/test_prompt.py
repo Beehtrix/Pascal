@@ -353,23 +353,25 @@ def test_rules_payload_object_shape_runs_same_validation_as_dict():
     assert _rules_payload([FakeRule(hostile)]) == _rules_payload([hostile]) == [
         {"source": "r.md", "text": "hi"}
     ]
+    # #2107: paths are charged to the 24k total budget, so use a path
+    # set that fits after capping (each glob capped to 500 chars).
     capped = {
         "source": "r.md",
         "text": "hi",
-        "paths": ["p" * 1000] * 150,
+        "paths": ["p" * 1000] * 20,
         "severity": "major",
     }
     from_object = _rules_payload([FakeRule(capped)])
     assert from_object == _rules_payload([capped])
-    assert len(from_object[0]["paths"]) == MAX_RULE_PATHS
+    assert len(from_object[0]["paths"]) == 20
     assert all(len(p) == MAX_RULE_PATH_CHARS for p in from_object[0]["paths"])
     assert from_object[0]["severity"] == "major"
 
     from engine.rules import Rule
 
-    rule = Rule(source="r", text="hi", paths=tuple("p" * 1000 for _ in range(150)))
+    rule = Rule(source="r", text="hi", paths=tuple("p" * 1000 for _ in range(20)))
     out = _rules_payload([rule])[0]
-    assert len(out["paths"]) == MAX_RULE_PATHS
+    assert len(out["paths"]) == 20
     assert all(len(p) == MAX_RULE_PATH_CHARS for p in out["paths"])
 
 
@@ -1213,9 +1215,79 @@ def test_rules_payload_reports_truncation_like_contracts():
     per_entry = MAX_RULE_TEXT_CHARS - 1000
     many = [{"source": f"r{i}.md", "text": "y" * per_entry} for i in range(4)]
     total = _rules_payload(many)
-    assert sum(len(e["text"]) for e in total) == MAX_RULES_TOTAL_CHARS
+    # #2107: the total budget charges the whole entry (text + source).
+    charged = sum(len(e["text"]) + len(e["source"]) for e in total)
+    assert charged == MAX_RULES_TOTAL_CHARS
     assert [e.get("truncated") for e in total] == [None, None, None, True]
-    assert len(total[-1]["text"]) == MAX_RULES_TOTAL_CHARS - 3 * per_entry
+    assert (
+        len(total[-1]["text"])
+        == MAX_RULES_TOTAL_CHARS - 3 * per_entry - 4 * len("r0.md")
+    )
+
+
+def test_rules_payload_caps_source_and_severity_per_entry():
+    """Regression #2107: source and severity are per-entry capped and
+    production Rule.as_payload() output stays byte-identical."""
+    from engine.prompt import (
+        MAX_RULE_SEVERITY_CHARS,
+        MAX_RULE_SOURCE_CHARS,
+        _rules_payload,
+    )
+
+    out = _rules_payload(
+        [
+            {
+                "source": "s" * 200_000,
+                "text": "be nice",
+                "severity": "x" * 50_000,
+            }
+        ]
+    )
+    assert out == [
+        {
+            "source": "s" * MAX_RULE_SOURCE_CHARS,
+            "text": "be nice",
+            "severity": "x" * MAX_RULE_SEVERITY_CHARS,
+        }
+    ]
+    normal = {
+        "source": "docs/rules.md",
+        "text": "Keep functions small.",
+        "paths": ["src/**"],
+        "severity": "major",
+    }
+    assert _rules_payload([normal]) == [normal]
+
+
+def test_rules_payload_total_budget_charges_paths_and_non_text():
+    """Regression #2107: many rules with fat paths cannot bypass the
+    24k total budget through uncharted non-text fields."""
+    import json
+
+    from engine.prompt import MAX_RULES_TOTAL_CHARS, _rules_payload
+
+    payload = _rules_payload(
+        [{"text": "x", "source": "a/b.md", "paths": ["p" * 500] * 10}] * 50
+    )
+    # Only four 5k-path entries fit the 24k budget; serialized payload
+    # is bounded (paths dominate the charge).
+    assert 0 < len(payload) < 50
+    total_non_text = sum(
+        len(e["source"])
+        + len(e.get("severity", ""))
+        + sum(len(p) for p in e.get("paths", ()))
+        for e in payload
+    )
+    total_text = sum(len(e["text"]) for e in payload)
+    assert total_text + total_non_text <= MAX_RULES_TOTAL_CHARS
+    assert len(json.dumps(payload)) < MAX_RULES_TOTAL_CHARS * 2
+    # An entry whose non-text alone exceeds the budget is dropped whole.
+    assert (
+        _rules_payload(
+            [{"source": "s" * 200_000, "text": "x", "paths": ["p" * 500] * 100}]
+        )
+        == []
+    )
 
 
 def test_rules_payload_caps_rule_object_text():
