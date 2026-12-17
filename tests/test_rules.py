@@ -893,3 +893,20 @@ def test_parse_rule_file_ignores_leading_bom():
     assert rule.paths == ("a.py",)
     assert rule.severity == "major"
     assert rule.text == "Body"
+
+
+def test_parse_repo_config_rejects_oversized_dotted_key_toml_fast():
+    """Regression #1518: stdlib tomllib is quadratic on thousands of
+    dotted keys; oversized review.toml must fall back to defaults
+    before calling tomllib.loads."""
+    import time
+
+    from engine.rules import MAX_REPO_CONFIG_CHARS
+
+    dotted = ".".join(["a"] * 14000) + " = 1"
+    assert len(dotted) > MAX_REPO_CONFIG_CHARS
+    t0 = time.monotonic()
+    cfg = parse_repo_config(dotted)
+    elapsed = time.monotonic() - t0
+    assert cfg == RepoConfig()
+    assert elapsed < 0.1
