@@ -70,6 +70,7 @@ _MAX_PATH_GLOBS = 100
 _MAX_LABELS = 100
 _MAX_CONTEXT_FILES = 5
 MAX_CONTRACT_CHARS = 8000
+MAX_REPO_CONFIG_CHARS = 16_384
 
 _SEVERITIES = {"blocker", "major", "minor", "nit"}
 _REF_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
@@ -219,6 +220,13 @@ def _clean_str_list(value: object, cap: int) -> tuple[str, ...]:
 def parse_repo_config(text: str | None) -> RepoConfig:
     """Parse + validate review.toml text; any defect falls back to defaults."""
     if not text or not text.strip():
+        return RepoConfig()
+    if len(text) > MAX_REPO_CONFIG_CHARS:
+        logger.warning(
+            "repo review.toml exceeds %d chars (%d); ignoring",
+            MAX_REPO_CONFIG_CHARS,
+            len(text),
+        )
         return RepoConfig()
     try:
         data = tomllib.loads(text)
