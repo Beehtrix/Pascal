@@ -2,7 +2,6 @@
 (including route groups), and explicit-arg override."""
 
 import os
-import sys
 from dataclasses import replace
 
 import pytest
@@ -1699,17 +1698,11 @@ def test_bounded_repr_shared_helper_contract():
     assert bounded_repr(10**5000, fallback="<unrepresentable value>") == (
         "<unrepresentable value>"
     )
-    nested = []
-    for _ in range(2000):
-        nested = [nested]
-    # Pin the limit: other tests in the session can raise it, and the
-    # deep-container contract is about bounded_repr catching whatever
-    # RecursionError repr() raises, not about the ambient limit.
-    prior_limit = sys.getrecursionlimit()
-    sys.setrecursionlimit(200)
-    try:
-        assert bounded_repr(nested, limit=40, fallback="<unrepresentable value>") == (
-            "<unrepresentable value>"
-        )
-    finally:
-        sys.setrecursionlimit(prior_limit)
+    class _DeepRepr:
+        def __repr__(self):
+            raise RecursionError("maximum recursion depth exceeded")
+
+    assert bounded_repr(_DeepRepr(), limit=40, fallback="<unrepresentable value>") == (
+        "<unrepresentable value>"
+    )
+    assert bounded_repr(_DeepRepr()) == "<_DeepRepr>"
