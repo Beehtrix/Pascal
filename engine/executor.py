@@ -291,8 +291,6 @@ def ephemeral_workspace(files: dict[str, str]):
             or any(part in ("", ".", "..") for part in relative.split("/"))
         ):
             raise ValueError(f"unsafe workspace path {_describe(relative)}")
-        if relative in seen_targets:
-            raise ValueError(f"duplicate workspace path {_describe(relative)}")
         parts = relative.split("/")
         for i in range(1, len(parts)):
             prefix = "/".join(parts[:i])
@@ -310,13 +308,8 @@ def ephemeral_workspace(files: dict[str, str]):
     with tempfile.TemporaryDirectory(prefix="pascal-exec-") as tmp:
         root = Path(tmp).resolve()
         for relative, content in validated:
-            if (
-                not isinstance(relative, str)
-                or not relative
-                or relative.startswith("/")
-                or any(part in ("", ".", "..") for part in relative.split("/"))
-            ):
-                raise ValueError(f"unsafe workspace path {_describe(relative)}")
+            # Validation rejects POSIX-style absolute paths only; keep
+            # the resolved-root confinement for Windows drive/UNC keys.
             target = (root / relative).resolve()
             if not target.is_relative_to(root):
                 raise ValueError(f"workspace path escapes root: {_describe(relative)}")
