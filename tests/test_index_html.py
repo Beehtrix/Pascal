@@ -130,6 +130,81 @@ setTimeout(() => {
     assert data["copied"] == "cmd-text"
 
 
+def test_quick_start_copy_fallback_textarea_is_readonly_and_cleaned_up() -> None:
+    """Regression #1614: the kept fallback textarea was a bare editable
+    control (in the tab order, focusable, typing overwrote the command)
+    and a later clipboard-API success never removed it or returned
+    focus to the button. It must be readOnly/tabIndex=-1 and the
+    clipboard-success path must unmount any leftover #copy-ta."""
+    script = _script()
+    probe = """
+const listeners = {};
+const button = { textContent: 'Copy', focused: false, addEventListener: (ev, fn) => { listeners[ev] = fn; }, focus() { this.focused = true; } };
+const code = { innerText: 'cmd-text' };
+let clipboardOk = false;
+const created = [];
+const removed = [];
+const body = {
+  appendChild: function(el) { el.parentNode = body; global.__mounted = el; },
+  removeChild: function(el) { removed.push(el); el.parentNode = null; global.__mounted = null; },
+};
+global.document = {
+  querySelector: () => button,
+  getElementById: (id) => (id === 'cmd' ? code : (id === 'copy-ta' ? (global.__mounted || null) : null)),
+  createElement: (tag) => {
+    const el = { tagName: tag, value: '', style: {}, parentNode: null, attrs: {}, select: function() {}, focus: function() {},
+      setAttribute: function(k, v) { this.attrs[k] = String(v); },
+      getAttribute: function(k) { return this.attrs[k]; } };
+    created.push(el);
+    return el;
+  },
+  createRange: () => { throw new Error('Range unavailable'); },
+  body,
+};
+global.document.execCommand = () => false;
+Object.defineProperty(globalThis, 'navigator', { value: {
+  clipboard: { writeText: () => (clipboardOk ? Promise.resolve() : Promise.reject(new Error('denied'))) },
+}, configurable: true });
+global.window = { getSelection: () => ({ removeAllRanges: function() {}, addRange: function() {} }) };
+__SCRIPT__
+listeners['click']({ currentTarget: button });
+setTimeout(() => {
+  const ta = global.__mounted;
+  const first = {
+    mounted: !!ta,
+    readOnly: ta && ta.readOnly,
+    tabIndex: ta && ta.tabIndex,
+    ariaHidden: ta && ta.getAttribute ? ta.getAttribute('aria-hidden') : undefined,
+    label: button.textContent,
+  };
+  clipboardOk = true;
+  listeners['click']({ currentTarget: button });
+  setTimeout(() => {
+    console.log(JSON.stringify({
+      first,
+      after: {
+        mountedAfterSuccess: !!global.__mounted,
+        removedCount: removed.length,
+        buttonFocused: button.focused,
+        label: button.textContent,
+      },
+    }));
+  }, 10);
+}, 10);
+"""
+    out = _run_node(probe.replace("__SCRIPT__", script))
+    data = json.loads(out)
+    assert data["first"]["mounted"] is True
+    assert data["first"]["readOnly"] is True
+    assert data["first"]["tabIndex"] == -1
+    assert data["first"]["ariaHidden"] == "true"
+    assert data["first"]["label"] == "Press Ctrl+C/Cmd+C"
+    assert data["after"]["mountedAfterSuccess"] is False
+    assert data["after"]["removedCount"] >= 1
+    assert data["after"]["buttonFocused"] is True
+    assert data["after"]["label"] == "Copied"
+
+
 def test_quick_start_copy_range_selection_shows_ctrl_c_hint():
     """Primary fallback path: Range selection succeeds, so the hint
     must appear (and the textarea legacy path must not run)."""
