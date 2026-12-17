@@ -211,6 +211,33 @@ DEFAULT_LOCAL_BASE_URL = "http://localhost:8080/v1"
 # (including unset) keeps the fallback on. Parsing is exact-match on the
 # lowered/stripped value so typos fail toward the documented behavior.
 _LOCAL_FALLBACK_DISABLED = frozenset({"0", "false", "off", "no"})
+# Local route retry: exponential backoff, enabled by default, at most 5
+# attempts. Set REVIEW_LOCAL_RETRY=0|false|off|no to disable retries (one
+# attempt) and REVIEW_LOCAL_RETRY_ATTEMPTS to change the attempt count.
+DEFAULT_LOCAL_RETRY_ATTEMPTS = 5
+MAX_LOCAL_RETRY_ATTEMPTS = 20
+
+
+def _env_switch(name: str, default: bool) -> bool:
+    """Boolean env switch; 0/false/off/no disables, unset keeps default."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in _LOCAL_FALLBACK_DISABLED
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    """Positive integer env var with the variable NAMED in the error."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from None
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
 
 
 def _validate_base_url(value: str, env_name: str) -> str:
@@ -688,6 +715,10 @@ class Settings:
     max_comments: int | None = (
         None  # per-repo cap from .pascal/review.toml; None = uncapped
     )
+    # Local route retry policy: exponential backoff with a configurable
+    # switch and attempt count (default enabled, 5 attempts).
+    local_retry_enabled: bool = True
+    local_retry_attempts: int = DEFAULT_LOCAL_RETRY_ATTEMPTS
 
     def __post_init__(self) -> None:
         for name in (
@@ -779,6 +810,17 @@ class Settings:
             or self.max_comments <= 0
         ):
             raise ValueError("max_comments must be a positive integer or None")
+        if not isinstance(self.local_retry_enabled, bool):
+            raise ValueError("local_retry_enabled must be a bool")
+        if (
+            isinstance(self.local_retry_attempts, bool)
+            or not isinstance(self.local_retry_attempts, int)
+            or not 1 <= self.local_retry_attempts <= MAX_LOCAL_RETRY_ATTEMPTS
+        ):
+            raise ValueError(
+                "local_retry_attempts must be an integer in "
+                f"[1, {MAX_LOCAL_RETRY_ATTEMPTS}]"
+            )
         # Experts mode needs >= 2 distinct specialists for the agreement
         # gate to ever pass an attributed finding. Normalize case/
         # whitespace and validate membership here (#1013): unknown or
@@ -857,6 +899,8 @@ class Settings:
         timeout_s: float | None = None,
         max_blended_rate: float | None = None,
         batch_wait_s: float | None = None,
+        local_retry_enabled: bool | None = None,
+        local_retry_attempts: int | None = None,
         dotenv_install_dir: bool = False,
         default_prompt_version: str = "v6",
     ) -> "Settings":
@@ -923,4 +967,16 @@ class Settings:
             pass_mode=os.environ.get("REVIEW_PASS_MODE") or "single",
             expert_categories=_parse_expert_categories(),
             category_thresholds=_parse_category_thresholds(),
+            local_retry_enabled=(
+                local_retry_enabled
+                if local_retry_enabled is not None
+                else _env_switch("REVIEW_LOCAL_RETRY", True)
+            ),
+            local_retry_attempts=(
+                local_retry_attempts
+                if local_retry_attempts is not None
+                else _env_positive_int(
+                    "REVIEW_LOCAL_RETRY_ATTEMPTS", DEFAULT_LOCAL_RETRY_ATTEMPTS
+                )
+            ),
         )

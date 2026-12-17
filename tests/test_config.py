@@ -155,6 +155,8 @@ def _clear_route_env(monkeypatch):
         # similarly steers the local-auto default test.
         "LOCAL_API_KEY",
         "REVIEW_LOCAL_BASE_URL",
+        "REVIEW_LOCAL_RETRY",
+        "REVIEW_LOCAL_RETRY_ATTEMPTS",
     ):
         monkeypatch.delenv(var, raising=False)
     # Leave OPENROUTER_API_KEY alone since it's the primary route
@@ -1541,6 +1543,57 @@ def test_resolve_routes_non_str_model_raises_named_value_error(tmp_path, monkeyp
         with pytest.raises(ValueError, match="not in the Hermes model set"):
             Settings.from_env(model=model)
     assert config._local_route(42) is None
+
+
+def test_local_retry_defaults_env_switch_and_attempt_count(tmp_path, monkeypatch):
+    """Local route retry is on by default for up to 5 attempts, with an
+    env switch to disable it and an env override for the attempt count."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("REVIEW_LOCAL_RETRY", raising=False)
+    monkeypatch.delenv("REVIEW_LOCAL_RETRY_ATTEMPTS", raising=False)
+
+    s = Settings.from_env()
+    assert s.local_retry_enabled is True
+    assert s.local_retry_attempts == 5
+
+    for off in ("0", "false", "off", "no"):
+        monkeypatch.setenv("REVIEW_LOCAL_RETRY", off)
+        assert Settings.from_env().local_retry_enabled is False, off
+    monkeypatch.setenv("REVIEW_LOCAL_RETRY", "1")
+    assert Settings.from_env().local_retry_enabled is True
+
+    monkeypatch.setenv("REVIEW_LOCAL_RETRY_ATTEMPTS", "3")
+    assert Settings.from_env().local_retry_attempts == 3
+    assert Settings.from_env(local_retry_attempts=2).local_retry_attempts == 2
+    monkeypatch.setenv("REVIEW_LOCAL_RETRY_ATTEMPTS", "0")
+    with pytest.raises(ValueError, match="REVIEW_LOCAL_RETRY_ATTEMPTS"):
+        Settings.from_env()
+    monkeypatch.setenv("REVIEW_LOCAL_RETRY_ATTEMPTS", "abc")
+    with pytest.raises(ValueError, match="REVIEW_LOCAL_RETRY_ATTEMPTS"):
+        Settings.from_env()
+
+
+def test_settings_rejects_invalid_local_retry_values(tmp_path, monkeypatch):
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    route = Settings.from_env().routes[0]
+    base = dict(
+        base_url=route.base_url,
+        api_key=route.api_key,
+        model=route.model,
+        min_confidence=0.7,
+        allow_nits=False,
+        routes=(route,),
+    )
+    for attempts in (0, -1, 21, True, "5"):
+        with pytest.raises(ValueError, match="local_retry_attempts"):
+            Settings(**base, local_retry_attempts=attempts)
+    with pytest.raises(ValueError, match="local_retry_enabled"):
+        Settings(**base, local_retry_enabled="yes")
+    ok = Settings(**base, local_retry_enabled=False, local_retry_attempts=1)
+    assert ok.local_retry_enabled is False
+    assert ok.local_retry_attempts == 1
 
 
 def test_log_file_expands_tilde_in_review_delivery_db(tmp_path, monkeypatch):
