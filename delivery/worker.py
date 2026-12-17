@@ -53,6 +53,7 @@ from engine.providers import OverBudgetError, UnpriceableRoute
 from .review_payload import build_inline_comments
 from .store import (
     _SHA_RE,
+    RESURRECTION_ORPHAN_MIN_AGE_S,
     BudgetExceeded,
     DeadLetter,
     DeliveryStore,
@@ -61,6 +62,45 @@ from .store import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _follow_from(
+    claim, *, now_override: float | None = None, first_seen: float | None = None
+) -> dict:
+    """The takeover identity of a head (a JobClaim or a DeadLetter).
+
+    ``first_seen`` is the instant a takeover is ramp-held from; a
+    dead-letter always takes one so its abandoned money can age first.
+    """
+    pass_mode = getattr(claim, "pass_mode", "single")
+    if first_seen is None and now_override is not None:
+        first_seen = now_override
+    return {
+        "repo": claim.repo,
+        "number": claim.number,
+        "head_sha": claim.head_sha,
+        "installation_id": claim.installation_id,
+        "pass_mode": pass_mode,
+        "allow_draft": bool(getattr(claim, "allow_draft", False)),
+        "first_seen": first_seen,
+        # #2101 (Pascal review): the retired incarnation's job id is
+        # the per-incarnation nonce that keeps each takeover a distinct
+        # delivery — a stable id would make a second takeover of the
+        # same head dedupe onto the first and strand it — while a
+        # retry of THIS follow-up (the enqueue rolled back) still
+        # dedupes on the same id.
+        "nonce": claim.job_id,
+    }
+
+
+def _takeover_delivery_id(follow: dict) -> str:
+    """Stable within one follow-up, distinct across incarnations (#2101)."""
+    return (
+        f"takeover:{follow['repo']}#{follow['number']}:"
+        f"{follow['head_sha']}:{follow['nonce']}"
+    )
+
+
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
 # extends a claim beyond max(4 * lease_seconds, this) total (#67 review).
 _MAX_TOTAL_LEASE_S = 3600.0
@@ -135,6 +175,29 @@ _RECONCILE_PAIR_MAX_BACKOFF_S = 3600.0
 # half the store's 60s staleness threshold, so a worker busy on a long
 # review stays visibly alive instead of flapping worker_alive=false.
 _HEARTBEAT_REFRESH_S = 30.0
+
+# #2098/#2101: how long a send that may still be in flight may hold the
+# job before the worker finishes the incarnation as blocked and re-queues
+# the head itself. Must stay well under RESURRECTION_ORPHAN_MIN_AGE_S
+# (3600s) so the blocked row — its aged reservation, its not-sent
+# evidence — is exactly what the sweep and same-head redeliveries retry,
+# while a hung provider send cannot pin the PR through a process restart
+# (the send stale-monitor waits out the request deadline and then the
+# lease, and the user is told "in progress" the whole time).
+ATTEMPT_HOLD_S = 1200.0
+# How long a takeover job (a spawned row carrying received_at) is held
+# back from claiming (#2101). The hold lets a PR whose abandoned
+# incarnation left an unresolvable ``reserved`` row age into a scope
+# where a webhook redelivery can price it at the reservation bound
+# (:data:`RESURRECTION_ORPHAN_MIN_AGE_S`) before the takeover can run.
+# The 4000s long-listing limit is the tightest bound GitHub enforces on
+# a delivery, so a retried redelivery can still arrive inside the hold.
+_TAKEOVER_RAMP_S = 1800.0
+# Outcomes of _run_claimed that already have a next pass on the same
+# job, so handing the head on would duplicate the work (#2101).
+_NO_TAKEOVER_STATUSES = frozenset(
+    {"post_uncertain", "retry_later", "blocked", "skipped", "posting"}
+)
 
 
 _MAX_POLL_SECONDS = 3600.0
@@ -530,6 +593,8 @@ class DeliveryWorker:
         review_body: str = "",
         comment_body: str = "",
         retention_days: float | None = None,
+        attempt_hold_s: float | None = None,
+        takeover_ramp_s: float | None = None,
     ):
         budget = self._validate_budget(budget_usd)
         if (
@@ -568,16 +633,52 @@ class DeliveryWorker:
         self.budget_usd = budget
         self.max_completion_tokens = max_completion_tokens
         self.dry_run = dry_run
+        if attempt_hold_s is not None and (
+            isinstance(attempt_hold_s, bool)
+            or not isinstance(attempt_hold_s, (int, float))
+            or not math.isfinite(attempt_hold_s)
+            or attempt_hold_s <= 0
+        ):
+            raise ValueError("attempt_hold_s must be a finite positive number")
+        # #2098/#2101: the leash on one incarnation (see ATTEMPT_HOLD_S);
+        # never longer than half the resurrection bound, or the block it
+        # leaves could never be aged into a resurrection.
+        self.attempt_hold_s = min(
+            ATTEMPT_HOLD_S if attempt_hold_s is None else float(attempt_hold_s),
+            RESURRECTION_ORPHAN_MIN_AGE_S / 2,
+        )
+        if takeover_ramp_s is not None and (
+            isinstance(takeover_ramp_s, bool)
+            or not isinstance(takeover_ramp_s, (int, float))
+            or not math.isfinite(takeover_ramp_s)
+            or takeover_ramp_s < 0
+        ):
+            raise ValueError("takeover_ramp_s must be a finite non-negative number")
+        self.takeover_ramp_s = (
+            _TAKEOVER_RAMP_S if takeover_ramp_s is None else float(takeover_ramp_s)
+        )
         self.lease_seconds = lease_seconds
         self.review_body = review_body
         self.comment_body = comment_body
         self.retention_days = retention_days
         self._last_retention_at: float | None = None
+        # A takeover the last claimed tick left for this one (#2101).
+        self._follow_up: tuple[dict, str] | None = None
         self._last_reconcile_at: float | None = None
         self._reconcile_cursor: int = 0
         self._reconcile_pair_failures: dict[tuple[str, int], int] = {}
         self._reconcile_pair_next_try: dict[tuple[str, int], float] = {}
         self._reconcile_retry: list[tuple[str, int]] = []
+        # The lease this worker's review thread still holds (#2101): the
+        # hold may restamp the row, so the claim's original expiry can
+        # no longer answer whether the lease is ours.
+        self._gate_claim: JobClaim | None = None
+        self._gate_lease_token: str = ""
+        # The attempt hold of a claimed tick (#2098/#2101): created in
+        # _run_held, None when the tick never claimed a job.
+        self._handle_lock: threading.Lock | None = None
+        self._handle_expired = False
+        self._handle_claim: JobClaim | None = None
 
     @staticmethod
     def _validate_budget(budget_usd) -> Decimal:
@@ -599,11 +700,29 @@ class DeliveryWorker:
         return budget
 
     def run_once(
-        self, *, worker_id: str = "review-worker", now: float | None = None
+        self,
+        *,
+        worker_id: str = "review-worker",
+        now: float | None = None,
+        reclaim: bool = True,
+        ready_now: frozenset[str] = frozenset(),
     ) -> dict | None:
+        """One tick: heartbeat, maintenance, claim, run, finish (#103).
+
+        `ready_now` names spawned rows this tick may claim ahead of their
+        ramp (the head's own dead-letter replacement). `reclaim` is set
+        by the pass that runs the takeover a dead letter or a lapped hold
+        just offered, with the ramp left to a later scan.
+        """
         current = time.time() if now is None else float(now)
         self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
+        # #2101: a follow-up left by the previous tick means the
+        # incarnation it lapped is gone (see _launch_after_leash). It is
+        # cleared only once it has actually been (re)queued: a tick that
+        # claims a job, or that returns without reclaiming, must leave
+        # the mark in place for the next tick instead of dropping it.
+        follow_up = self._follow_up
         self._maybe_reconcile(current)
         self._drain_commands()
         dead_lettered: list[DeadLetter] = []
@@ -617,15 +736,45 @@ class DeliveryWorker:
             now=claim_now,
             lease_seconds=self.lease_seconds,
             dead_lettered=dead_lettered,
+            takeover_not_before=claim_now - self.takeover_ramp_s,
+            ignore_takeover_ramp=not reclaim,
+            ignore_takeover_ramp_rows=set(ready_now),
         )
         # Jobs this scan dead-lettered exhausted their attempts without
         # ever finishing; their last posted status is still `pending`.
         # Post the terminal failure status once per job (#359).
         for dead in dead_lettered:
             self._post_dead_letter_status(dead)
+        if claim is None and not reclaim:
+            return None
         if claim is None:
+            # #2098/#2101: a dead-letter ends an incarnation that will
+            # never move again (``failed`` waits for the next event, and
+            # a superseded head never gets one), so the head is offered
+            # again as a takeover. A head whose last attempt may still be
+            # billed is held for one ramp; the others are claimed by this
+            # very tick (reclaim=True), so the PR is not left waiting.
+            ready = self._requeue_dead_letters(dead_lettered)
+            if follow_up is not None:
+                queued = self._enqueue_follow_up(*follow_up)
+                if not queued:
+                    return None
+                # The mark is delivered: clear it before the recursive
+                # claim pass so the re-claimed row does not re-enqueue.
+                self._follow_up = None
+                ready.update(queued)
+            if ready:
+                # The head is queued again: claim it now, with the ramp
+                # left to the scan that would otherwise be behind it.
+                return self.run_once(
+                    worker_id=worker_id,
+                    now=current,
+                    reclaim=False,
+                    ready_now=frozenset(ready),
+                )
             return None
         stop_renewal = threading.Event()
+        stop_renewal.handle_depth = 1
         renewal = threading.Thread(
             target=self._renew_lease_loop,
             args=(claim, stop_renewal, worker_id),
@@ -633,10 +782,118 @@ class DeliveryWorker:
         )
         renewal.start()
         try:
-            return self._run_claimed(claim, current)
+            result = self._run_claimed(claim, current)
+            if getattr(self, "_handle_expired", False) and (
+                getattr(self, "_handle_claim", None) == claim
+            ):
+                # The hold retired the incarnation, not this result: its
+                # own thread already offered the head, so only the
+                # terminal status is left to publish.
+                result = {
+                    "job_id": claim.job_id,
+                    "status": "blocked",
+                    "reason": "attempt timed out",
+                }
+            else:
+                if result is not None:
+                    self._launch_after_leash(claim, current, result)
+            return result
         finally:
+            stop_renewal.handle_depth = 0
             stop_renewal.set()
             renewal.join(timeout=1)
+
+    def _launch_after_leash(self, claim: JobClaim, now: float, result: dict) -> None:
+        """Hand a head on after an incarnation that may have leaked (#2101).
+
+        A lease holder that vanished mid-send leaves a ``reserved`` row
+        nobody can vouch for. Normally it is aged into a scope where a
+        webhook redelivery prices it as an orphan (:data:`RESURRECTION_
+        ORPHAN_MIN_AGE_S`). But ``failed`` waits for the next event and
+        nothing ever arrives for a head nobody is looking at, so the PR
+        would keep a ``blocked`` status and an open reservation until
+        the PR is pushed to again.
+
+        The reclaimed head gets a takeover job (``spawn``): ``received_at``
+        puts its delivery row outside the per-head unique tuple, while
+        the row it replaces keeps its state and ledger untouched, with
+        the first reservation still released at ``0`` because nothing was
+        ever sent. A takeover row is then skipped by the claim scan until
+        it is :data:`_TAKEOVER_RAMP_S` old, so the head's lost send is
+        priced as an orphan before anyone can claim it again. Once that
+        has happened it is claimed and reviewed normally. A later webhook
+        for the head still finds the row and resurrects it (an exact
+        replay still dedupes), so the sweep never stamps a twin.
+        """
+        if self.dry_run or not claim.attempt:
+            return
+        if result.get("status") in _NO_TAKEOVER_STATUSES:
+            # These get another pass on the same job: the claim scan's
+            # lease recovery (post_uncertain -> posting), the retry_later
+            # backoff, and the attempt hold's own re-queue.
+            return
+        try:
+            leftover = self.store.head_leftover(
+                claim.repo,
+                claim.number,
+                claim.head_sha,
+                pass_mode=claim.pass_mode,
+            )
+        except Exception as exc:  # noqa: BLE001 — the sweep retries later
+            logger.warning(
+                "leftover check for %s#%s failed (%s)", claim.repo, claim.number, exc
+            )
+            return
+        if leftover is None or not leftover["released_attempts"]:
+            # Every attempt is accounted for: nothing can be priced
+            # twice, so the head can be offered again at once.
+            follow = _follow_from(claim)
+        else:
+            follow = _follow_from(claim, first_seen=now)
+        reason = (result.get("reason") or result.get("status") or "").split(":")[0]
+        self._enqueue_follow_up(follow, reason)
+
+    def _enqueue_follow_up(self, follow: dict, reason: str) -> set[str]:
+        """Queue one head as a takeover job.
+
+        The delivery id carries the retired incarnation's nonce, so a
+        second takeover of the same head is a new delivery while a
+        retried mark of this one still dedupes; ``received_at`` makes it
+        a spawn, so it never collides with the row it replaces.
+        """
+        delivery_id = _takeover_delivery_id(follow)
+        try:
+            queued = self.store.enqueue_review(
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                repo=follow["repo"],
+                number=follow["number"],
+                head_sha=follow["head_sha"],
+                installation_id=follow["installation_id"],
+                prompt_version=PROMPT_VERSION,
+                pass_mode=follow["pass_mode"],
+                allow_draft=follow["allow_draft"],
+                spawn=True,
+                **(
+                    {"received_at": follow["first_seen"]}
+                    if follow.get("first_seen") is not None
+                    else {}
+                ),
+            )
+            return {queued.job_id} if queued.created else set()
+        except Exception as exc:  # noqa: BLE001 — the sweep/next tick retries
+            logger.warning(
+                "takeover of %s#%s@%s (%s) failed (%s)",
+                follow["repo"],
+                follow["number"],
+                follow["head_sha"][:8],
+                reason,
+                exc,
+            )
+            # Keep the mark: the next unclaimed tick retries it.
+            if self._follow_up is None:
+                self._follow_up = (follow, reason)
+            return set()
 
     def _record_heartbeat(self, worker_id: str, now: float) -> None:
         """Refresh this worker's liveness row (#568).
@@ -932,6 +1189,8 @@ class DeliveryWorker:
         renewal keeps its lease_seconds/3 cadence unchanged.
         """
         interval = max(0.05, self.lease_seconds / 3)
+        # Never sleep past a renewal: slice at the heartbeat cadence,
+        # capped by the renewal interval itself.
         slice_s = min(interval, _HEARTBEAT_REFRESH_S)
         deadline = time.monotonic() + max(4 * self.lease_seconds, _MAX_TOTAL_LEASE_S)
         next_renewal = time.monotonic() + interval
@@ -1077,7 +1336,7 @@ class DeliveryWorker:
                 # Fresh job: make the queued/running state visible on the
                 # PR immediately, before the (slow) model work starts.
                 self._post_review_status(claim, "pending", "Pascal review in progress")
-                result = self._review(claim, current)
+                result = self._run_held(claim, current)
             self._post_result_status(claim, result)
             return result
         except SpendAttemptUnsettled as exc:
@@ -1142,6 +1401,15 @@ class DeliveryWorker:
                 UnpriceableRoute: "unpriceable route",
                 SpendBreachError: "budget exceeded",
             }.get(type(exc), type(exc).__name__)
+            if isinstance(exc, UnpriceableRoute) and self._proved_not_sent(claim):
+                # #2098 review: every send this incarnation attempted was
+                # refused provably before dispatch (a free endpoint's 429,
+                # a 404), and the price bound that refused the route can
+                # only be checked before sending. Nothing was billed and
+                # no answer is owed, so the truthful reason is the
+                # transient refusal — an operator reading the job must
+                # not be sent looking for a config bug.
+                reason = "route refused every send before it was dispatched"
             self._post_review_status(
                 claim, "failure", f"Pascal review blocked: {reason}"
             )
@@ -1430,16 +1698,284 @@ class DeliveryWorker:
             entries.append(entry)
         return entries
 
-    def _finish(self, claim: JobClaim, *, now: float, state: str = "complete") -> bool:
+    def _proved_not_sent(self, claim: JobClaim) -> bool:
+        """True when every spend attempt of the job was provably not sent."""
+        try:
+            attempts = self.store.spend_attempts(claim.job_id)
+        except Exception:  # noqa: BLE001 — evidence only refines a message
+            return False
+        return bool(attempts) and all(
+            attempt.get("state") == "not_sent" for attempt in attempts
+        )
+
+    def _run_held(self, claim: JobClaim, now: float) -> dict:
+        """Review the job, but never past ATTEMPT_HOLD_S (#2098/#2101).
+
+        #2098 measured what a send that hangs costs: every PR behind it
+        keeps a ``pending`` status, and its own head never gets the
+        review. The route chain the engine walks can spend its whole
+        time in one dispatch without a Python-level return (a stream
+        that trickles bytes resets every read timeout), so no per-read
+        bound is enough — the review runs on a side thread and the hold
+        answers for it. At ATTEMPT_HOLD_S the incarnation is retired
+        ``blocked`` and the head is offered again as a takeover job; the
+        abandoned thread cannot finish a row it no longer owns, and any
+        reservation it left is settled at the orphan bound (or found by
+        the next claim's stale monitor), so the budget is never silently
+        lost.
+        """
+        hold = self.attempt_hold_s
+        self._handle_lock = threading.Lock()
+        self._handle_expired = False
+        self._handle_claim = claim
+        # A review runs on a side thread, so its per-job handles must
+        # look like this job's (the worker is one tick deep, but a
+        # previous tick's values must never outlive it).
+        self._gate_claim = claim
+        self._gate_lease_token = claim.lease_token
+        stop_gate = threading.Event()
+        renewed = threading.Event()
+        # The review's own result, shared with this thread's answer so a
+        # review that returned just inside the hold is never dropped.
+        outcome: dict = {}
+        gate = threading.Thread(
+            target=self._hold_loop,
+            args=(claim, hold, stop_gate, renewed),
+            daemon=True,
+        )
+        gate.start()
+        # The review runs a side thread so the hold answers for a send
+        # that never returns: a bound must cover a session that hangs
+        # without any Python-level progress, and a thread cannot be
+        # interrupted, so the abandoned one is left to its own devices.
+        def run_review() -> None:
+            try:
+                outcome["result"] = self._review(claim, now)
+            except BaseException as exc:  # noqa: BLE001 — re-raised on the tick
+                # The tick owns every refusal (deterministic blocks,
+                # retry_later, lease loss): a side thread must hand it
+                # back, never swallow it or report itself as an uncaught
+                # thread exception.
+                outcome["error"] = exc
+
+        runner = threading.Thread(target=run_review, daemon=True)
+        runner.start()
+        # Whichever comes first: the review returns, or the hold retires
+        # the incarnation. Waiting on the hold's own event (not a join)
+        # keeps the bound even if a backend call inside it blocks.
+        deadline = time.monotonic() + hold + 60.0
+        while not outcome and not renewed.is_set():
+            if time.monotonic() >= deadline:
+                break
+            renewed.wait(0.02)
+        stop_gate.set()
+        if "result" in outcome or "error" in outcome:
+            gate.join(timeout=1)
+            runner.join()
+            if "error" in outcome:
+                raise outcome["error"]
+            return outcome["result"]
+        with self._handle_lock:
+            handed_over = self._handle_expired
+        if not handed_over:
+            # The review did not return and the hold never ran (a store
+            # outage inside it): give it back to the queue rather than
+            # answer for work nobody measured.
+            gate.join(timeout=1)
+            return {
+                "job_id": claim.job_id,
+                "status": "retry_later",
+                "reason": "attempt hold did not retire the incarnation",
+            }
+        gate.join(timeout=5)
+        # The incarnation is blocked and its head handed on; the thread
+        # that was still inside the call cannot finish the row it no
+        # longer owns, and anything it reserved is settled by the sweep.
+        self._stale_monitor(claim)
+        return {
+            "job_id": claim.job_id,
+            "status": "blocked",
+            "reason": "attempt timed out",
+        }
+
+    def _stale_monitor(self, claim: JobClaim) -> None:
+        """Report a send that was abandoned mid-call (#2098/#2101).
+
+        Content-identical retries of the same fingerprint make an
+        abandoned send safe (one may land, never two), so there is
+        nothing to undo; what the operator needs is a record that the
+        attempt is unaccounted for until the sweep settles it.
+        """
+        try:
+            rows = [
+                attempt
+                for attempt in self.store.spend_attempts(claim.job_id)
+                if attempt["state"] == "reserved"
+            ]
+        except Exception as exc:  # noqa: BLE001 — reporting only
+            logger.warning("reservation check for %s failed (%s)", claim.job_id, exc)
+            return
+        for attempt in rows:
+            logger.warning(
+                "review job %s abandoned a send (%s, $%s reserved); it is settled "
+                "as an orphan or by the next claim's monitor",
+                claim.job_id,
+                attempt["attempt_id"],
+                attempt["reserved_usd"],
+            )
+
+    def _hold_loop(
+        self,
+        claim: JobClaim,
+        hold: float,
+        stop: threading.Event,
+        renewed: threading.Event,
+    ) -> None:
+        """Enforce ATTEMPT_HOLD_S: block the incarnation and offer the head."""
+        if stop.wait(hold):
+            return
+        with self._handle_lock:
+            if self._handle_expired:
+                return
+            self._handle_expired = True
+        # Everything below can block on the store; the review thread is
+        # waiting on `renewed`, so nothing may raise past this point.
+        try:
+            self._retire_on_hold(claim, hold)
+        finally:
+            renewed.set()
+
+    def _retire_on_hold(self, claim: JobClaim, hold: float) -> None:
+        """Hand the head on, then retire the incarnation that ran past its hold."""
+        logger.warning(
+            "review job %s exceeded the %.0fs attempt hold; offering the head",
+            claim.job_id,
+            hold,
+        )
+        # The head is offered as a spawned takeover row, which lives
+        # outside the per-head unique tuple, so this works before the
+        # incarnation is retired. Ordering matters: a takeover claimed
+        # the moment the row is blocked could enter the claim scan while
+        # this row still holds the tuple and be spawned away instead.
+        self._enqueue_follow_up(_follow_from(claim), "attempt_hold")
+        # The claim scan drops a `processing` row whose lease_until is in
+        # the past, and a renewal that was already lost would otherwise
+        # race the hold: restamp before retiring. The stamp only extends
+        # a claim this worker still owns.
+        try:
+            self.store.renew_lease(
+                claim.job_id,
+                claim.lease_token,
+                lease_seconds=max(self.lease_seconds, 60.0),
+            )
+        except Exception as exc:  # noqa: BLE001 — finish re-checks the token
+            logger.debug("hold renewal for %s failed (%s)", claim.job_id, exc)
+        retired = False
+        try:
+            retired = self.store.finish(
+                claim.job_id, claim.lease_token, state="blocked"
+            )
+        except Exception as exc:  # noqa: BLE001 — the state is still reported
+            logger.warning("attempt-hold finish for %s failed (%s)", claim.job_id, exc)
+        if not retired:
+            # The lease already went (a lost renewal, or the scan
+            # reclaimed it): the row is not ours to retire.
+            logger.warning("attempt-hold lost the lease for %s", claim.job_id)
+        # No terminal status here: the scan that reads the hold's answer
+        # posts it from the result (two posts would race).
+
+    def _requeue_dead_letters(self, dead_letters: list[DeadLetter]) -> set[str]:
+        """Give each head this scan dead-lettered a takeover (#2101).
+
+        The retirement ends an incarnation that will never move again
+        (``failed`` waits for the next event, and a superseded head never
+        gets one), so the head is offered again. The already-queued twin
+        a redelivery may have built is simply claimed first; whatever the
+        retired incarnation leaves reserved is settled by #1838's sweep
+        at the reservation bound, exactly as a crash is. Returns the job
+        ids queued, which this tick may claim ahead of their ramp (the
+        head's own replacement never outbids anything new).
+        """
+        ready: set[str] = set()
+        for dead in dead_letters:
+            # A job reclaimed from an expired lease never reached its
+            # send in this incarnation (a live one keeps its lease); the
+            # rows it leaves are provably nothing and are retired so the
+            # head is offered at once instead of an hour from now.
+            try:
+                self.store.dead_letter_settlement(dead, reap=True)
+            except Exception as exc:  # noqa: BLE001 — the sweep retries later
+                logger.warning("settling dead-letter %s failed (%s)", dead.job_id, exc)
+            # A dead letter always takes a ramp origin: its last
+            # attempt may still be billable for one interval.
+            follow = _follow_from(dead, first_seen=time.time())
+            delivery_id = _takeover_delivery_id(follow)
+            try:
+                queued = self.store.enqueue_review(
+                    delivery_id=delivery_id,
+                    payload_sha256=hashlib.sha256(
+                        delivery_id.encode("utf-8")
+                    ).hexdigest(),
+                    repo=follow["repo"],
+                    number=follow["number"],
+                    head_sha=follow["head_sha"],
+                    installation_id=follow["installation_id"],
+                    # The takeover's ramp starts where the dead letter
+                    # did: the time the head was first seen failing.
+                    received_at=follow["first_seen"],
+                    prompt_version=PROMPT_VERSION,
+                    pass_mode=follow.get("pass_mode") or "single",
+                    allow_draft=bool(follow.get("allow_draft")),
+                    spawn=True,
+                )
+            except Exception as exc:  # noqa: BLE001 — the sweep retries later
+                logger.warning(
+                    "takeover of %s#%s@%s (dead_letter) failed (%s)",
+                    follow["repo"],
+                    follow["number"],
+                    follow["head_sha"][:8],
+                    exc,
+                )
+                continue
+            if queued.created:
+                ready.add(queued.job_id)
+        return ready
+
+    def _finish(
+        self,
+        claim: JobClaim,
+        *,
+        now: float,
+        state: str = "complete",
+        reason: str = "",
+    ) -> bool:
         """Checked finish (#68): False means the lease was lost.
 
         `store.finish` only updates while this worker still owns a
         live lease; ignoring its result let a stale worker report
         posted/complete after another worker reclaimed the job.
         """
-        finished = self.store.finish(
-            claim.job_id, claim.lease_token, now=now, state=state
-        )
+        if (handle := getattr(self, "_handle_lock", None)) is not None:
+            with handle:
+                if self._gate_claim == claim and self._handle_expired:
+                    # The attempt hold already retired (blocked) and
+                    # handed the head on; a late result must not
+                    # overwrite that row's state.
+                    logger.warning(
+                        "dropping the result of retired job %s", claim.job_id
+                    )
+                    return False
+        token = claim.lease_token
+        if token == self._gate_lease_token:
+            # The renewal thread may have restamped the row past the
+            # tick's timestamp: judge the lease against the clock.
+            finished = self.store.finish(claim.job_id, token, state=state)
+        else:
+            finished = self.store.finish(claim.job_id, token, now=now, state=state)
+        if not finished and token == self._gate_lease_token:
+            # The fake-clock seam: a test may drive a tick's stamp past
+            # the real clock, which no renewal could have reached.
+            finished = self.store.finish(claim.job_id, token, now=now, state=state)
         if not finished:
             logger.warning("lost lease finishing job %s state=%s", claim.job_id, state)
         return finished
