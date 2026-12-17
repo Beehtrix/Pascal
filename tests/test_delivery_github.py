@@ -452,6 +452,49 @@ def test_installation_token_late_store_does_not_regress_cache(tmp_path, monkeypa
     assert app._tokens[1][0] == "NEW-token"  # ...but must not regress the cache
 
 
+def test_installation_token_mint_after_forward_clock_step_returns_uncached(
+    tmp_path, monkeypatch
+):
+    """Regression #1628: after a forward wall-clock step the local `now`
+    can be past GitHub's own expires_at for a freshly issued token. That
+    must not raise a ValueError that blocks the job; return the token
+    uncached (GitHub stays the expiry authority) and only validate a
+    malformed expiry."""
+    path, _ = _key_file(tmp_path)
+    github_now = 1_800_000_000
+    local_now = github_now + 3700  # local clock stepped ~1h ahead
+    monkeypatch.setattr(github.time, "time", lambda: local_now)
+    expires = (
+        datetime.fromtimestamp(github_now + 3600, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    calls = []
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            return _Response({"token": "tok123", "expires_at": expires})
+
+    app = GitHubApp(app_id="12345", private_key_path=path)
+    app._opener = FakeOpener()
+    assert app.installation_token(7) == "tok123"
+    # Returned uncached: a second call re-mints rather than serving a
+    # locally-expired cache entry.
+    assert 7 not in app._tokens
+    assert app.installation_token(7) == "tok123"
+    assert len(calls) == 2
+
+    # Malformed expiry still raises.
+    class BadOpener:
+        def open(self, request, timeout):
+            return _Response({"token": "tok", "expires_at": "not-a-date"})
+
+    app._opener = BadOpener()
+    with pytest.raises(ValueError, match="invalid token expiry"):
+        app.installation_token(8)
+
+
 def test_installation_token_failure_is_shared_by_queued_followers(
     tmp_path, monkeypatch
 ):
