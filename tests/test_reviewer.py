@@ -2047,3 +2047,28 @@ def test_to_comment_keeps_suggestion_only_and_reasoning_only_findings():
     )
 
 
+def test_dedupe_comments_is_severity_first_not_confidence_only():
+    """#1606: per-file mode unions batches through _dedupe_comments; a
+    confident minor must not silently replace a same-line blocker."""
+    from engine.schema import Comment
+    from engine.reviewer import _dedupe_comments
+
+    minor = Comment("src/a.py", 5, "minor", "style", "minor wording", "b", 0.99)
+    blocker = Comment("src/a.py", 5, "blocker", "correctness", "real bug", "b", 0.80)
+    for pair in ([minor, blocker], [blocker, minor]):
+        kept = _dedupe_comments(pair)
+        assert kept == [blocker], kept
+        assert kept[0].severity == "blocker"
+
+
+def test_dedupe_comments_tie_on_severity_keeps_more_confident():
+    """Same severity still prefers higher confidence; tie keeps the first."""
+    from engine.schema import Comment
+    from engine.reviewer import _dedupe_comments
+
+    low = Comment("src/a.py", 5, "major", "correctness", "t", "b", 0.60)
+    high = Comment("src/a.py", 5, "major", "correctness", "t", "b", 0.90)
+    assert _dedupe_comments([low, high]) == [high]
+    assert _dedupe_comments([high, low]) == [high]
+
+
