@@ -269,8 +269,14 @@ class GitHubApp:
             expiry = expiry_dt.timestamp()
         except (ValueError, OverflowError) as exc:
             raise ValueError("GitHub returned an invalid token expiry") from exc
-        if expiry <= now + _TOKEN_SKEW_S:
-            raise ValueError("GitHub returned a token that is already expiring")
+        # #1628: the local clock is not authoritative for a token GitHub
+        # just issued. After a forward wall-clock step, `now` can be past
+        # GitHub's own expiry while GitHub still honors the token; raising
+        # here turned that into a raw ValueError the worker blocked the
+        # job on. Return such a token uncached instead — GitHub stays the
+        # expiry authority and a genuinely dead token simply 401s on
+        # first use.
+        cacheable = expiry > now + _TOKEN_SKEW_S
         with self._lock:
             # Success clears any stale failure record for this
             # installation (#1711 review): a delayed follower holding
@@ -285,9 +291,10 @@ class GitHubApp:
             # #1664: store only if fresher — an evicted-generation
             # holder completing late must not overwrite a fresher
             # cached token with an earlier-expiring one.
-            existing = self._tokens.get(installation_id)
-            if existing is None or expiry > existing[1]:
-                self._tokens[installation_id] = (token, expiry)
+            if cacheable:
+                existing = self._tokens.get(installation_id)
+                if existing is None or expiry > existing[1]:
+                    self._tokens[installation_id] = (token, expiry)
         return token
 
     @staticmethod
