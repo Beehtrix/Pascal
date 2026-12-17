@@ -1020,15 +1020,18 @@ class DeliveryWorker:
             # therefore always moves forward and never wraps to offset.
             if ordered_new:
                 positions = {pair: i for i, pair in enumerate(ordered)}
-                last = max(positions[pair] for pair in ordered_new)
-                next_cursor = (offset + last + 1) % total
-                self._reconcile_cursor = (
-                    next_cursor if next_cursor != offset else (offset + 1) % total
-                )
+                advance = max(positions[pair] for pair in ordered_new) + 1
+                # Clamp the advance to a single position should it ever
+                # reach the end of the rotated ordering (which would wrap
+                # the cursor back onto offset and stall the sweep).
+                if advance >= total:
+                    advance = 1
+                self._reconcile_cursor = (offset + advance) % total
             else:
-                # Every slot was carried; still rotate so other repos
-                # are not starved by permanently failing pairs.
-                self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
+                # Every slot was carried; still rotate by one position so
+                # other repos are not starved by permanently failing
+                # pairs, without striding past unscanned ones.
+                self._reconcile_cursor = (offset + 1) % total
         failed_repos: list[tuple[str, int]] = []
         for repo, installation_id in window:
             # Enqueue budget spent: stop listing further repos too, not

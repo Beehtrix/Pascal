@@ -6723,6 +6723,44 @@ def test_reconcile_cursor_always_advances_for_any_carried_layout(tmp_path):
         assert len(github.list_calls) <= worker_module._RECONCILE_MAX_REPOS
 
 
+def test_reconcile_all_carried_window_advances_one_position(tmp_path):
+    """#2114 (Pascal review): when every window slot is carried the sweep
+    consumed no ordered entry, so it must advance the cursor by one
+    position instead of its full 20-slot stride (which would skip
+    rotating positions and starve repos behind them)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i in range(21):
+        store.enqueue_review(
+            delivery_id=f"seed-{i}",
+            payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}",
+            number=1,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v15",
+            pass_mode="single",
+        )
+    known = store.known_repos()
+    github = _ListFakeGitHub({})
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    now = time.time()
+    carried = known[: worker_module._RECONCILE_MAX_REPOS]
+    worker._reconcile_retry = carried
+    worker._reconcile_pair_next_try = {
+        pair: now + 10_000.0 for pair in carried
+    }
+    worker._reconcile_cursor = 5
+    worker._maybe_reconcile(now)
+    assert worker._reconcile_cursor == 6
+    assert github.list_calls == []
+
+
 def test_reconcile_survives_has_other_prompt_version_jobs_failure(
     tmp_path, monkeypatch
 ):
