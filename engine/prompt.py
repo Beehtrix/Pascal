@@ -688,49 +688,49 @@ def _rules_payload(rules: list | None) -> list[dict]:
     for rule in rules:
         if remaining <= 0:
             break
-        if isinstance(rule, dict):
-            # (#1937) Require strings instead of str()-coercing: coercion
-            # launders malformed values into prompt text and a huge-int
-            # value raises the digit-limit ValueError past the boundary.
-            text = rule.get("text")
-            source = rule.get("source")
-            if text is None:
-                text = ""
-            if source is None:
-                source = ""
-            if not isinstance(text, str) or not isinstance(source, str):
-                continue
-            if not text:
-                continue
-            entry = {
-                "source": source,
-                "text": text,
-            }
-            raw_paths = rule.get("paths")
-            if isinstance(raw_paths, (list, tuple)):
-                paths = [
-                    p[:MAX_RULE_PATH_CHARS]
-                    for p in raw_paths[:MAX_RULE_PATHS]
-                    if isinstance(p, str) and p
-                ]
-                if paths:
-                    entry["paths"] = paths
-            severity = rule.get("severity")
-            if isinstance(severity, str) and severity:
-                entry["severity"] = severity
-        else:
+        if not isinstance(rule, dict):
+            # Materialize a Rule / as_payload() object, then re-validate
+            # its dict through the same prompt-boundary guards below
+            # (#2049): as_payload() output is not trusted (bare-string
+            # or uncapped paths, non-str severity).
             as_payload = getattr(rule, "as_payload", None)
             if not callable(as_payload):
                 continue
             try:
-                entry = as_payload()
+                rule = as_payload()
             except Exception:
                 continue
-            if not isinstance(entry, dict):
+            if not isinstance(rule, dict):
                 continue
-            entry = dict(entry)
-            if not isinstance(entry.get("text"), str) or not entry["text"]:
-                continue
+        # (#1937) Require strings instead of str()-coercing: coercion
+        # launders malformed values into prompt text and a huge-int
+        # value raises the digit-limit ValueError past the boundary.
+        text = rule.get("text")
+        source = rule.get("source")
+        if text is None:
+            text = ""
+        if source is None:
+            source = ""
+        if not isinstance(text, str) or not isinstance(source, str):
+            continue
+        if not text:
+            continue
+        entry = {
+            "source": source,
+            "text": text,
+        }
+        raw_paths = rule.get("paths")
+        if isinstance(raw_paths, (list, tuple)):
+            paths = [
+                p[:MAX_RULE_PATH_CHARS]
+                for p in raw_paths[:MAX_RULE_PATHS]
+                if isinstance(p, str) and p
+            ]
+            if paths:
+                entry["paths"] = paths
+        severity = rule.get("severity")
+        if isinstance(severity, str) and severity:
+            entry["severity"] = severity
         kept = entry["text"][: min(MAX_RULE_TEXT_CHARS, remaining)]
         if not kept:
             continue
