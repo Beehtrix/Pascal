@@ -4810,3 +4810,213 @@ def test_budgeted_429_still_retries_same_route_before_falling_through(
         (1, "good-model", "GoodProvider"),
     ]
     assert len(sleeps) == 2
+
+
+def _not_sent_429():
+    """A recoverable, provably-not-sent 429 from one budgeted route send."""
+    return SpendAttemptUnsettled(
+        "budgeted request may be billed; RateLimitError status=429; "
+        "reservation released",
+        recoverable=True,
+        status_code=429,
+        attempt_id="attempt-429",
+        not_sent_proof="RateLimitError status=429",
+    )
+
+
+def test_budgeted_chat_keeps_a_not_sent_429_over_a_later_unpriceable_route(
+    tmp_path, monkeypatch
+):
+    """Regression #2098: route 0 proves NOT SENT (429 — nothing billed)
+    and the last route is unpriceable (the crowllm/ernie shape). chat()
+    used to raise the LAST route's UnpriceableRoute, which the worker
+    maps to a permanent `blocked` job — the live chain that stranded
+    13 open PRs instead of retrying the clearing rate limit."""
+    routes = (
+        Route(
+            provider="local",
+            base_url="http://localhost:3001/v1",
+            api_key="key",
+            models=("local-model",),
+        ),
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("unpriceable-model",),
+        ),
+    )
+    store, job, budget, settings, calls = _budgeted_unpriceable_fixture(
+        tmp_path, monkeypatch, routes
+    )
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 1)
+    # The local route retries on its own budget now (#2070); pin one
+    # attempt per route so this test covers the chain's error selection.
+    monkeypatch.setattr(client_mod, "_route_attempts", lambda route, settings: 1)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        client_mod.providers, "direct_cost_bounds", lambda *a, **kw: _bound()
+    )
+    monkeypatch.setattr(client_mod.providers, "select_target", lambda *a, **kw: None)
+
+    def rate_limited_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        raise _not_sent_429()
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", rate_limited_route)
+
+    with pytest.raises(SpendAttemptUnsettled) as exc_info:
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.recoverable is True
+    assert calls == [(0, "local-model", "local")]
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+def test_budgeted_chat_not_sent_429_does_not_mask_later_nontransient_error(
+    tmp_path, monkeypatch
+):
+    """Review finding on #2100: chat() raised not_sent_err unconditionally
+    at the end, so a later route's genuine non-transient exception (an
+    auth/config failure, not UnpriceableRoute) was hidden behind route 0's
+    transient 429. Prefer the not-sent error only over UnpriceableRoute."""
+    routes = (
+        Route(
+            provider="local",
+            base_url="http://localhost:3001/v1",
+            api_key="key",
+            models=("local-model",),
+        ),
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("good-model",),
+        ),
+    )
+    store, job, budget, settings, calls = _budgeted_unpriceable_fixture(
+        tmp_path, monkeypatch, routes
+    )
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 1)
+    monkeypatch.setattr(client_mod, "_route_attempts", lambda route, settings: 1)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        client_mod.providers, "direct_cost_bounds", lambda *a, **kw: _bound()
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda base_url, models, *a, **kw: (models[0], "slug", 0.000002),
+    )
+
+    def mixed_routes(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        if route_index == 0:
+            raise _not_sent_429()
+        raise RuntimeError("authentication failed: bad api key")
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", mixed_routes)
+
+    with pytest.raises(RuntimeError, match="authentication failed"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+    # Route 0 (provably-not-sent 429) was tried, and the later route's
+    # authentication failure surfaced instead of being masked by the 429.
+    assert calls[0] == (0, "local-model", "local")
+    assert any(route_index == 1 for route_index, *_ in calls)
+
+
+def test_budgeted_call_route_keeps_a_not_sent_429_over_a_later_unpriceable_route(
+    tmp_path, monkeypatch
+):
+    """Regression #2098 (the _call_route leg): its budgeted loop walks
+    the rest of the chain itself, and raised the last route's
+    UnpriceableRoute while an earlier route had proved not sent."""
+    routes = (
+        Route(
+            provider="local",
+            base_url="http://localhost:3001/v1",
+            api_key="key",
+            models=("local-model",),
+        ),
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("unpriceable-model",),
+        ),
+    )
+    store, job, budget, settings, calls = _budgeted_unpriceable_fixture(
+        tmp_path, monkeypatch, routes
+    )
+    monkeypatch.setattr(client_mod, "MAX_ATTEMPTS", 1)
+    # The local route retries on its own budget now (#2070); pin one
+    # attempt per route so this test covers the chain's error selection.
+    monkeypatch.setattr(client_mod, "_route_attempts", lambda route, settings: 1)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        client_mod.providers, "direct_cost_bounds", lambda *a, **kw: _bound()
+    )
+    monkeypatch.setattr(client_mod.providers, "select_target", lambda *a, **kw: None)
+
+    def rate_limited_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        raise _not_sent_429()
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", rate_limited_route)
+
+    with pytest.raises(SpendAttemptUnsettled) as exc_info:
+        client_mod._call_route(
+            routes[0],
+            [{"role": "user", "content": "hi"}],
+            settings,
+            "local-model",
+            "local",
+            None,
+            "v5",
+            list(routes),
+            budget,
+            0,
+            None,
+        )
+
+    assert exc_info.value.status_code == 429
+    assert calls == [(0, "local-model", "local")]
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+
+
+def test_budgeted_chat_deterministic_refusal_still_raises_without_a_not_sent_route(
+    tmp_path, monkeypatch
+):
+    """#2098 twin guard: with no not-sent failure in the chain the last
+    route's deterministic refusal still propagates unchanged (#1980)."""
+    routes = (
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key",
+            models=("unpriceable-model",),
+        ),
+    )
+    store, job, budget, settings, calls = _budgeted_unpriceable_fixture(
+        tmp_path, monkeypatch, routes
+    )
+    monkeypatch.setattr(client_mod.providers, "select_target", lambda *a, **kw: None)
+
+    with pytest.raises(UnpriceableRoute, match="no eligible priced provider"):
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+
+    assert calls == []
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
