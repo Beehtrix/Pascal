@@ -374,6 +374,11 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received
     ON webhook_deliveries(received_at);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
     ON review_jobs(state, lease_until, created_at);
+-- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
+-- every sweep (#1793): a covering index lets that GROUP BY stream
+-- without scanning the whole ledger or building a temp B-tree.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_repo_install_updated
+    ON review_jobs(repo, installation_id, updated_at);
 CREATE TABLE IF NOT EXISTS review_budgets (
     job_id                   TEXT PRIMARY KEY REFERENCES review_jobs(job_id),
     limit_usd                TEXT NOT NULL,
@@ -447,6 +452,9 @@ CREATE TABLE IF NOT EXISTS pascal_commands (
 );
 CREATE INDEX IF NOT EXISTS idx_pascal_commands_pending
     ON pascal_commands(processed_at, created_at);
+-- Companion covering index for known_repos() (#1793).
+CREATE INDEX IF NOT EXISTS idx_pascal_commands_repo_install_created
+    ON pascal_commands(repo, installation_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source
     ON pascal_commands(repo, source_kind, source_comment_id)
     WHERE source_comment_id IS NOT NULL AND source_kind IS NOT NULL;
