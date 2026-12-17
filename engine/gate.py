@@ -268,6 +268,13 @@ def passes_gate(
     return True
 
 
+def _normalized_title(title: str) -> str:
+    """Canonical title identity: case-folded with internal whitespace
+    collapsed, matching worker._normalized_title / store.finding_clusters
+    (#2111)."""
+    return " ".join(title.lower().split())
+
+
 def dedupe(comments: Iterable[Comment]) -> list[Comment]:
     """Same file + (line within ±3 or identical title): keep the most severe, then the most confident.
 
@@ -294,7 +301,7 @@ def dedupe(comments: Iterable[Comment]) -> list[Comment]:
         # be on the SAME file — mirroring filter_expert_agreement
         # .agrees. A generic title ("Add tests") in another file is a
         # distinct finding, not a duplicate.
-        c_title = c.title.strip().lower()
+        c_title = _normalized_title(c.title)
         lines = kept_lines_by_path.get(c.path)
         line_clash = False
         if lines:
@@ -388,7 +395,7 @@ def filter_expert_agreement(
     by_title: dict[tuple[str, str], set[str]] = {}
     for o in attributed:
         by_path.setdefault(o.path, []).append((o.line, o.expert_origin))
-        t = o.title.strip().lower()
+        t = _normalized_title(o.title)
         if t:
             by_title.setdefault((o.path, t), set()).add(o.expert_origin)
     path_lines: dict[str, list[int]] = {}
@@ -404,7 +411,7 @@ def filter_expert_agreement(
             lo = bisect.bisect_left(lines, c.line - 3)
             hi = bisect.bisect_right(lines, c.line + 3)
             experts.update(exp for _, exp in pairs[lo:hi])
-        t = c.title.strip().lower()
+        t = _normalized_title(c.title)
         if t:
             experts.update(by_title.get((c.path, t), ()))
         return experts
