@@ -761,12 +761,12 @@ def _explicit_resurrect(store):
 
 
 def test_resurrection_settles_aged_orphaned_reservation_at_bound(tmp_path):
-    """#1838: resurrecting a blocked job whose block cause is an aged,
-    identity-less reserved spend attempt settles that orphan at its
-    reservation bound (money stays charged, fingerprint superseded),
+    """#1838/#2101: resurrecting a blocked job whose block cause is an
+    aged, identity-less reserved spend attempt settles that orphan at
+    its reservation bound (money stays charged, fingerprint superseded),
     so the fresh incarnation can send again instead of re-blocking
-    at the first reserve. A plain redelivery neither resurrects nor
-    settles."""
+    at the first reserve. A redelivery of the same head now resurrects
+    that aged shape itself (#2101) and settles the orphan on the way."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     first = _enqueue(store)
     store.set_review_budget(first.job_id, "0.50")
@@ -778,8 +778,8 @@ def test_resurrection_settles_aged_orphaned_reservation_at_bound(tmp_path):
         is True
     )
     _block_with_orphan(store, first.job_id, aged=True)
-    _enqueue(store, delivery_id="delivery-2", digest="b" * 64)
-    assert store.spend_attempts(first.job_id)[0]["state"] == "reserved"
+    redelivery = _enqueue(store, delivery_id="delivery-2", digest="b" * 64)
+    assert redelivery.job_id == first.job_id
 
     explicit = _explicit_resurrect(store)
     assert explicit.job_id == first.job_id and explicit.created is False
@@ -900,6 +900,180 @@ def test_reconcile_replay_resurrects_aged_unsettled_blocked_job(tmp_path):
     claim = store.claim_next(worker_id="w")
     assert claim is not None and claim.job_id == first.job_id
     assert claim.attempt == 1
+
+
+def _block_with_not_sent(store, job_id, *, aged, sends=3):
+    """Block a job (no result) leaving only provably-not-sent attempts
+    behind — the live #2098/#2101 rate-limited chain shape, where every
+    reservation was released before dispatch."""
+    import time
+
+    store.set_review_budget(job_id, "0.50")
+    for index in range(sends):
+        assert (
+            store.reserve_attempt(
+                job_id, f"ns-{index}", "0.10", request_fingerprint=str(index) * 64
+            )
+            is True
+        )
+        assert (
+            store.release_attempt(
+                job_id, f"ns-{index}", proof="RateLimitError status=429"
+            )
+            is True
+        )
+    conn = sqlite3.connect(store.path)
+    if aged:
+        conn.execute(
+            "UPDATE spend_attempts SET created_at = ? WHERE job_id = ?",
+            (time.time() - 7200, job_id),
+        )
+        conn.execute(
+            "UPDATE review_jobs SET updated_at = ? WHERE job_id = ?",
+            (time.time() - 7200, job_id),
+        )
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 1 WHERE job_id = ?",
+        (job_id,),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_reconcile_resurrects_blocked_job_with_only_not_sent_attempts(tmp_path):
+    """#2101: a job whose sends were all provably-not-sent (429/404
+    before dispatch) blocks with no reservation left — the aged-
+    unsettled arm never matched it, so six rate-limited attempts
+    stranded the head until a manual ``@pascal review``. Once the
+    block has aged, the sweep (first pass and replay) and a
+    redelivery of the same head resurrect it without touching money,
+    while a fresh block and a different head stay untouched."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    _block_with_not_sent(store, first.job_id, aged=True)
+    res = _reconcile_enqueue(store)
+    assert res.job_id == first.job_id and res.duplicate_delivery is False
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None and claim.job_id == first.job_id
+    assert {a["state"] for a in store.spend_attempts(first.job_id)} == {"not_sent"}
+
+    # The replay of the same reconcile delivery resurrects again once
+    # the re-blocked job has aged once more.
+    conn = sqlite3.connect(store.path)
+    import time
+
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 1, "
+        "lease_owner = NULL, lease_token = NULL, lease_until = NULL, "
+        "updated_at = ? WHERE job_id = ?",
+        (time.time() - 7200, first.job_id),
+    )
+    conn.commit()
+    conn.close()
+    replay = _reconcile_enqueue(store)
+    assert replay.job_id == first.job_id and replay.duplicate_delivery is False
+    assert store.claim_next(worker_id="w") is not None
+
+
+def test_fresh_not_sent_block_is_not_resurrected(tmp_path):
+    """#2101 bound: a job blocked a moment ago (a send may still be in
+    flight, or the queue never got to it) is left alone by the sweep."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    _block_with_not_sent(store, first.job_id, aged=False)
+    _reconcile_enqueue(store)
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_same_head_redelivery_resurrects_aged_not_sent_block(tmp_path):
+    """#2101: the webhook redelivery the ledger exists to absorb (same
+    head, new delivery id) resurrects the aged transient block too."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    _block_with_not_sent(store, first.job_id, aged=True)
+    res = _enqueue(store, delivery_id="delivery-2", digest="b" * 64)
+    assert res.job_id == first.job_id
+    assert store.claim_next(worker_id="w") is not None
+
+
+def test_aged_block_dedupes_on_exact_webhook_replay(tmp_path):
+    """#2101 bound: an EXACT webhook replay (same delivery id and
+    payload) only temper the duplicate dedupe — resurrection stays
+    with the sweep, a same-head redelivery, or an explicit command."""
+    import time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 1, "
+        "updated_at = ? WHERE job_id = ?",
+        (time.time() - 7200, first.job_id),
+    )
+    conn.commit()
+    conn.close()
+    replay = _enqueue(store, delivery_id="delivery-1")
+    assert replay.job_id == first.job_id and replay.duplicate_delivery is True
+    assert store.claim_next(worker_id="w") is None
+
+
+def test_settled_invalid_block_never_ages_into_a_resurrection(tmp_path):
+    """#2101/#1904 bound: a settled-but-unattested attempt (the local
+    auto-attestation refusal) is deterministic — an aged not_sent round
+    after it must not let the sweep retry the paid head."""
+    import time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "settled-1", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    assert (
+        store.settle_attempt(
+            first.job_id,
+            "settled-1",
+            "0.10",
+            details={
+                "attestation_valid": False,
+                "model": "m",
+                "provider": "p",
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "actual_cost_usd": "0.10",
+                "max_prompt_tokens": 10,
+                "max_completion_tokens": 10,
+                "completion_limit_parameter": "max_tokens",
+                "generation_id": "gen",
+                "response_content": "answer",
+            },
+        )
+        is True
+    )
+    assert (
+        store.reserve_attempt(
+            first.job_id, "ns-1", "0.10", request_fingerprint="b" * 64
+        )
+        is True
+    )
+    store.release_attempt(first.job_id, "ns-1", proof="RateLimitError status=429")
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 1, "
+        "updated_at = ? WHERE job_id = ?",
+        (time.time() - 7200, first.job_id),
+    )
+    conn.execute(
+        "UPDATE spend_attempts SET created_at = ? WHERE job_id = ?",
+        (time.time() - 7200, first.job_id),
+    )
+    conn.commit()
+    conn.close()
+    _reconcile_enqueue(store)
+    assert store.claim_next(worker_id="w") is None
 
 
 def test_reconcile_replay_ignores_fresh_reserved_blocked_job(tmp_path):

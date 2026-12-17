@@ -71,36 +71,61 @@ def _is_finite(value) -> bool:
         return False
 
 
-def _aged_unsettled_block(conn, job_id: str, now: float) -> bool:
-    """True when a blocked, result-less job's money state is exactly
-    the aged-unsettled shape (#2031): at least one reserved spend
-    attempt, every reservation older than
-    RESURRECTION_ORPHAN_MIN_AGE_S (corrupt created_at counts as aged,
-    mirroring #1871), no breach attempt, and no settled-but-
-    unattested attempt (those stay explicit-retry-only per #1904).
-    Deterministic pre-result refusals cannot match: they block
-    before any reservation exists, or save a result row first."""
+def _aged_transient_block(conn, job_id: str, now: float, updated_at) -> bool:
+    """True when a blocked, result-less job failed transiently (#2031/#2101).
+
+    The money side must be exactly the transient shape: no breach
+    attempt, and no settled attempt whose attestation is not valid
+    (a deterministic refusal that stays explicit-retry-only, #1904).
+    On top of that, one signal that the block was transient, each
+    aged past RESURRECTION_ORPHAN_MIN_AGE_S so it cannot still be in
+    flight:
+
+    - a reserved spend attempt older than the orphan bound (#1838's
+      worker-died-between-reserve-and-journal shape, #2031); or
+    - only provably-not-sent attempts, or none at all — a
+      rate-limited chain releases every reservation before dispatch,
+      so the money state looks empty rather than orphaned (#2101) —
+      with the job's own last write older than the same bound.
+
+    Deterministic pre-result refusals still do not age: the budget
+    and unpriceable-route refusals block with attempts that are
+    neither reserved nor not_sent, and a withheld diff saves a
+    result row first, so only an explicit command resurrects them.
+    Corrupt timestamps (TEXT/BLOB rows, #1871) count as aged: they
+    cannot prove freshness, so a bounded retry beats wedging the head.
+    """
     reserved: list = []
+    transient = True
     for state, created_at, details_json in conn.execute(
-        "SELECT state, created_at, details_json FROM spend_attempts "
-        "WHERE job_id = ?",
+        "SELECT state, created_at, details_json FROM spend_attempts WHERE job_id = ?",
         (job_id,),
     ):
         if state == "breach":
             return False
-        if state == "reserved":
-            reserved.append(created_at)
-        elif state == "settled":
+        if state == "settled":
             details = _loads_spend_details(details_json)
             if (
                 details.get("attestation_valid") is not True
                 and details.get("resurrection_superseded") is not True
             ):
                 return False
-    return bool(reserved) and all(
-        not _is_finite(created_at)
-        or now - created_at >= RESURRECTION_ORPHAN_MIN_AGE_S
+        elif state == "reserved":
+            reserved.append(created_at)
+        elif state != "not_sent":
+            transient = False
+    if reserved and all(
+        not _is_finite(created_at) or now - created_at >= RESURRECTION_ORPHAN_MIN_AGE_S
         for created_at in reserved
+    ):
+        return True
+    if reserved or not transient:
+        return False
+    # No live reservation to age: judge the block itself, which is the
+    # only proof left that a transient refusal, not a crash or a
+    # deterministic refusal, left the job behind.
+    return not _is_finite(updated_at) or (
+        now - updated_at >= RESURRECTION_ORPHAN_MIN_AGE_S
     )
 
 
@@ -1614,7 +1639,16 @@ class DeliveryStore:
                                 (prior[1],),
                             ).fetchone()
                             is None
-                            and _aged_unsettled_block(conn, prior[1], now)
+                            and _aged_transient_block(
+                                conn,
+                                prior[1],
+                                now,
+                                conn.execute(
+                                    "SELECT updated_at FROM review_jobs "
+                                    "WHERE job_id = ?",
+                                    (prior[1],),
+                                ).fetchone()[0],
+                            )
                         )
                     )
                 ):
@@ -1625,8 +1659,15 @@ class DeliveryStore:
                         prior[1], created=False, duplicate_delivery=True
                     )
 
+            # #2101: the sweep, and a redelivery carrying the SAME head,
+            # may resurrect a job whose block was transient; a
+            # redelivery of a different head always supersedes the old
+            # row on its own and never reaches this gate.
+            same_head_delivery = not prior_hit and not delivery_id.startswith(
+                ("reconcile:", "command:")
+            )
             row = conn.execute(
-                "SELECT job_id, allow_draft, state FROM review_jobs "
+                "SELECT job_id, allow_draft, state, updated_at FROM review_jobs "
                 "WHERE repo = ? AND number = ? "
                 "AND head_sha = ? AND prompt_version = ? AND pass_mode = ?",
                 (repo, number, head_sha, prompt_version, pass_mode),
@@ -1682,11 +1723,12 @@ class DeliveryStore:
                 # unreviewable (live #1778: pre-#1796 adapter errors
                 # dead-lettered the head, after which reconcile and
                 # @pascal review deduped onto the failed row forever).
-                # A blocked job with no result (a deterministic
-                # pre-result refusal: withheld diff, unpriceable
-                # route) resurrects only on an explicit command
-                # (explicit_retry / the #1747 allow_draft opt-in) —
-                # webhook redeliveries and the sweep must not loop it.
+                # A blocked job with no result resurrects on an explicit
+                # command (explicit_retry / the #1747 allow_draft
+                # opt-in) — deterministic refusals (withheld diff,
+                # unpriceable route) must not be looped by redeliveries
+                # or the sweep. The TRANSIENT shapes resurrect once they
+                # age, on the same deliveries (#2031/#2101).
                 # Jobs with a stored result stay untouched: results
                 # are immutable and _resume would only re-block them
                 # (#1798). The attempt_count reset also covers the
@@ -1706,16 +1748,24 @@ class DeliveryStore:
                         and (
                             explicit_retry
                             or allow_draft
-                            # #2031: the sweep may resurrect the
-                            # aged-unsettled shape only — a transient
-                            # post-reservation failure (e.g. one 502
-                            # after the send) blocked the job with no
-                            # result and no deterministic answer, and
-                            # the head otherwise stays unreviewable
-                            # until the next push or a manual command.
+                            # #2031/#2101: a transient failure blocks the
+                            # job with no result and no deterministic
+                            # answer (one 502 after the send, a chain of
+                            # rate-limited sends that released every
+                            # reservation, a no-route send). The sweep
+                            # and a redelivery of the SAME head may
+                            # resurrect that aged shape so the head does
+                            # not stay unreviewable until the next push
+                            # or a manual command; deterministic
+                            # refusals still need an explicit command.
                             or (
-                                delivery_id.startswith("reconcile:")
-                                and _aged_unsettled_block(conn, job_id, now)
+                                (
+                                    delivery_id.startswith("reconcile:")
+                                    or same_head_delivery
+                                )
+                                and _aged_transient_block(
+                                    conn, job_id, now, row[3]
+                                )
                             )
                         )
                     )
