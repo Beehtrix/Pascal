@@ -1409,3 +1409,56 @@ def test_parse_unified_diff_headerless_filename_containing_space_b():
         "Binary files a/dir b/file.bin and b/dir b/file.bin differ\n"
     )
     assert cli.parse_unified_diff(diff)[0]["filename"] == "dir b/file.bin"
+
+
+def test_apply_suggestions_skips_line_changed_during_review(tmp_path):
+    """Regression #1618: a suggestion authored against the reviewed
+    snapshot must not overwrite a target line whose current text no
+    longer matches it (file edited during the billed review)."""
+    root = tmp_path
+    # Current content: a concurrent edit inserted HEADER at line 1.
+    (root / "a.py").write_text("HEADER\nBAD\nKEEP\n")
+    reviewed_snapshot = {"a.py": ["BAD", "KEEP", ""]}
+    comment = _comment(path="a.py", line=1, title="fix bad", suggestion="FIXED")
+    applied = cli.apply_suggestions(
+        [comment], root, allowed_paths={"a.py"}, reviewed_snapshot=reviewed_snapshot
+    )
+    assert applied == []
+    assert (root / "a.py").read_text() == "HEADER\nBAD\nKEEP\n"
+    # Matching target line still applies: restore the reviewed content
+    # (no concurrent change) and re-apply the line-1 suggestion.
+    (root / "a.py").write_text("BAD\nKEEP\n")
+    applied2 = cli.apply_suggestions(
+        [comment], root, allowed_paths={"a.py"}, reviewed_snapshot=reviewed_snapshot
+    )
+    assert [(a["path"], a["line"]) for a in applied2] == [("a.py", 1)]
+    assert (root / "a.py").read_text() == "FIXED\nKEEP\n"
+
+
+def test_main_fix_skips_suggestion_for_line_changed_during_review(
+    monkeypatch, tmp_path, capsys
+):
+    """Regression #1618: in the --fix loop, a concurrent edit made while
+    the review is running must not be overwritten at the stale line."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src" / "a.py").write_text("old\nkeep\n")
+    monkeypatch.setattr(cli, "fetch_diff", lambda **kw: SAMPLE_DIFF)
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls, **kw: object()))
+
+    calls = {"n": 0}
+
+    def fake_review(pr, settings):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Concurrent edit during the first review: insert HEADER
+            # before old. Later (confirmation) reviews leave it alone.
+            (tmp_path / "src" / "a.py").write_text("HEADER\nold\nkeep\n")
+            return [_comment(path="src/a.py", line=1, title="fix me", suggestion="new")]
+        return []
+
+    monkeypatch.setattr(cli, "review_pr", fake_review)
+    assert cli.main(["--fix", "--max-fix-iterations", "1"]) == 0
+    # The stale line-1 suggestion must be skipped, not overwrite HEADER.
+    assert (tmp_path / "src" / "a.py").read_text() == "HEADER\nold\nkeep\n"
+    assert "applied 0 suggestion(s)" in capsys.readouterr().err
