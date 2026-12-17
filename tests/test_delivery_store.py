@@ -3911,6 +3911,28 @@ def test_money_write_validator_bounds_magnitude_1764(tmp_path):
     assert store.set_review_budget(job.job_id, "5") is True
 
 
+def test_zero_spend_cap_and_review_budget_are_refused(tmp_path):
+    """#1599: _money()'s amount == 0 refusal (allow_zero=False) guards
+    the zero-refusing callers — a $0 cap or review budget must fail
+    fast instead of registering silently."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _enqueue(store)
+    for zero in ("0", "0.0", 0, Decimal("0")):
+        with pytest.raises(ValueError, match="finite and positive"):
+            store.register_spend_cap("zero-cap", zero)
+        with pytest.raises(ValueError, match="finite and positive"):
+            store.set_review_budget(job.job_id, zero)
+    # Neither caller registered anything.
+    with pytest.raises(KeyError):
+        store.spend_cap_state("zero-cap")
+    # allow_zero=True callers (reserve/settle) still accept $0.
+    assert store.set_review_budget(job.job_id, "0.10") is True
+    assert store.reserve_attempt(job.job_id, "free-1", "0") is True
+    assert store.settle_attempt(job.job_id, "free-1", "0", details={}) is True
+    settled = store.spend_attempts(job.job_id)
+    assert settled[0]["state"] == "settled" and settled[0]["actual_usd"] == "0"
+
+
 @pytest.mark.parametrize("corrupt_created_at", ["garbage", b"blob-bytes"])
 def test_resurrection_settles_orphan_with_corrupt_created_at(tmp_path, corrupt_created_at):
     """#1871: a non-numeric spend_attempts.created_at cannot prove a
