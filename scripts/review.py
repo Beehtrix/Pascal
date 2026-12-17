@@ -239,6 +239,11 @@ def _run_git_diff(args, *, cwd, runner) -> str:
         raise RuntimeError(
             f"git diff timed out after {_FETCH_DIFF_TIMEOUT_S}s"
         ) from exc
+    except OSError as exc:
+        # #1621: a spawn error (git missing, cwd gone) must surface as
+        # RuntimeError like every other fetch_diff failure — the same
+        # contract _head_resolves enforces for the default surface.
+        raise RuntimeError(str(exc) or "git diff failed") from exc
     if result.returncode != 0:
         detail = (result.stderr or "").strip() or f"git diff exited {result.returncode}"
         raise RuntimeError(detail)
