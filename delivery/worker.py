@@ -2221,8 +2221,11 @@ class DeliveryWorker:
                 try:
                     self._current_pr(claim)
                 except _StalePullRequest:
-                    # No review result row exists yet: record a terminal
-                    # blocked result so the job state mirrors the block.
+                    # #1858 expects a blocked result row on this
+                    # head-changed-before-submission path (unlike the
+                    # earlier stale check, which runs before any review
+                    # work); keep it so the persisted state matches the
+                    # #1858 regression contract (#1794 review).
                     try:
                         self.store.save_review_result(
                             claim.job_id,
@@ -2263,7 +2266,7 @@ class DeliveryWorker:
                         and review_id > 0
                     ):
                         try:
-                            self.store.save_review_result(
+                            self.store.save_posted_review_result(
                                 claim.job_id,
                                 lgtm_marker,
                                 {
@@ -2276,13 +2279,12 @@ class DeliveryWorker:
                                     "rejected_comments": [],
                                     "outcome": "posted",
                                 },
-                                state="ready",
-                            )
-                            self.store.mark_review_posted(
-                                claim.job_id, lgtm_marker, review_id
+                                review_id,
                             )
                         except SpendSettlementConflict:
-                            # Another job already owns this marker: fall
+                            # Another job already owns this marker (or
+                            # this job already has a different result):
+                            # the atomic save persisted nothing, so fall
                             # through to the normal review path, which
                             # handles the dedupe at delivery.
                             logger.debug(

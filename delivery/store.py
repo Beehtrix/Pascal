@@ -3448,6 +3448,73 @@ class DeliveryStore:
         finally:
             conn.close()
 
+    def save_posted_review_result(
+        self,
+        job_id: str,
+        marker: str,
+        result: dict,
+        review_id: int,
+    ) -> bool:
+        """Atomically persist a review result already confirmed posted (#1794).
+
+        Mirrors ``save_review_result`` + ``mark_review_posted`` in ONE
+        transaction so a marker conflict (another job owns the marker)
+        or an existing result for this job raises ``SpendSettlementConflict``
+        and leaves NO half-written ``ready`` row behind for the caller's
+        normal review path to trip over.
+        """
+        if (
+            isinstance(review_id, bool)
+            or not isinstance(review_id, int)
+            or review_id <= 0
+        ):
+            raise ValueError("review_id must be a positive integer")
+        if not isinstance(marker, str) or not marker or len(marker) > 256:
+            raise ValueError("review marker is required")
+        if not isinstance(result, dict):
+            raise ValueError("review result must be a JSON object")
+        if not isinstance(job_id, str):
+            raise KeyError("unknown review job")
+        result_json = _dumps_json(result)
+        now = time.time()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if (
+                conn.execute(
+                    "SELECT 1 FROM review_jobs WHERE job_id = ?", (job_id,)
+                ).fetchone()
+                is None
+            ):
+                raise KeyError("unknown review job")
+            prior = conn.execute(
+                "SELECT marker, state, review_id FROM review_results WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if prior is not None:
+                if prior == (marker, "posted", review_id):
+                    conn.commit()
+                    return False
+                raise SpendSettlementConflict("review result is immutable")
+            conn.execute(
+                "INSERT INTO review_results "
+                "(job_id, marker, result_json, state, review_id, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'posted', ?, ?, ?)",
+                (job_id, marker, result_json, review_id, now, now),
+            )
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError as exc:
+            conn.rollback()
+            raise SpendSettlementConflict(
+                "review marker already belongs to another job"
+            ) from exc
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def get_review_result(self, job_id: str) -> dict:
         if not isinstance(job_id, str):
             raise KeyError("review result does not exist")
