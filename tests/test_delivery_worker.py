@@ -6218,7 +6218,45 @@ def test_reconcile_permanently_failing_repo_does_not_pin_window(tmp_path):
     # Only the carried failing repo occupies the retry slot; the other
     # 19 come from the next window, so tail repos are reached.
     assert len(set(retried) - first_window) == 19
-    assert worker._reconcile_cursor == 40
+    # #2114: the cursor advances only over the 19 ordered entries
+    # actually consumed, not the full 20-slot stride.
+    assert worker._reconcile_cursor == 39
+
+
+def test_reconcile_carried_failure_does_not_skip_tail_repos(tmp_path):
+    """Regression #2114: a persistently carried failing repo consumes a
+    window slot but must not consume a rotating position — over repeated
+    passes every known repo (including the tail) is still listed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i in range(40):
+        store.enqueue_review(
+            delivery_id=f"seed-{i}",
+            payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}",
+            number=1,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v15",
+            pass_mode="single",
+        )
+    known = store.known_repos()
+    failing = known[0][0]
+    github = _ListFakeGitHub({failing: RuntimeError("revoked")})
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t = time.time()
+    seen: set[str] = set()
+    for pass_no in range(10):
+        github.list_calls.clear()
+        worker._maybe_reconcile(t + pass_no * 60.0)
+        seen.update(r for r, _ in github.list_calls)
+    missing = {repo for repo, _ in known} - seen
+    assert missing == set()
 
 
 def test_reconcile_non_list_response_is_failed_pass(tmp_path):

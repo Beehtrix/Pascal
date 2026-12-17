@@ -1003,12 +1003,25 @@ class DeliveryWorker:
         # permanently sick repo cannot pin the window and starve the
         # tail.
         carried = [pair for pair in self._reconcile_retry if pair in known]
-        carried_set = set(carried)
-        window = (carried + [pair for pair in ordered if pair not in carried_set])[
-            :_RECONCILE_MAX_REPOS
-        ]
+        carried_slot = carried[: _RECONCILE_MAX_REPOS]
+        carried_set = set(carried_slot)
+        ordered_new = [
+            pair for pair in ordered if pair not in carried_set
+        ][: _RECONCILE_MAX_REPOS - len(carried_slot)]
+        window = carried_slot + ordered_new
         if rotated:
-            self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
+            # #2114: advance the cursor only over the ordered entries
+            # actually consumed in this window. Carried (failed) pairs
+            # occupy window slots but must not consume rotating
+            # positions, or the displaced tail is skipped forever.
+            if ordered_new:
+                positions = {pair: i for i, pair in enumerate(ordered)}
+                last = max(positions[pair] for pair in ordered_new)
+                self._reconcile_cursor = (offset + last + 1) % total
+            else:
+                # Every slot was carried; still rotate so other repos
+                # are not starved by permanently failing pairs.
+                self._reconcile_cursor = (offset + _RECONCILE_MAX_REPOS) % total
         failed_repos: list[tuple[str, int]] = []
         for repo, installation_id in window:
             # Enqueue budget spent: stop listing further repos too, not
