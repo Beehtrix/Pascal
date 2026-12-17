@@ -67,6 +67,37 @@ def test_commands_are_recorded_drained_once_and_validated(tmp_path):
         )
 
 
+def test_record_command_rejects_over_long_argument_and_actor(tmp_path):
+    """#1603: direct store callers get the same <=50 argument / <=100 actor
+    bounds as the webhook layer; the guard must not be silently removable."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    with pytest.raises(ValueError, match="too long"):
+        store.record_command(
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="explain",
+            argument="x" * 51,
+        )
+    with pytest.raises(ValueError, match="too long"):
+        store.record_command(
+            repo="owner/repo",
+            number=17,
+            installation_id=3,
+            command="explain",
+            actor="a" * 101,
+        )
+    # Boundary values remain accepted.
+    assert store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="x" * 50,
+        actor="a" * 100,
+    )
+
+
 @pytest.mark.parametrize("source_kind", [None, "issue_comment"])
 def test_command_recording_is_idempotent_per_source_comment(tmp_path, source_kind):
     # Kindless rows never dedupe (#346: the partial unique index only
