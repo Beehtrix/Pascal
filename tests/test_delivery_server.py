@@ -435,6 +435,43 @@ def test_server_bounds_active_handler_threads(monkeypatch):
         second_peer.close()
 
 
+def test_shutdown_drains_inflight_handler_bounded(monkeypatch):
+    """Regression #1665: daemon_threads=True keeps stdlib block_on_close
+    from tracking handlers, so server_close() returned while a handler
+    was still mid-request. drain_handlers() must wait for the in-flight
+    handler up to the deadline, and return promptly once it finishes."""
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class SlowHandler(server_module.BaseHTTPRequestHandler):
+        def do_GET(self):
+            started.set()
+            try:
+                release.wait(5)
+            finally:
+                finished.set()
+
+    server = server_module._DeliveryHTTPServer(
+        ("127.0.0.1", 0), SlowHandler
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert started.wait(1)
+            release.set()
+            # Handler completes; drain returns only after it finished.
+            server.drain_handlers(2.0)
+            assert finished.is_set()
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+
+
 def test_responses_hide_python_version_and_dashboard_is_unframeable(tmp_path):
     """No interpreter version in Server; nosniff everywhere, frame
     denial on the dashboard HTML (#387)."""
