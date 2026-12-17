@@ -1614,6 +1614,18 @@ def test_settings_rejects_invalid_local_retry_values(tmp_path, monkeypatch):
     ok = Settings(**base, local_retry_enabled=False, local_retry_attempts=1)
     assert ok.local_retry_enabled is False
     assert ok.local_retry_attempts == 1
+def test_category_thresholds_deeply_nested_json_returns_none(tmp_path, monkeypatch):
+    """Regression #2065: deeply nested REVIEW_CATEGORY_THRESHOLDS JSON
+    raises RecursionError from json.loads; the parser must map it to
+    None (invalid JSON) instead of escaping past the worker's
+    clean-error guard."""
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_CATEGORY_THRESHOLDS", "[" * 100000 + "]" * 100000)
+    assert config._parse_category_thresholds() is None
+    # Settings.from_env() still constructs cleanly with a route.
+    settings = Settings.from_env()
+    assert settings.category_thresholds is None
 
 
 def test_log_file_expands_tilde_in_review_delivery_db(tmp_path, monkeypatch):

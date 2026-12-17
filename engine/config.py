@@ -52,7 +52,11 @@ def _parse_category_thresholds() -> dict | None:
                 continue
             thresholds[str(k)] = float(v)
         return thresholds or None
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        # Deeply nested JSON raises RecursionError (a RuntimeError, not
+        # a ValueError) out of json.loads; treat it like invalid JSON so
+        # Settings.from_env() and the worker's clean-error guard behave
+        # as documented (#2065).
         return None
 
 
