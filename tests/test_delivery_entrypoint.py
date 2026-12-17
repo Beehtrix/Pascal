@@ -594,14 +594,17 @@ def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
         proc.wait(timeout=5)
 
 
-@pytest.mark.parametrize("grace", ["999999999", "99999999999999999999999999"])
+@pytest.mark.parametrize("grace", ["9999", "999999999", "99999999999999999999999999"])
 def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
     """Regression #851: TERM_GRACE_S accepted all-digit values at any
     magnitude — a moderate-huge typo (e.g. '999999999') made _reap's
     [ -lt ] loop effectively unbounded (teardown hang, #588 harm),
     and an overflow-length digit string made test error rc=2, exiting
     the loop immediately and zeroing the grace (mid-review SIGKILL).
-    Both must fall back to the 10s default: teardown of a TERM-ignoring
+    #1617: '9999' is 4 digits, so it passes the case statement's length
+    arm (?????* handles >=5 chars) and actually reaches the magnitude
+    clamp; without it, deleting the clamp kept these tests green.
+    All must fall back to the 10s default: teardown of a TERM-ignoring
     sibling still completes in bounded time with the grace intact
     (elapsed >= the server's 2s delay, < the 10s default + margin),
     and no 'integer expression expected' leaks to stderr."""
