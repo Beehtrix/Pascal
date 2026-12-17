@@ -3771,6 +3771,13 @@ def test_memory_path_is_rejected_with_clear_value_error():
         "file:memdb1?mode=memory&cache=shared",
         "file:memdb1?mode=me%6Dory",
         "file:%3Amemory:",
+        "file:memdb?mode=memory%00",
+        "file:memdb?mode=memory%00junk",
+        "file:memdb?mode=memory%00&cache=shared",
+        "file:%3Amemory%3a%00zz",
+        "file::memory:%00zz",
+        "file:memdb?mode=%6demory%00",
+        "file:memdb?mode=m%65mory%00%00",
     ],
 )
 def test_memory_path_spellings_are_rejected_with_clear_value_error(target):
