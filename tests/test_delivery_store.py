@@ -3928,6 +3928,9 @@ def test_zero_spend_cap_and_review_budget_are_refused(tmp_path):
     # allow_zero=True callers (reserve/settle) still accept $0.
     assert store.set_review_budget(job.job_id, "0.10") is True
     assert store.reserve_attempt(job.job_id, "free-1", "0") is True
+    assert store.settle_attempt(job.job_id, "free-1", "0", details={}) is True
+    settled = store.spend_attempts(job.job_id)
+    assert settled[0]["state"] == "settled" and settled[0]["actual_usd"] == "0"
 
 
 @pytest.mark.parametrize("corrupt_created_at", ["garbage", b"blob-bytes"])
