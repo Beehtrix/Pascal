@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -42,6 +43,12 @@ _HEADER_DEADLINE_S = 10.0
 # half so the blocked recv unwinds and the handler can still answer
 # the existing structured 400 truncated_body.
 _BODY_DEADLINE_S = 10.0
+# Bounded shutdown drain for in-flight handler threads (#1665).
+# daemon_threads=True keeps stdlib block_on_close from tracking
+# handlers, so server_close() alone returns while a handler is still
+# mid-request; main() joins tracked handlers up to this fixed deadline
+# so in-flight writes finish without hanging shutdown on a slow client.
+_HANDLER_DRAIN_TIMEOUT_S = 2.0
 
 
 class _DeliveryHTTPServer(ThreadingHTTPServer):
@@ -50,23 +57,70 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
         self._request_slots = threading.BoundedSemaphore(_MAX_ACTIVE_REQUESTS)
+        self._handler_threads: set[threading.Thread] = set()
+        self._handler_threads_lock = threading.Lock()
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
 
     def process_request(self, request, client_address):
         if not self._request_slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
+        # #1665 review: register the thread BEFORE start() so a
+        # KeyboardInterrupt landing between start() and the thread's
+        # first instruction cannot let drain_handlers observe an empty
+        # set and miss the in-flight handler.
+        thread = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+        )
+        thread.daemon = self.daemon_threads
+        with self._handler_threads_lock:
+            self._handler_threads.add(thread)
         try:
-            super().process_request(request, client_address)
+            thread.start()
         except Exception:
+            with self._handler_threads_lock:
+                self._handler_threads.discard(thread)
             self._request_slots.release()
             raise
 
     def process_request_thread(self, request, client_address):
+        thread = threading.current_thread()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            with self._handler_threads_lock:
+                self._handler_threads.discard(thread)
             self._request_slots.release()
+
+    def drain_handlers(self, timeout: float) -> None:
+        """Bounded-join in-flight handler threads (#1665).
+
+        Handlers are daemon threads so stdlib block_on_close never
+        tracks them; join the tracked set up to ``timeout`` so normal
+        in-flight work finishes before process exit without letting a
+        slow-drip client hold shutdown past the deadline.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        attempted: set[threading.Thread] = set()
+        while True:
+            with self._handler_threads_lock:
+                threads = [
+                    t for t in self._handler_threads if t not in attempted
+                ]
+            if not threads:
+                return
+            for thread in threads:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                # #1665 review: track attempted threads so a still-alive
+                # one is not re-joined in a spin loop; the deadline
+                # bounds it either way.
+                thread.join(remaining)
+                attempted.add(thread)
+            if time.monotonic() >= deadline:
+                return
 
     def handle_error(self, request, client_address):
         # #1666: a watchdog-killed partial request line makes stdlib
@@ -890,6 +944,10 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        # #1665: daemon handlers are excluded from stdlib block_on_close,
+        # so bounded-join them before close to let in-flight requests
+        # finish instead of being killed mid-write at interpreter exit.
+        server.drain_handlers(_HANDLER_DRAIN_TIMEOUT_S)
         server.server_close()
     return 0
 

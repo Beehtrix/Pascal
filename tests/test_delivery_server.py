@@ -435,6 +435,92 @@ def test_server_bounds_active_handler_threads(monkeypatch):
         second_peer.close()
 
 
+def test_shutdown_drains_inflight_handler_bounded(monkeypatch):
+    """Regression #1665: daemon_threads=True keeps stdlib block_on_close
+    from tracking handlers, so server_close() returned while a handler
+    was still mid-request. drain_handlers() must wait for the in-flight
+    handler up to the deadline, and return promptly once it finishes."""
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class SlowHandler(server_module.BaseHTTPRequestHandler):
+        def do_GET(self):
+            started.set()
+            try:
+                release.wait(5)
+            finally:
+                finished.set()
+
+    server = server_module._DeliveryHTTPServer(
+        ("127.0.0.1", 0), SlowHandler
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert started.wait(1)
+            # Run drain while the handler is still blocked: it must not
+            # return until the handler finishes (proves drain actually
+            # waits, rather than passing because the handler was already
+            # released before the call).
+            drain_done = threading.Event()
+
+            def run_drain():
+                server.drain_handlers(2.0)
+                drain_done.set()
+
+            drain_thread = threading.Thread(target=run_drain, daemon=True)
+            drain_thread.start()
+            assert not drain_done.wait(0.2)
+            assert not finished.is_set()
+            release.set()
+            assert drain_done.wait(2)
+            assert finished.is_set()
+            drain_thread.join(2)
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(2)
+
+
+def test_process_request_registers_thread_before_start(monkeypatch):
+    """Regression #1665 review: the handler thread must be in
+    _handler_threads BEFORE start(), so a KeyboardInterrupt landing
+    right after start() cannot let drain_handlers observe an empty set
+    and miss the in-flight handler."""
+    server = server_module._DeliveryHTTPServer(
+        ("127.0.0.1", 0), server_module.BaseHTTPRequestHandler
+    )
+    try:
+        seen = {}
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), **kwargs):
+                self.daemon = False
+                self.target = target
+                self.args = args
+                self.started = False
+
+            def start(self):
+                # At start() time the thread must already be tracked.
+                with server._handler_threads_lock:
+                    seen["tracked"] = self in server._handler_threads
+                self.started = True
+
+        monkeypatch.setattr(server_module.threading, "Thread", FakeThread)
+        request = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            server.process_request(request, ("127.0.0.1", 1))
+        finally:
+            request.close()
+        assert seen.get("tracked") is True
+    finally:
+        server.server_close()
+
+
 def test_responses_hide_python_version_and_dashboard_is_unframeable(tmp_path):
     """No interpreter version in Server; nosniff everywhere, frame
     denial on the dashboard HTML (#387)."""
