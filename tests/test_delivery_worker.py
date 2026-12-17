@@ -6059,3 +6059,46 @@ def test_reconcile_resurrection_consumes_per_pass_enqueue_budget(tmp_path, caplo
         in rec.getMessage()
         for rec in caplog.records
     )
+
+def test_reconcile_survives_corrupt_mixed_installation_ids(tmp_path, monkeypatch, caplog):
+    """Regression #2112: sorting the skipped de-listed installation ids
+    with one corrupt TEXT installation_id beside a valid integer one
+    raised TypeError out of _maybe_reconcile and killed the worker
+    loop; the log sort must be type-safe."""
+    import logging
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)  # owner/repo, installation 3
+    store.enqueue_review(
+        delivery_id="seed-delisted",
+        payload_sha256="b" * 64,
+        repo="owner/delisted",
+        number=2,
+        head_sha="b" * 40,
+        installation_id=9,
+        prompt_version=PROMPT_VERSION,
+    )
+    conn = sqlite3.connect(store.path)
+    try:
+        conn.execute(
+            "UPDATE review_jobs SET installation_id = 'abc' "
+            "WHERE repo = 'owner/repo'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    # Allowed=1 matches neither 'abc' nor 9, so both land in skipped.
+    monkeypatch.setenv("PASCAL_ALLOWED_INSTALLATIONS", "1")
+    github = _ListFakeGitHub({})
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    with caplog.at_level(logging.WARNING, logger="delivery.worker"):
+        worker._maybe_reconcile(t0)  # must not raise TypeError
+    assert any("abc" in rec.getMessage() and "9" in rec.getMessage() for rec in caplog.records)
+    assert worker._last_reconcile_at == t0

@@ -723,7 +723,7 @@ class DeliveryWorker:
             if skipped:
                 logger.warning(
                     "reconciliation skipped de-listed installation(s): %s",
-                    ", ".join(str(i) for i in sorted(skipped)),
+                    ", ".join(str(i) for i in sorted(skipped, key=str)),
                 )
             known = kept
         enqueued = 0
