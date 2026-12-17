@@ -1184,9 +1184,9 @@ class DeliveryWorker:
         renewal keeps its lease_seconds/3 cadence unchanged.
         """
         interval = max(0.05, self.lease_seconds / 3)
-        # Never sleep past a renewal: the first slice IS the interval
-        # when the interval is the shorter one (test-short leases).
-        slice_s = min(interval, _HEARTBEAT_REFRESH_S) if interval > _HEARTBEAT_REFRESH_S else interval
+        # Never sleep past a renewal: slice at the heartbeat cadence,
+        # capped by the renewal interval itself.
+        slice_s = min(interval, _HEARTBEAT_REFRESH_S)
         deadline = time.monotonic() + max(4 * self.lease_seconds, _MAX_TOTAL_LEASE_S)
         next_renewal = time.monotonic() + interval
         consecutive_failures = 0

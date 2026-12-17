@@ -1771,17 +1771,18 @@ class DeliveryStore:
                 # to the resurrection evaluation below instead of
                 # deduping onto the dead row forever. Webhook and
                 # command replays keep the exact-replay early return.
-                prior_state = conn.execute(
-                    "SELECT state FROM review_jobs WHERE job_id = ?",
+                prior_row = conn.execute(
+                    "SELECT state, updated_at FROM review_jobs WHERE job_id = ?",
                     (prior[1],),
                 ).fetchone()
+                prior_state = prior_row[0] if prior_row is not None else None
                 if (
                     delivery_id.startswith("reconcile:")
-                    and prior_state is not None
+                    and prior_row is not None
                     and (
-                        prior_state[0] == "failed"
+                        prior_state == "failed"
                         or (
-                            prior_state[0] == "blocked"
+                            prior_state == "blocked"
                             and conn.execute(
                                 "SELECT 1 FROM review_results "
                                 "WHERE job_id = ?",
@@ -1792,11 +1793,7 @@ class DeliveryStore:
                                 conn,
                                 prior[1],
                                 now,
-                                conn.execute(
-                                    "SELECT updated_at FROM review_jobs "
-                                    "WHERE job_id = ?",
-                                    (prior[1],),
-                                ).fetchone()[0],
+                                prior_row[1],
                             )
                         )
                     )

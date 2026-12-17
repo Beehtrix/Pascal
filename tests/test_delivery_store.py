@@ -5186,3 +5186,53 @@ def test_command_delivery_never_transient_resurrects_an_aged_block(tmp_path):
     assert res.job_id == first.job_id
     assert res.resurrected is False
     assert store.claim_next(worker_id="w") is None
+
+
+def test_reconcile_replay_with_pruned_job_row_does_not_crash(tmp_path):
+    """#2101 (Pascal review): a delivery whose job row was pruned by
+    retention must fall through as a duplicate instead of raising
+    TypeError on the aged-transient gate's updated_at lookup."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store, delivery_id="reconcile:owner/repo#17:" + "a" * 40 + ":v5", digest="d" * 64)
+    # Prune the job row only; leave the webhook_deliveries row behind.
+    conn = sqlite3.connect(store.path)
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("DELETE FROM review_jobs WHERE job_id = ?", (first.job_id,))
+    conn.commit()
+    conn.close()
+    res = _reconcile_enqueue(store)
+    assert res.duplicate_delivery is True
+
+
+def test_partial_head_index_survives_reinit_and_convergence(tmp_path):
+    """#2101 (Pascal review): the partial per-head index is not a
+    duplicate of itself — re-init keeps it, and convergence beside a
+    leftover uq_review_jobs_unique drops only the duplicate."""
+    path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+        "number INTEGER NOT NULL CHECK (number > 0), head_sha TEXT NOT NULL, "
+        "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+        "prompt_version TEXT NOT NULL, pass_mode TEXT NOT NULL DEFAULT 'single', "
+        "state TEXT NOT NULL CHECK (state IN ('queued','processing','complete','blocked','failed')), "
+        "created_at REAL NOT NULL, updated_at REAL NOT NULL, "
+        "attempt_count INTEGER NOT NULL DEFAULT 0, "
+        "lease_owner TEXT, lease_token TEXT, lease_until REAL, "
+        "allow_draft INTEGER NOT NULL DEFAULT 0, "
+        "UNIQUE (repo, number, head_sha, prompt_version, pass_mode))"
+    )
+    conn.commit()
+    conn.close()
+    DeliveryStore(path)
+    # Re-open repeatedly: the partial index must remain.
+    for _ in range(2):
+        DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' "
+        "AND name = 'idx_review_jobs_head'"
+    ).fetchone()
+    conn.close()
+    assert sql and "WHERE received_at IS NULL" in sql[0]
