@@ -594,6 +594,16 @@ tr:hover td{background:rgba(34,211,238,.05)}
 """
 
 
+def _sanitize_log_text(value: object) -> str:
+    """Replace control characters (except tab) so untrusted request lines
+    cannot inject ANSI escapes, NULs, or forged log lines."""
+    s = value if isinstance(value, str) else str(value)
+    return "".join(
+        "?" if (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F else ch
+        for ch in s
+    )
+
+
 def create_server(
     *,
     store: DeliveryStore,
@@ -872,7 +882,7 @@ def create_server(
             # #753: keep the request line; the old log_message kept only
             # args[1] (the status), making every entry identical.
             # Request bodies, signatures, and credentials are never logged.
-            logger.info("webhook %s %s", self.requestline, code)
+            logger.info("webhook %s %s", _sanitize_log_text(self.requestline), code)
 
         def log_error(self, format, *args) -> None:
             # send_error routes here with (code, message) args; log the
@@ -882,7 +892,11 @@ def create_server(
                 text = format % args
             except Exception:
                 text = format
-            logger.info("webhook %s %s", self.requestline, text)
+            logger.info(
+                "webhook %s %s",
+                _sanitize_log_text(self.requestline),
+                _sanitize_log_text(text),
+            )
 
         def log_message(self, format, *args) -> None:
             # Fallback sink for any other stdlib caller: never guess a
@@ -891,7 +905,11 @@ def create_server(
                 text = format % args
             except Exception:
                 text = format
-            logger.info("webhook %s %s", self.requestline, text)
+            logger.info(
+                "webhook %s %s",
+                _sanitize_log_text(self.requestline),
+                _sanitize_log_text(text),
+            )
 
     server_cls, bind_address = _resolve_bind_address(host, port)
     return server_cls(bind_address, Handler)
