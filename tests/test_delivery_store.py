@@ -5092,3 +5092,33 @@ def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_pat
         ("cmd/repo", 3),
         ("old/repo", 1),
     ]
+
+def test_spawn_queues_a_fresh_job_without_touching_the_blocked_row(tmp_path):
+    """#2101: a spawn is a new incarnation even when the same head is
+    already known, and it never resurrects (so the #1904/#1953 supersede
+    rules keep their single reach through explicit commands)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    spawned = store.enqueue_review(
+        delivery_id="requeue:x:dead_letter",
+        payload_sha256="f" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+        spawn=True,
+    )
+    assert spawned.job_id != first.job_id and spawned.created is True
+    with pytest.raises(ValueError):
+        store.enqueue_review(
+            delivery_id="requeue:y",
+            payload_sha256="f" * 64,
+            repo="owner/repo",
+            number=17,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v5",
+            spawn=True,
+            explicit_retry=True,
+        )

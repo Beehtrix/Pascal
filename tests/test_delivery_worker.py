@@ -1464,6 +1464,302 @@ def test_worker_skips_review_when_every_path_is_skipped(tmp_path, monkeypatch):
     assert result is not None and result["status"] == "skipped"
 
 
+
+def _stall_review(seconds=600.0):
+    """A review that never returns inside the test's leash."""
+
+    def review(_pr, _settings, *, budget):
+        import time as _time
+
+        _time.sleep(seconds)
+        return []
+
+    return review
+
+
+def _two_jobs(store, *, second_head):
+    """Queue a superseded head and the same PR's current head."""
+    first = _job(store)
+    second = store.enqueue_review(
+        delivery_id="delivery-2",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha=second_head,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    return first, second
+
+
+def _states(store):
+    import sqlite3
+
+    with sqlite3.connect(store.path) as conn:
+        return conn.execute(
+            "SELECT job_id, state, attempt_count FROM review_jobs"
+        ).fetchall()
+
+
+def test_attempt_hold_blocks_the_incarnation_and_offers_the_head(
+    tmp_path, monkeypatch
+):
+    """#2098/#2101: a send that never returns must not pin the PR.
+
+    At the hold the incarnation is blocked (its status goes terminal),
+    and the head is offered as a takeover job: a spawned row held for
+    one ramp so the abandoned reservation can age into a scope where a
+    webhook redelivery prices it. The head is not abandoned just
+    because nothing will push to it again.
+    """
+    import sqlite3
+    import time as _time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            job.job_id, "leaked", "0.10", request_fingerprint="c" * 64
+        )
+        is True
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE spend_attempts SET created_at = ? WHERE job_id = ?",
+            (_time.time() - 7200, job.job_id),
+        )
+        conn.commit()
+    github = StatusGitHub()
+    monkeypatch.setattr("delivery.worker.review_pr", _stall_review())
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        attempt_hold_s=0.2,
+        takeover_ramp_s=60.0,
+    )
+    # #2101: the clock controls the hold, so park it far from boot-up.
+    result = worker.run_once(worker_id="test", now=_time.time() + 1e6)
+    assert result is not None and result["status"] == "blocked"
+    deadline = _time.time() + 5
+    while _time.time() < deadline:
+        with sqlite3.connect(store.path) as conn:
+            offered = conn.execute(
+                "SELECT COUNT(*) FROM review_jobs WHERE head_sha = ? "
+                "AND received_at IS NOT NULL",
+                ("a" * 40,),
+            ).fetchone()[0]
+        if offered:
+            break
+        _time.sleep(0.05)
+    assert (
+        "owner/repo",
+        "a" * 40,
+        3,
+        "failure",
+        "Pascal review blocked: attempt timed out",
+    ) in github.statuses
+    with sqlite3.connect(store.path) as conn:
+        state = conn.execute(
+            "SELECT state FROM review_jobs WHERE job_id = ?", (job.job_id,)
+        ).fetchone()[0]
+        takeover = conn.execute(
+            "SELECT head_sha, state, received_at FROM review_jobs "
+            "WHERE job_id != ?",
+            (job.job_id,),
+        ).fetchall()
+        attempt = conn.execute(
+            "SELECT state FROM spend_attempts WHERE attempt_id = 'leaked'"
+        ).fetchone()[0]
+    assert state == "blocked"
+    assert takeover and takeover[0][0] == "a" * 40
+    # The takeover does not outbid the ledger: the reservation stays
+    # exactly where the sweep will price it as an orphan.
+    assert attempt == "reserved"
+
+
+def test_dead_lettered_head_is_offered_after_the_ramp(tmp_path):
+    """#2101: an exhausted job leaves `failed`, which only a new event
+    resurrects — nothing arrives for a superseded head, so the head is
+    offered as a takeover held for one ramp, then claimed normally."""
+    import sqlite3
+    import time as _time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'processing', attempt_count = 5, "
+            "lease_owner = 'gone', lease_token = 'gone', lease_until = ? "
+            "WHERE job_id = ?",
+            (_time.time() - 10, job.job_id),
+        )
+        conn.commit()
+    github = StatusGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+    )
+    # The dead letter is retired and the head offered in the same tick:
+    # a head whose last attempt reserved nothing is claimed at once, so
+    # the scan answers with its result instead of an empty queue.
+    result = worker.run_once(worker_id="test", now=_time.time())
+    assert result is not None
+    with sqlite3.connect(store.path) as conn:
+        takeover = conn.execute(
+            "SELECT job_id, state, attempt_count FROM review_jobs "
+            "WHERE job_id != ?",
+            (job.job_id,),
+        ).fetchall()
+    # (The harness's dummy GitHub is not a real PR, so the takeover's
+    # run ends blocked: what matters is that it was claimed at once.)
+    assert len(takeover) == 1 and takeover[0][2] == 1
+    assert (
+        "owner/repo",
+        "a" * 40,
+        3,
+        "failure",
+        "Pascal review failed: attempts exhausted",
+    ) in github.statuses
+    # A ramped takeover (one whose head may still be billed) stays out
+    # of a plain claim scan for one interval and is offered after it.
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'queued', lease_until = NULL "
+            "WHERE job_id != ?",
+            (job.job_id,),
+        )
+        conn.commit()
+    assert worker.store.claim_next(
+        worker_id="t",
+        now=_time.time(),
+        takeover_not_before=_time.time() - worker.takeover_ramp_s,
+    ) is None
+    later = _time.time() + 2 * worker.takeover_ramp_s
+    claim = worker.store.claim_next(
+        worker_id="t",
+        now=later,
+        takeover_not_before=later - worker.takeover_ramp_s,
+    )
+    assert claim is not None and claim.job_id == takeover[0][0]
+
+
+def test_dead_letter_with_ambiguous_reservation_is_left_to_the_sweep(
+    tmp_path,
+):
+    """#2101: a reservation that could still be billed (it carries a
+    response identity) is never settled by the worker — the job stays
+    failed for the sweep, which settles it at the reservation bound."""
+    import sqlite3
+    import time as _time
+
+    from delivery.store import DeadLetter
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            job.job_id, "answered", "0.10", request_fingerprint="e" * 64
+        )
+        is True
+    )
+    store.record_attempt_response(
+        job.job_id,
+        "answered",
+        {"generation_id": "gen-1", "response_content": "[]"},
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'failed', attempt_count = 5 "
+            "WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.execute(
+            "UPDATE spend_attempts SET created_at = ? WHERE job_id = ?",
+            (_time.time() - 7200, job.job_id),
+        )
+        conn.commit()
+    dead = DeadLetter(job.job_id, "owner/repo", 17, "a" * 40, 3)
+    assert store.dead_letter_settlement(dead) == 0
+    # Even the worker's own reap — it reclaimed the row from an expired
+    # lease — cannot vouch for a row that carries a response identity.
+    assert store.dead_letter_settlement(dead, reap=True) == 0
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute(
+            "SELECT state FROM spend_attempts WHERE attempt_id = 'answered'"
+        ).fetchone() == ("reserved",)
+
+
+def test_dead_letter_reaps_a_provably_nothing_reservation(tmp_path):
+    """#2101: a poison job that raised before any request leaves its
+    reservation ``reserved``; the head must not wait an hour for the
+    sweep, so the dead letter settles it at zero and re-queues at once."""
+    import sqlite3
+    import time as _time
+
+    from delivery.store import DeadLetter
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "poison", "0.10") is True
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'failed', attempt_count = 5 "
+            "WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.commit()
+    dead = DeadLetter(job.job_id, "owner/repo", 17, "a" * 40, 3)
+    assert store.dead_letter_settlement(dead, reap=True) == 1
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute(
+            "SELECT state, actual_usd FROM spend_attempts "
+            "WHERE attempt_id = 'poison'"
+        ).fetchone() == ("settled", "0")
+    # Nothing is left reserved, so the head is claimable again at once.
+    assert store.claim_next(worker_id="t", now=_time.time() + 60) is None
+
+
+def test_dead_letter_keeps_a_possibly_billed_reservation(tmp_path):
+    """#2101: a reservation carrying a response identity may have been
+    billed, so the reap never settles it — fresh or aged, it is left to
+    the sweep, which knows the reservation bound."""
+    import sqlite3
+
+    from delivery.store import DeadLetter
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    store.set_review_budget(job.job_id, "0.50")
+    assert store.reserve_attempt(job.job_id, "maybe", "0.10") is True
+    store.record_attempt_response(
+        job.job_id, "maybe", {"generation_id": "gen-1", "response_content": "[]"}
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'failed', attempt_count = 5 "
+            "WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.commit()
+    assert (
+        store.dead_letter_settlement(
+            DeadLetter(job.job_id, "owner/repo", 17, "a" * 40, 3), reap=True
+        )
+        == 0
+    )
+
+
 class StatusGitHub(FakeGitHub):
     def __init__(self, *, fail_status=False):
         super().__init__()
@@ -1610,7 +1906,12 @@ def test_worker_posts_failure_status_for_dead_lettered_poison_job(
     tmp_path, monkeypatch
 ):
     """#359: a poison job that always raises dead-letters after exhausting
-    its claims; the final status must be failure, not a standing pending."""
+    its claims; the final status must be failure, not a standing pending.
+
+    #2101: the dead-letter also hands the head on as a takeover job, so
+    the scan that retires the poisoned incarnation is not the last word
+    on the PR — the failure status is still posted exactly once.
+    """
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     job = _job(store)
     github = StatusGitHub()
@@ -1627,27 +1928,58 @@ def test_worker_posts_failure_status_for_dead_lettered_poison_job(
         max_completion_tokens=100,
         lease_seconds=1.0,
         dry_run=False,
+        takeover_ramp_s=0,
     )
     # 5 claims (DEFAULT_MAX_ATTEMPTS) at retry_later, lease-expired between.
     for i in range(5):
         result = worker.run_once(worker_id="test", now=1000.0 + i * 10)
         assert result is not None and result["status"] == "retry_later"
-    # Next scan dead-letters the job: run_once returns None (queue empty)
-    # but exactly one terminal failure status is posted.
-    assert worker.run_once(worker_id="test", now=1100.0) is None
-    assert github.statuses[-1] == (
+    # Next scan dead-letters the job and, as the head's last attempt
+    # reserved nothing, claims the takeover it offered at once; exactly
+    # one terminal failure status is posted.
+    assert worker.run_once(worker_id="test", now=1100.0) is not None
+    assert (
         "owner/repo",
         "a" * 40,
         3,
         "failure",
         "Pascal review failed: attempts exhausted",
-    )
-    assert github.statuses.count(github.statuses[-1]) == 1
-    # A later scan never re-posts: the dead-letter is once-only.
+    ) in github.statuses
+    assert github.statuses.count(
+        (
+            "owner/repo",
+            "a" * 40,
+            3,
+            "failure",
+            "Pascal review failed: attempts exhausted",
+        )
+    ) == 1
+    # The head itself is offered again as a takeover (ramp 0 here).
+    with sqlite3.connect(store.path) as conn:
+        takeover = conn.execute(
+            "SELECT j.head_sha, j.state FROM review_jobs j "
+            "JOIN webhook_deliveries d ON d.job_id = j.job_id "
+            "WHERE d.delivery_id LIKE 'takeover:%'"
+        ).fetchall()
+        delivery = conn.execute(
+            "SELECT delivery_id FROM webhook_deliveries WHERE job_id != ?",
+            (job.job_id,),
+        ).fetchall()
+    assert takeover == [("a" * 40, "processing")]
+    assert delivery == [("takeover:owner/repo#17:" + "a" * 40,)]
+    # The dead-letter status is posted once and never re-posted: a later
+    # scan finds the takeover's lease live and the dead letter gone.
     assert worker.run_once(worker_id="test", now=1200.0) is None
-    assert github.statuses.count(github.statuses[-1]) == 1
-    assert github.statuses[-1][3] == "failure"
-    assert job.job_id  # silence unused-name lint in some configs
+    assert github.statuses.count(
+        ("owner/repo", "a" * 40, 3, "failure", "Pascal review failed: attempts exhausted")
+    ) == 1
+    # The takeover is a new incarnation that made its own attempt: the
+    # PR is not abandoned after its poison one.
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute(
+            "SELECT attempt_count FROM review_jobs WHERE job_id != ?",
+            (job.job_id,),
+        ).fetchone() == (1,)
 
 
 def test_worker_resumes_under_changed_env_budget_without_conflict(

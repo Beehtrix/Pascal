@@ -348,6 +348,12 @@ CREATE TABLE IF NOT EXISTS review_jobs (
     lease_token     TEXT,
     lease_until     REAL,
     allow_draft     INTEGER NOT NULL DEFAULT 0 CHECK (allow_draft IN (0, 1)),
+    -- #2101: NULL on rows a delivery created (the head's live
+    -- incarnation). On a row a worker spawned to take over a head it is
+    -- the spawn time; a retired incarnation keeps the time it was
+    -- superseded. Rows with a value live outside the per-head unique
+    -- tuple, so a spawn can never collide with the row it replaces.
+    received_at     REAL,
     UNIQUE (repo, number, head_sha, prompt_version, pass_mode)
 );
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
@@ -690,6 +696,8 @@ class DeadLetter:
     number: int
     head_sha: str
     installation_id: int
+    pass_mode: str = "single"
+    allow_draft: bool = False
 
 
 @dataclass(frozen=True)
@@ -1147,7 +1155,18 @@ class DeliveryStore:
                     row[3] == "u" and _index_cols(row[1]) == _five
                     for row in conn.execute("PRAGMA index_list(review_jobs)")
                 )
-                needs_converge = _has_uq_dup and _has_table_unique
+                # #2101: the 5-col uniqueness is now a PARTIAL index
+                # (delivery rows only, so a spawn can share a head with
+                # the row it replaces), so a duplicate index is a plain
+                # superset of it and always goes.
+                _has_partial_head = any(
+                    row[1] == "idx_review_jobs_head"
+                    and _index_cols(row[1]) == _five
+                    for row in conn.execute("PRAGMA index_list(review_jobs)")
+                )
+                needs_converge = _has_uq_dup and (
+                    _has_table_unique or _has_partial_head
+                )
                 # #970: a pass_mode-present table with NO 5-col
                 # uniqueness at all satisfied none of the gates above,
                 # so init was a silent no-op and the DB-level dedup
@@ -1156,7 +1175,9 @@ class DeliveryStore:
                 # regexes miss too much, cf. #971) and restore via the
                 # else-branch unique index below. A missing pass_mode
                 # column is handled by the ALTER path, not here.
-                _has_five_col_unique = _has_table_unique or _has_uq_dup
+                _has_five_col_unique = (
+                    _has_table_unique or _has_uq_dup or _has_partial_head
+                )
                 needs_unique_restore = (
                     "pass_mode" in job_columns and not _has_five_col_unique
                 )
@@ -1212,6 +1233,7 @@ class DeliveryStore:
                             "lease_token",
                             "lease_until",
                             "allow_draft",
+                            "received_at",
                         ]
                         columns = [
                             row[1]
@@ -1255,6 +1277,7 @@ class DeliveryStore:
                                 "lease_token",
                                 "lease_until",
                                 "allow_draft",
+                                "received_at",
                             ]:
                                 logger.warning(
                                     "dropping stale review_jobs_new with "
@@ -1282,6 +1305,7 @@ class DeliveryStore:
                             "lease_until REAL, "
                             "allow_draft INTEGER NOT NULL DEFAULT 0 "
                             "CHECK (allow_draft IN (0, 1)), "
+                            "received_at REAL, "
                             "UNIQUE (repo, number, head_sha, prompt_version, pass_mode)"
                             ")"
                         )
@@ -1332,6 +1356,91 @@ class DeliveryStore:
                 raise
             finally:
                 conn.execute("PRAGMA foreign_keys=ON")
+
+        # Migration (#2101): a spawned takeover row carries received_at
+        # and must be able to stand next to the row it replaces, so the
+        # 5-column UNIQUE has to become a partial index (delivery rows
+        # only) on every DB created before it. SQLite cannot drop a
+        # table constraint, so the table is rebuilt with the widened
+        # shape; indexes are recreated from their stored SQL. This runs
+        # after the #969/#970 block above so that block never sees the
+        # partial index (whose predicate it does not model); the
+        # per-head dedup guarantee moves to idx_review_jobs_head.
+        with closing(self._connect()) as conn:
+            columns = [
+                row[1] for row in conn.execute("PRAGMA table_info(review_jobs)")
+            ]
+            has_partial = any(
+                row[1] == "idx_review_jobs_head"
+                for row in conn.execute("PRAGMA index_list(review_jobs)")
+            )
+            if columns and not has_partial:
+                # The 5-col UNIQUE predicates below are replaced by the
+                # partial index, so none of them may be replayed.
+                index_sql = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type = 'index' "
+                        "AND tbl_name = 'review_jobs' AND sql IS NOT NULL "
+                        "AND name NOT IN ('uq_review_jobs_unique', "
+                        "'idx_review_jobs_head')"
+                    ).fetchall()
+                ]
+                conn.execute("PRAGMA foreign_keys=OFF")
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if "received_at" not in columns:
+                        conn.execute(
+                            "ALTER TABLE review_jobs ADD COLUMN received_at REAL"
+                        )
+                    columns = [
+                        row[1]
+                        for row in conn.execute("PRAGMA table_info(review_jobs)")
+                    ]
+                    column_list = ", ".join(columns)
+                    conn.execute(
+                        "CREATE TABLE review_jobs_spawn ("
+                        "job_id TEXT PRIMARY KEY, "
+                        "repo TEXT NOT NULL, "
+                        "number INTEGER NOT NULL CHECK (number > 0), "
+                        "head_sha TEXT NOT NULL, "
+                        "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+                        "prompt_version TEXT NOT NULL, "
+                        "pass_mode TEXT NOT NULL DEFAULT 'single', "
+                        "state TEXT NOT NULL CHECK (state IN "
+                        "('queued', 'processing', 'complete', 'blocked', 'failed')), "
+                        "created_at REAL NOT NULL, "
+                        "updated_at REAL NOT NULL, "
+                        "attempt_count INTEGER NOT NULL DEFAULT 0, "
+                        "lease_owner TEXT, "
+                        "lease_token TEXT, "
+                        "lease_until REAL, "
+                        "allow_draft INTEGER NOT NULL DEFAULT 0 "
+                        "CHECK (allow_draft IN (0, 1)), "
+                        "received_at REAL"
+                        ")"
+                    )
+                    conn.execute(
+                        f"INSERT INTO review_jobs_spawn ({column_list}) "
+                        f"SELECT {column_list} FROM review_jobs"
+                    )
+                    conn.execute("DROP TABLE review_jobs")
+                    conn.execute(
+                        "ALTER TABLE review_jobs_spawn RENAME TO review_jobs"
+                    )
+                    for sql in index_sql:
+                        conn.execute(sql)
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_review_jobs_head "
+                        "ON review_jobs(repo, number, head_sha, prompt_version, "
+                        "pass_mode) WHERE received_at IS NULL"
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.execute("PRAGMA foreign_keys=ON")
 
         # Migration: legacy narrower CHECK constraints (#1637).
         # CREATE TABLE IF NOT EXISTS no-ops on legacy DBs, so an old
@@ -1570,6 +1679,7 @@ class DeliveryStore:
         allow_draft: bool = False,
         received_at: float | None = None,
         explicit_retry: bool = False,
+        spawn: bool = False,
     ) -> EnqueueResult:
         """Persist a webhook delivery and one job per PR head/prompt version.
 
@@ -1577,6 +1687,14 @@ class DeliveryStore:
         a webhook or the reconcile sweep) additionally resurrects a
         ``blocked`` job that has no stored result — see the dedupe
         branch (#189).
+
+        ``spawn`` (the worker re-queueing a head whose only leftover is a
+        provably-not-sent reservation, #2098/#2101 review) starts a new
+        job for the head instead of resurrecting the blocked row. The
+        money has to stay on the old incarnation: a fresh incarnation
+        supersedes every not-``attestation_valid`` settlement
+        (#1904/#1953), which would let a redelivered webhook resurrect
+        the old reservation as an orphan at its full reserved bound.
         """
         self._ensure_writable()
         if not isinstance(pass_mode, str) or pass_mode not in KNOWN_PASS_MODES:
@@ -1588,6 +1706,10 @@ class DeliveryStore:
             raise ValueError("allow_draft must be a bool")
         if not isinstance(explicit_retry, bool):
             raise ValueError("explicit_retry must be a bool")
+        if not isinstance(spawn, bool):
+            raise ValueError("spawn must be a bool")
+        if spawn and explicit_retry:
+            raise ValueError("spawn and explicit_retry are mutually exclusive")
         self._validate(
             delivery_id,
             payload_sha256,
@@ -1597,9 +1719,18 @@ class DeliveryStore:
             installation_id,
             prompt_version,
         )
-        now = time.time() if received_at is None else _to_float(received_at)
-        if not _is_finite(now):
+        # A delivery's received_at is when the event first reached the
+        # queue, and the run clock of its job: ages, metrics and the
+        # takeover ramp all read the job's created_at (#2101). A
+        # takeover carries a stamp instead — the instant to ramp from —
+        # so only a delivery moves the clock.
+        if received_at is not None and not _is_finite(received_at):
             raise ValueError("received_at must be finite")
+        now = time.time()
+        ramp_origin = _to_float(received_at) if received_at is not None else None
+        row_clock = now
+        if received_at is not None and not spawn:
+            row_clock = ramp_origin
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -1666,12 +1797,32 @@ class DeliveryStore:
             same_head_delivery = not prior_hit and not delivery_id.startswith(
                 ("reconcile:", "command:")
             )
-            row = conn.execute(
-                "SELECT job_id, allow_draft, state, updated_at FROM review_jobs "
-                "WHERE repo = ? AND number = ? "
-                "AND head_sha = ? AND prompt_version = ? AND pass_mode = ?",
-                (repo, number, head_sha, prompt_version, pass_mode),
-            ).fetchone()
+            if spawn:
+                # #2101: the new row must not collide with the one it
+                # replaces, so that row leaves the head's unique key —
+                # its inbox state, lease and spend ledger stay untouched
+                # (a live incarnation keeps running; a retired one keeps
+                # the state and money an operator has to see).
+                conn.execute(
+                    "UPDATE review_jobs SET received_at = ? "
+                    "WHERE repo = ? AND number = ? AND head_sha = ? "
+                    "AND prompt_version = ? AND pass_mode = ? "
+                    "AND received_at IS NULL",
+                    (now, repo, number, head_sha, prompt_version, pass_mode),
+                )
+            # A spawn is a fresh job even when the same head is already
+            # queued (a replay deduped above; a racing delivery just
+            # makes a twin the current-head filter resolves).
+            row = (
+                None
+                if spawn
+                else conn.execute(
+                    "SELECT job_id, allow_draft, state, updated_at FROM review_jobs "
+                    "WHERE repo = ? AND number = ? "
+                    "AND head_sha = ? AND prompt_version = ? AND pass_mode = ?",
+                    (repo, number, head_sha, prompt_version, pass_mode),
+                ).fetchone()
+            )
             created = row is None
             resurrect = False
             if created:
@@ -1679,8 +1830,8 @@ class DeliveryStore:
                 conn.execute(
                     "INSERT INTO review_jobs "
                     "(job_id, repo, number, head_sha, installation_id, prompt_version, pass_mode, "
-                    "allow_draft, state, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "allow_draft, state, created_at, updated_at, received_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         job_id,
                         repo,
@@ -1691,8 +1842,9 @@ class DeliveryStore:
                         pass_mode,
                         1 if allow_draft else 0,
                         "queued",
-                        now,
-                        now,
+                        row_clock,
+                        row_clock,
+                        ramp_origin if spawn else None,
                     ),
                 )
             else:
@@ -1918,6 +2070,225 @@ class DeliveryStore:
         finally:
             conn.close()
 
+    def dead_letter_settlement(self, dead, *, reap: bool = False) -> int:
+        """Retire what a just-dead-lettered job leaves behind (#2101).
+
+        Exhausted attempts that never sent anything (a poison job that
+        raised before any request) leave their ``reserved`` rows behind
+        with a live ``expires_at``, so #1838's sweep — which only ages
+        rows whose expiry has passed — would keep this head out of the
+        queue for an hour. They are provably nothing: no request was
+        ever dispatched for this incarnation, so no bill can land.
+
+        With ``reap`` the holder knows the incarnation never reached a
+        send (the worker reclaimed it from an expired lease and the
+        claim had no prior result); such a row is settled at zero when
+        it carries no response identity, before or after expiry, and
+        when it carries only a provably-not-sent refusal. Without
+        ``reap`` nothing is settled and the caller must leave the job to
+        the sweep (a live send must keep its own settlement path).
+
+        Returns the number of rows settled. Zero means a reservation may
+        still stand.
+        """
+        self._ensure_writable()
+        if not isinstance(dead, DeadLetter):
+            raise ValueError("dead must be a DeadLetter")
+        if not reap:
+            return 0
+        now = time.time()
+        settled = 0
+        with closing(self._connect()) as conn:
+            live = conn.execute(
+                "SELECT state FROM review_jobs WHERE job_id = ?",
+                (dead.job_id,),
+            ).fetchone()
+            if live is None or live[0] != "failed":
+                # The row moved on (resurrected and re-dead-lettered, or
+                # settled by a later claim): nothing left to judge here.
+                return 0
+            rows = conn.execute(
+                "SELECT attempt_id, details_json FROM spend_attempts "
+                "WHERE job_id = ? AND state = 'reserved'",
+                (dead.job_id,),
+            ).fetchall()
+            for attempt_id, details_json in rows:
+                details = _loads_spend_details(details_json)
+                proof = details.get("not_sent_proof") is not None
+                if not proof and "generation_id" not in details:
+                    proof = not isinstance(details.get("response_content"), str)
+                if not proof:
+                    continue
+                settled += self._settle_reserved_at_zero(
+                    conn, dead.job_id, attempt_id, details, now, reason="dead_letter"
+                )
+            conn.commit()
+        return settled
+
+    def _settle_reserved_at_zero(
+        self,
+        conn: sqlite3.Connection,
+        job_id: str,
+        attempt_id: str,
+        details: dict,
+        now: float,
+        *,
+        reason: str,
+    ) -> int:
+        """Settle one provably-no-bill reservation at zero (#2101 review).
+
+        ``attestation_valid`` stays False, so cached_response and
+        request_response keep failing closed on the row; the request
+        fingerprint is superseded (kept for audit) like #1838's orphans.
+        """
+        settled_details = dict(details)
+        fingerprint = settled_details.pop("request_fingerprint", None)
+        if fingerprint is not None:
+            settled_details["superseded_request_fingerprint"] = fingerprint
+        settled_details.update(
+            {
+                "attestation_valid": False,
+                "cost_basis": "provably_not_billed",
+                "resurrection_superseded": True,
+                "settled_by": reason,
+            }
+        )
+        cursor = conn.execute(
+            "UPDATE spend_attempts SET actual_usd = '0', state = 'settled', "
+            "details_json = ?, settled_at = ? WHERE job_id = ? "
+            "AND attempt_id = ? AND state = 'reserved'",
+            (json.dumps(settled_details, sort_keys=True), now, job_id, attempt_id),
+        )
+        return cursor.rowcount
+
+    def head_leftover(
+        self, repo: str, number: int, head_sha: str, *, pass_mode: str = "single"
+    ) -> dict | None:
+        """Classify what a superseded head leaves behind for its re-review.
+
+        Returns None when no incarnation of ``(repo, number, head_sha)``
+        ever reached spend, else a dict with:
+
+        - ``released_attempts``: display-only, provably-not-sent attempts
+          (``state == 'not_sent'``) across the head's jobs. They are
+          history, not a reservation.
+        - ``blocked_no_result``: whether some incarnation of the head is
+          blocked without a stored result (the worker refuses to spawn
+          then, so the #1904/#1953 supersede rules keep their reach).
+
+        A ``not_sent`` row stays ``reserved`` when the process dies
+        between the provider's refusal and ``release_attempt``
+        (#2098/#2101 review): the release is best effort there, so the
+        money side must never treat "failed before dispatch" as
+        settled. The worker uses this to tell "nothing to settle, worth
+        a fresh incarnation" (``released_attempts`` > 0, nothing
+        blocked) from "a reservation may still stand" (0).
+        """
+        self._validate_command(repo, number)
+        if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
+            raise ValueError("head_sha must be a 40- or 64-character hex SHA")
+        if not isinstance(pass_mode, str) or pass_mode not in KNOWN_PASS_MODES:
+            raise ValueError(f"unknown pass_mode {pass_mode!r}")
+        with closing(self._connect()) as conn:
+            jobs = conn.execute(
+                "SELECT job_id, state, "
+                "(SELECT COUNT(*) FROM review_results r WHERE r.job_id = j.job_id) "
+                "FROM review_jobs j "
+                "WHERE repo = ? AND number = ? AND head_sha = ? AND pass_mode = ?",
+                (repo, number, head_sha, pass_mode),
+            ).fetchall()
+            if not jobs:
+                return None
+            released = 0
+            spent = False
+            for job_id, _state, _results in jobs:
+                for attempt_state in conn.execute(
+                    "SELECT state FROM spend_attempts WHERE job_id = ?", (job_id,)
+                ):
+                    spent = True
+                    if attempt_state[0] == "not_sent":
+                        released += 1
+        if not spent:
+            return None
+        return {
+            "released_attempts": released,
+            "blocked_no_result": any(
+                state == "blocked" and results == 0
+                for _job_id, state, results in jobs
+            ),
+        }
+
+    def settle_released_reservations(
+        self, repo: str, number: int, head_sha: str, *, reason: str
+    ) -> int:
+        """Settle a superseded head's aged provably-not-sent leftovers.
+
+        A refusal the provider proved was not sent leaves the attempt
+        ``reserved`` when the process dies before ``release_attempt``
+        (#2098/#2101 review). Nothing can bill it, so once the leash has
+        run and the worker re-queued the head itself, the row is settled
+        at zero instead of waiting for a webhook redelivery to price it
+        as an orphan at its full reserved bound (#1838). Only rows older
+        than RESURRECTION_ORPHAN_MIN_AGE_S are touched, so a live send
+        is never settled underneath its worker. Returns the count.
+        """
+        self._ensure_writable()
+        self._validate_command(repo, number)
+        if not isinstance(head_sha, str) or not _SHA_RE.fullmatch(head_sha):
+            raise ValueError("head_sha must be a 40- or 64-character hex SHA")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("settlement reason is required")
+        now = time.time()
+        with closing(self._connect()) as conn:
+            job_ids = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT job_id FROM review_jobs "
+                    "WHERE repo = ? AND number = ? AND head_sha = ?",
+                    (repo, number, head_sha),
+                )
+            ]
+            settled = 0
+            for job_id in job_ids:
+                rows = conn.execute(
+                    "SELECT attempt_id, details_json, created_at "
+                    "FROM spend_attempts WHERE job_id = ? AND state = 'reserved'",
+                    (job_id,),
+                ).fetchall()
+                for attempt_id, details_json, created_at in rows:
+                    details = _loads_spend_details(details_json)
+                    proof = details.get("not_sent_proof") is not None
+                    if not proof:
+                        # A refusal inside a try that failed to release
+                        # journals no proof: only a row with no response
+                        # identity at all can be proved to have never
+                        # been billed.
+                        proof = not details.get(
+                            "generation_id"
+                        ) and not isinstance(details.get("response_content"), str)
+                    if not proof:
+                        continue
+                    # A provably-nothing row needs no ageing: nothing can
+                    # bill it, and leaving it reserved keeps the head out
+                    # of the queue for the orphan bound (#2101). Only a
+                    # row that might still be billed waits for its bound.
+                    if (
+                        not proof
+                        and _is_finite(created_at)
+                        and now - created_at < RESURRECTION_ORPHAN_MIN_AGE_S
+                    ):
+                        continue
+                    settled += self._settle_reserved_at_zero(
+                        conn,
+                        job_id,
+                        attempt_id,
+                        details,
+                        now,
+                        reason=reason,
+                    )
+            conn.commit()
+        return settled
+
     def claim_next(
         self,
         *,
@@ -1926,6 +2297,9 @@ class DeliveryStore:
         lease_seconds: float = 1800.0,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         dead_lettered: list[DeadLetter] | None = None,
+        takeover_not_before: float | None = None,
+        ignore_takeover_ramp: bool = False,
+        ignore_takeover_ramp_rows: set[str] | None = None,
     ) -> JobClaim | None:
         """Claim one queued/expired job under an atomic lease.
 
@@ -1948,6 +2322,17 @@ class DeliveryStore:
         is never scanned again. Jobs whose result already posted/dry-ran
         are NOT appended: their review is live (or deliberately
         unposted), so a failure status would contradict it.
+
+        Spawned takeover rows (#2101) whose `received_at` is later than
+        `takeover_not_before` stay out of the queue for one ramp, so the
+        head's abandoned reservation can age first (see
+        DeliveryWorker._launch_after_leash). Delivery rows — NULL
+        `received_at` — are never held. `ignore_takeover_ramp` covers the
+        pass that runs the takeover's own head (`reclaim=False` in
+        DeliveryWorker.run_once): its ramp was measured from the head's
+        other rows, which would keep its own queue stuck behind them.
+        `ignore_takeover_ramp_rows` names spawned rows that skip the ramp
+        in an ordinary scan: the head's own dead-letter replacement.
         """
         self._ensure_writable()
         if not isinstance(worker_id, str) or not worker_id.strip():
@@ -1963,6 +2348,8 @@ class DeliveryStore:
         # and roll back the dead-letter, wedging the queue.
         if dead_lettered is not None and not isinstance(dead_lettered, list):
             raise ValueError("dead_lettered must be a list or None")
+        if takeover_not_before is not None and not _is_finite(takeover_not_before):
+            raise ValueError("takeover_not_before must be finite when given")
         current = time.time() if now is None else _to_float(now)
         if (
             not _is_finite(current)
@@ -1976,14 +2363,33 @@ class DeliveryStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             while True:
-                row = conn.execute(
-                    "SELECT job_id, repo, number, head_sha, installation_id, "
-                    "prompt_version, pass_mode, attempt_count, allow_draft FROM review_jobs "
-                    "WHERE state = 'queued' OR "
-                    "(state = 'processing' AND lease_until <= ?) "
-                    "ORDER BY created_at, job_id LIMIT 1",
-                    (current,),
-                ).fetchone()
+                if ignore_takeover_ramp:
+                    row = conn.execute(
+                        "SELECT job_id, repo, number, head_sha, installation_id, "
+                        "prompt_version, pass_mode, attempt_count, allow_draft "
+                        "FROM review_jobs WHERE state = 'queued' OR "
+                        "(state = 'processing' AND lease_until <= ?) "
+                        "ORDER BY created_at, job_id LIMIT 1",
+                        (current,),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT job_id, repo, number, head_sha, installation_id, "
+                        "prompt_version, pass_mode, attempt_count, allow_draft "
+                        "FROM review_jobs WHERE (state = 'queued' OR "
+                        "(state = 'processing' AND lease_until <= ?)) "
+                        "AND (received_at IS NULL OR received_at <= ? "
+                        "OR job_id IN (SELECT value FROM json_each(?))) "
+                        "ORDER BY created_at, job_id LIMIT 1",
+                        (
+                            current,
+                            current if takeover_not_before is None
+                            else takeover_not_before,
+                            # The head's own takeover rows never wait
+                            # for their ramp.
+                            json.dumps(sorted(ignore_takeover_ramp_rows or [])),
+                        ),
+                    ).fetchone()
                 if row is None:
                     conn.commit()
                     return None
@@ -2028,7 +2434,15 @@ class DeliveryStore:
                     )
                     if dead_lettered is not None and job_state != "complete":
                         dead_lettered.append(
-                            DeadLetter(row[0], row[1], row[2], row[3], row[4])
+                            DeadLetter(
+                                row[0],
+                                row[1],
+                                row[2],
+                                row[3],
+                                row[4],
+                                pass_mode=row[6],
+                                allow_draft=bool(row[8]),
+                            )
                         )
                     continue
                 token = uuid.uuid4().hex
