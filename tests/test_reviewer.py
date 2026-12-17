@@ -71,6 +71,27 @@ def test_to_comment_rejects_boolean_and_fractional_line_numbers(line):
     )
 
 
+@pytest.mark.parametrize(
+    "line, expected",
+    [("2.0", 2), ("1e1", 10), (" 2.0 ", 2), ("2", 2), ("-5", 0)],
+)
+def test_to_comment_accepts_integral_float_string_lines(line, expected):
+    """Regression #1604: integral float-string line numbers ("2.0",
+    "1e1") were rejected by int(), dropping a sole real finding to a
+    false-clean, while the verify parser accepted them (#998)."""
+    c = reviewer.to_comment({"path": "a.py", "line": line, "confidence": 0.9})
+    assert c is not None and c.line == expected
+
+
+@pytest.mark.parametrize("line", ["2.5", "١", "abc", " ", "inf", "nan"])
+def test_to_comment_rejects_nonintegral_or_nonascii_line_strings(line):
+    """#1604 boundary: non-integral, Unicode-digit, and junk line
+    strings still return None."""
+    assert (
+        reviewer.to_comment({"path": "a.py", "line": line, "confidence": 0.9}) is None
+    )
+
+
 def test_review_pr_applies_gate_and_sorts(monkeypatch):
     payload = (
         '[{"path": "a.py", "line": 10, "severity": "blocker",'
