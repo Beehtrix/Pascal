@@ -1286,18 +1286,9 @@ class DeliveryStore:
                                     "THEN installation_id ELSE 1 END"
                                 )
                             elif _col == "number":
-                                # Non-positive/corrupt numbers get a
-                                # fresh positive value above every valid
-                                # number, offset by rowid so repaired
-                                # rows cannot collide with each other.
-                                select_exprs.append(
-                                    "CASE WHEN typeof(number) = 'integer' "
-                                    "AND number > 0 THEN number ELSE "
-                                    "(SELECT COALESCE(MAX(number), 0) "
-                                    "FROM review_jobs WHERE "
-                                    "typeof(number) = 'integer' "
-                                    "AND number > 0) + rowid END"
-                                )
+                                # Repaired in the pre-pass below; keep
+                                # the column as-is on the copy.
+                                select_exprs.append("number")
                             else:
                                 select_exprs.append(_col)
                         repair_predicates = []
@@ -1320,6 +1311,43 @@ class DeliveryStore:
                             repair_predicates.append(
                                 "typeof(number) != 'integer' OR number <= 0"
                             )
+                        if "number" in columns:
+                            # #2126 review: repaired numbers must be
+                            # guaranteed above EVERY existing positive
+                            # numeric value (including REAL rows the
+                            # integer-only MAX ignored), and distinct
+                            # from each other — the old
+                            # MAX(int)+rowid could equal a valid row
+                            # and re-raise IntegrityError inside init.
+                            # Assign base+k (k by rowid order) in a
+                            # pre-pass; the legacy table has no CHECK
+                            # constraints yet, and base+k is unique
+                            # across the table, so the 4-col UNIQUE
+                            # cannot collide either.
+                            max_row = conn.execute(
+                                "SELECT MAX(number) FROM review_jobs "
+                                "WHERE typeof(number) IN ('integer', 'real') "
+                                "AND number > 0"
+                            ).fetchone()
+                            number_base = (
+                                int(max_row[0])
+                                if max_row is not None and max_row[0] is not None
+                                else 0
+                            )
+                            bad_number_rowids = [
+                                r[0]
+                                for r in conn.execute(
+                                    "SELECT rowid FROM review_jobs "
+                                    "WHERE typeof(number) != 'integer' "
+                                    "OR number <= 0 ORDER BY rowid"
+                                )
+                            ]
+                            for offset, rowid in enumerate(bad_number_rowids, start=1):
+                                conn.execute(
+                                    "UPDATE review_jobs SET number = ? "
+                                    "WHERE rowid = ?",
+                                    (number_base + offset, rowid),
+                                )
                         if repair_predicates:
                             repaired_jobs = [
                                 row[0]

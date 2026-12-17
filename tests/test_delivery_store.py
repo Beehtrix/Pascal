@@ -2580,6 +2580,34 @@ def test_legacy_review_jobs_rebuild_shifts_nonpositive_number_and_installation_i
     assert store is not None
 
 
+def test_legacy_review_jobs_rebuild_repaired_number_above_all_values(tmp_path):
+    """Regression #2126 review: a repaired number MUST exceed every
+    existing positive value in the legacy table — including a REAL
+    number the old integer-only MAX ignored — and stay distinct from
+    valid rows; otherwise the rebuild raises IntegrityError inside init
+    and wedges boot (the exact failure this PR fixes)."""
+    path = _legacy_jobs_no_check_db(
+        tmp_path / "jobs3.sqlite3",
+        [
+            # Valid row at 1; a REAL 5.0 that MAX(number) over
+            # typeof='integer' ignored; a 0 that gets repaired.
+            ("valid-job", "owner/repo", 1, "a" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+            ("real-job", "owner/repo", 5.0, "b" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+            ("zero-job", "owner/repo", 0, "c" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+        ],
+    )
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    row = conn.execute(
+        "SELECT number FROM review_jobs WHERE job_id = 'zero-job'"
+    ).fetchone()
+    conn.close()
+    assert row is not None
+    # Strictly above the REAL 5.0 (old MAX(int)+rowid could be <= 5).
+    assert row[0] > 5
+    assert store is not None
+
+
 def test_read_only_store_rejects_every_write(tmp_path):
     """A store opened with read_only=True raises ValueError on every
     mutating method instead of leaking a raw sqlite OperationalError."""
