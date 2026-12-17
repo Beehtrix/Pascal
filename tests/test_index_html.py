@@ -94,7 +94,7 @@ setTimeout(() => {
     out = _run_node(probe.replace("__SCRIPT__", script))
     data = json.loads(out)
     assert (
-        data["text"] == "Press Ctrl+C"
+        data["text"] == "Press Ctrl+C/Cmd+C"
     )  # execCommand refused: nothing copied yet, selection is live for Ctrl+C
     assert data["selectedValue"] == "cmd-text"
     assert data["appended"] is True
@@ -156,7 +156,7 @@ setTimeout(() => {
 """
     out = _run_node(probe.replace("__SCRIPT__", script))
     data = json.loads(out)
-    assert data["text"] == "Press Ctrl+C"
+    assert data["text"] == "Press Ctrl+C/Cmd+C"
     assert data["rangeOnCode"] is True
     assert data["appended"] is False  # primary path; no textarea created
 
@@ -209,7 +209,7 @@ setTimeout(() => {
     out = _run_node(probe.replace("__SCRIPT__", script))
     data = json.loads(out)
     assert data["threw"] is None
-    assert data["text"] == "Press Ctrl+C"
+    assert data["text"] == "Press Ctrl+C/Cmd+C"
 
 
 def test_copy_sync_clipboard_throw_routes_to_selection_fallback() -> None:
@@ -243,5 +243,5 @@ setTimeout(() => {
     out = _run_node(probe.replace("__SCRIPT__", script))
     data = json.loads(out)
     assert data["threw"] is None
-    assert data["text"] == "Press Ctrl+C"
+    assert data["text"] == "Press Ctrl+C/Cmd+C"
     assert data["taValue"] == "cmd-text"
