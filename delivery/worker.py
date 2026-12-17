@@ -858,9 +858,18 @@ class DeliveryWorker:
         # PROMPT_VERSION bump must not make the sweep re-review every
         # open head. Heads with a job at the current version still
         # flow through (dedupe + #2031 resurrection).
-        if self.store.has_other_prompt_version_jobs(
-            repo, number, head["sha"], PROMPT_VERSION
-        ):
+        try:
+            if self.store.has_other_prompt_version_jobs(
+                repo, number, head["sha"], PROMPT_VERSION
+            ):
+                return False
+        except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
+            logger.warning(
+                "reconciliation prompt-version check failed for %s#%s (%s); skipping",
+                repo,
+                number,
+                exc,
+            )
             return False
         # Keep the legacy identity whenever it fits the store's 128-char
         # delivery-id cap so pre-deploy reconcile rows still dedupe at the
