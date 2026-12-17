@@ -648,13 +648,6 @@ def _context_allocation_with_texts(files: list[dict], total_chars: int):
     return line_caps, caps, texts
 
 
-def _context_allocation(files: list[dict], total_chars: int):
-    """(line_caps, char_caps) per context-bearing file."""
-    line_caps, caps, _ = _context_allocation_with_texts(files, total_chars)
-    return line_caps, caps
-
-
-
 def _rules_payload(rules: list | None) -> list[dict]:
     """Repo rules (issue #14) as untrusted prompt data; [] when absent.
 
