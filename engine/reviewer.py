@@ -405,6 +405,34 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     return "", parse_findings_v8(text, pr), {}
 
 
+def _integral_string_index(raw: str) -> int | None:
+    """Parse an integral index from a model string (#1604, #998).
+
+    Mirrors the verify parser's string branch: ASCII-gated int() for
+    decimal spellings, then float() for integral forms like ``"2.0"``
+    or ``"1e1"``. Non-integral, non-finite, Unicode-digit, and junk
+    strings stay malformed (None).
+    """
+    stripped = raw.strip()
+    if stripped.removeprefix("-").isdecimal() and stripped.isascii():
+        try:
+            return int(stripped)
+        except ValueError:
+            return None
+    if stripped.isascii():
+        try:
+            as_float = float(stripped)
+        except ValueError:
+            as_float = None
+        if (
+            as_float is not None
+            and math.isfinite(as_float)
+            and as_float.is_integer()
+        ):
+            return int(as_float)
+    return None
+
+
 def to_comment(d: dict) -> Comment | None:
     """Map one raw model dict to a Comment, clamping junk values."""
     path = d.get("path")
@@ -420,12 +448,23 @@ def to_comment(d: dict) -> Comment | None:
     raw_confidence = d.get("confidence")
     if isinstance(raw_confidence, bool):
         return None
+    if isinstance(raw_line, str) and raw_line:
+        # Integral float-strings ("2.0", "1e1") coerce like the verify
+        # parser's indices (#1604); plain/junk strings keep their old
+        # int() behavior for decimal spellings, None otherwise.
+        line = _integral_string_index(raw_line)
+        if line is None:
+            return None
+    else:
+        try:
+            line = int(raw_line or 0)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if isinstance(raw_line, float) and raw_line != line:
+            return None
     try:
-        line = int(raw_line or 0)
         confidence = float(raw_confidence or 0.0)
     except (TypeError, ValueError, OverflowError):
-        return None
-    if isinstance(raw_line, float) and raw_line != line:
         return None
     if not math.isfinite(confidence):
         return None
