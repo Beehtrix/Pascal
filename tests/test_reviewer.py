@@ -1181,20 +1181,17 @@ def test_to_comment_skips_finding_with_blank_title_and_blank_body():
     assert title_only is not None and title_only.body == ""
 
 
-def test_review_pr_blank_finding_is_not_a_false_clean_blocker():
-    """Regression #1605: a contentless blocker-level finding must not
-    count as a posted finding; review_pr's sole blank finding yields no
-    comments (previously a header-only comment)."""
-    from engine.reviewer import to_comment
-
-    raw = {
-        "path": "src/a.py",
-        "line": 2,
-        "severity": "major",
-        "category": "correctness",
-        "confidence": 0.95,
-    }
-    assert to_comment(raw) is None
+def test_review_pr_blank_finding_is_not_a_false_clean_blocker(monkeypatch):
+    """Regression #1605: a contentless finding must not count as a
+    posted finding; review_pr's sole blank finding yields no comments
+    (previously a header-only comment from the blank fields)."""
+    payload = (
+        '[{"path": "a.py", "line": 10, "severity": "blocker",'
+        ' "category": "correctness", "confidence": 0.95}]'
+    )
+    monkeypatch.setattr(reviewer, "chat", lambda *a, **k: payload)
+    out = reviewer.review_pr(_pr(), _settings())
+    assert out == []
 
 
 def test_review_parsers_tolerate_deep_and_huge_int_model_output():
