@@ -65,16 +65,27 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
         if not self._request_slots.acquire(blocking=False):
             self.shutdown_request(request)
             return
+        # #1665 review: register the thread BEFORE start() so a
+        # KeyboardInterrupt landing between start() and the thread's
+        # first instruction cannot let drain_handlers observe an empty
+        # set and miss the in-flight handler.
+        thread = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+        )
+        thread.daemon = self.daemon_threads
+        with self._handler_threads_lock:
+            self._handler_threads.add(thread)
         try:
-            super().process_request(request, client_address)
+            thread.start()
         except Exception:
+            with self._handler_threads_lock:
+                self._handler_threads.discard(thread)
             self._request_slots.release()
             raise
 
     def process_request_thread(self, request, client_address):
         thread = threading.current_thread()
-        with self._handler_threads_lock:
-            self._handler_threads.add(thread)
         try:
             super().process_request_thread(request, client_address)
         finally:
@@ -91,24 +102,24 @@ class _DeliveryHTTPServer(ThreadingHTTPServer):
         slow-drip client hold shutdown past the deadline.
         """
         deadline = time.monotonic() + max(0.0, timeout)
+        attempted: set[threading.Thread] = set()
         while True:
             with self._handler_threads_lock:
-                threads = list(self._handler_threads)
+                threads = [
+                    t for t in self._handler_threads if t not in attempted
+                ]
             if not threads:
-                return
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
                 return
             for thread in threads:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return
+                # #1665 review: track attempted threads so a still-alive
+                # one is not re-joined in a spin loop; the deadline
+                # bounds it either way.
                 thread.join(remaining)
-            with self._handler_threads_lock:
-                still_running = [
-                    thread for thread in threads if thread.is_alive()
-                ]
-            if not still_running:
+                attempted.add(thread)
+            if time.monotonic() >= deadline:
                 return
 
     def handle_error(self, request, client_address):

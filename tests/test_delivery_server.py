@@ -472,6 +472,41 @@ def test_shutdown_drains_inflight_handler_bounded(monkeypatch):
         thread.join(2)
 
 
+def test_process_request_registers_thread_before_start(monkeypatch):
+    """Regression #1665 review: the handler thread must be in
+    _handler_threads BEFORE start(), so a KeyboardInterrupt landing
+    right after start() cannot let drain_handlers observe an empty set
+    and miss the in-flight handler."""
+    server = server_module._DeliveryHTTPServer(
+        ("127.0.0.1", 0), server_module.BaseHTTPRequestHandler
+    )
+    try:
+        seen = {}
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), **kwargs):
+                self.daemon = False
+                self.target = target
+                self.args = args
+                self.started = False
+
+            def start(self):
+                # At start() time the thread must already be tracked.
+                with server._handler_threads_lock:
+                    seen["tracked"] = self in server._handler_threads
+                self.started = True
+
+        monkeypatch.setattr(server_module.threading, "Thread", FakeThread)
+        request = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            server.process_request(request, ("127.0.0.1", 1))
+        finally:
+            request.close()
+        assert seen.get("tracked") is True
+    finally:
+        server.server_close()
+
+
 def test_responses_hide_python_version_and_dashboard_is_unframeable(tmp_path):
     """No interpreter version in Server; nosniff everywhere, frame
     denial on the dashboard HTML (#387)."""
