@@ -31,6 +31,8 @@ import re
 import tomllib
 from dataclasses import dataclass, field, replace
 
+from .safe_repr import bounded_repr
+
 logger = logging.getLogger(__name__)
 
 
@@ -71,22 +73,6 @@ MAX_CONTRACT_CHARS = 8000
 
 _SEVERITIES = {"blocker", "major", "minor", "nit"}
 _REF_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
-
-
-def _safe_repr(value, limit: int = 120) -> str:
-    """repr() for validation messages without escaping the named error (#1963).
-
-    A huge int exceeds CPython's int_max_str_digits, a deep container
-    raises RecursionError, and a rambling value should not bloat the
-    message; fall back to the type name and cap the rendered text.
-    """
-    try:
-        text = repr(value)
-    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
-        return f"<{type(value).__name__}>"
-    if len(text) > limit:
-        return text[: limit - 3] + "..."
-    return text
 
 
 @dataclass(frozen=True)
@@ -160,7 +146,7 @@ class Rule:
         ):
             raise ValueError(
                 f"Rule.severity must be one of {sorted(_SEVERITIES)} or None, "
-                f"got {_safe_repr(self.severity)}"
+                f"got {bounded_repr(self.severity)}"
             )
         if not isinstance(self.truncated, bool):
             raise TypeError(

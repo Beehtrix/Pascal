@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from .safe_repr import bounded_repr
+
 
 def _parse_category_thresholds() -> dict | None:
     """Parse REVIEW_CATEGORY_THRESHOLDS env var as JSON mapping category->threshold.
@@ -268,22 +270,6 @@ def _validate_base_url(value: str, env_name: str) -> str:
     return value
 
 
-def _safe_repr(value: object, limit: int = 120) -> str:
-    """Bounded repr() for refusal messages (#1962).
-
-    A huge int exceeds CPython's int_max_str_digits, a deep container
-    raises RecursionError, and a rambling value should not bloat the
-    message; fall back to the type name and cap the rendered text.
-    """
-    try:
-        text = repr(value)
-    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
-        return f"<{type(value).__name__}>"
-    if len(text) > limit:
-        return text[: limit - 3] + "..."
-    return text
-
-
 # Cost guardrail: a route whose known cheapest blended rate exceeds this is
 # refused instead of billed. Units are $ per million tokens (the display unit
 # on OpenRouter's pricing pages), blended 50/50 prompt/completion; converted
@@ -458,7 +444,7 @@ def _resolve_routes(
     if model is not None and not isinstance(model, str):
         all_models = [m for s in ROUTES for m in _models_of(s)]
         raise ValueError(
-            f"REVIEW_MODEL={_safe_repr(model)} is not in the Hermes model set "
+            f"REVIEW_MODEL={bounded_repr(model)} is not in the Hermes model set "
             f"({', '.join(all_models)}). Add it to ROUTES in "
             f"engine/config.py and to ~/.hermes/config.yaml first."
         )
@@ -503,7 +489,7 @@ def _resolve_routes(
                 return (local, *keyed)
             all_models = [m for s in ROUTES for m in _models_of(s)]
             raise ValueError(
-                f"REVIEW_MODEL={_safe_repr(model)} is not in the Hermes model set "
+                f"REVIEW_MODEL={bounded_repr(model)} is not in the Hermes model set "
                 f"({', '.join(all_models)}). Add it to ROUTES in "
                 f"engine/config.py and to ~/.hermes/config.yaml first."
             )
@@ -512,7 +498,7 @@ def _resolve_routes(
             # A key_env="" entry is keyless by design (and keyed_match is
             # None only for a keyed entry) — name the env var to set.
             raise ValueError(
-                f"REVIEW_MODEL={_safe_repr(model)} is in the Hermes set but its key env var "
+                f"REVIEW_MODEL={bounded_repr(model)} is in the Hermes set but its key env var "
                 f"({entry.key_env}) is not set in the project .env — refusing to run keyless."
             )
         rest = [r for r in keyed if r is not keyed_match]
@@ -673,22 +659,6 @@ def load_dotenv(path: str | Path = ".env", *, install_dir: bool = False) -> None
         os.environ.setdefault(key, value)
 
 
-def _safe_repr(value: object, limit: int = 120) -> str:
-    """Bounded repr() for refusal messages (#1946, #1949).
-
-    A huge int exceeds CPython's int_max_str_digits, a deep container
-    raises RecursionError, and a rambling value should not bloat the
-    message; fall back to the type name and cap the rendered text.
-    """
-    try:
-        text = repr(value)
-    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
-        return f"<{type(value).__name__}>"
-    if len(text) > limit:
-        return text[: limit - 3] + "..."
-    return text
-
-
 @dataclass(frozen=True)
 class Settings:
     """Everything one review run needs. Explicit args override env/.env.
@@ -788,7 +758,7 @@ class Settings:
                 if not isinstance(cat, str) or not cat.strip():
                     raise ValueError(
                         f"category_thresholds keys must be non-empty strings, "
-                        f"got {_safe_repr(cat)}"
+                        f"got {bounded_repr(cat)}"
                     )
                 # float(10**400) raises OverflowError, not ValueError
                 # (#1348, #477/#608 shape) — guard the conversion the
@@ -803,14 +773,14 @@ class Settings:
                     finite = False
                 if not finite or not 0.0 <= thresh <= 1.0:
                     raise ValueError(
-                        f"category_thresholds[{_safe_repr(cat)}] must be a finite "
+                        f"category_thresholds[{bounded_repr(cat)}] must be a finite "
                         f"number in [0, 1], got {thresh!r}"
                     )
                 try:
                     key = str(cat).strip().lower()
                 except (ValueError, RecursionError):
                     raise ValueError(
-                        f"category_thresholds[{_safe_repr(cat)}] key cannot "
+                        f"category_thresholds[{bounded_repr(cat)}] key cannot "
                         f"be normalized to text"
                     ) from None
                 # If spellings collide, retain the stricter threshold.
@@ -889,7 +859,7 @@ class Settings:
             or self.pass_mode not in KNOWN_PASS_MODES
         ):
             raise ValueError(
-                f"unknown pass_mode {_safe_repr(self.pass_mode)}: expected one of "
+                f"unknown pass_mode {bounded_repr(self.pass_mode)}: expected one of "
                 f"{sorted(KNOWN_PASS_MODES)}"
             )
         if (
@@ -897,7 +867,7 @@ class Settings:
             or self.prompt_version not in KNOWN_PROMPT_VERSIONS
         ):
             raise ValueError(
-                f"unknown prompt_version {_safe_repr(self.prompt_version)}: expected one of "
+                f"unknown prompt_version {bounded_repr(self.prompt_version)}: expected one of "
                 f"{sorted(KNOWN_PROMPT_VERSIONS, key=lambda v: int(v[1:]))}"
             )
 
