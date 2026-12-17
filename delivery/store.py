@@ -3506,38 +3506,20 @@ class DeliveryStore:
             return True
         except sqlite3.IntegrityError as exc:
             conn.rollback()
-            raise SpendSettlementConflict(
-                "review marker already belongs to another job"
-            ) from exc
+            # Only a UNIQUE marker collision means another job owns the
+            # marker; any other constraint violation (NOT NULL/CHECK) is
+            # a bug and must not be misreported as a marker conflict and
+            # silently swallowed into a billed review (#1794 review).
+            if "UNIQUE constraint failed" in str(exc):
+                raise SpendSettlementConflict(
+                    "review marker already belongs to another job"
+                ) from exc
+            raise
         except Exception:
             conn.rollback()
             raise
         finally:
             conn.close()
-
-    def job_has_retrigger_delivery(self, job_id: str) -> bool:
-        """Whether the job was queued by a reconcile sweep, an explicit
-        command, or a takeover (#1794 review).
-
-        Only those deliveries can be re-observing a head whose approval
-        is already on GitHub (the ledger was reset/restored behind
-        GitHub state, or the sweep re-checked an already-approved head).
-        Ordinary webhook deliveries cannot carry an existing LGTM marker
-        for the queued head, so the worker gates its pre-review review
-        scan on this cheap local check instead of an unconditional
-        GitHub API round-trip per review.
-        """
-        if not isinstance(job_id, str):
-            return False
-        with closing(self._connect()) as conn:
-            row = conn.execute(
-                "SELECT 1 FROM webhook_deliveries WHERE job_id = ? AND ("
-                "delivery_id LIKE 'reconcile:%' "
-                "OR delivery_id LIKE 'command:%' "
-                "OR delivery_id LIKE 'takeover:%') LIMIT 1",
-                (job_id,),
-            ).fetchone()
-        return row is not None
 
     def get_review_result(self, job_id: str) -> dict:
         if not isinstance(job_id, str):

@@ -937,25 +937,33 @@ def test_pre_review_lgtm_stale_head_blocks_with_blocked_result_row(
     assert store.get_review_result(job.job_id)["state"] == "blocked"
 
 
-def test_pre_review_lgtm_scan_skipped_for_plain_webhook_delivery(
+def test_pre_review_lgtm_scan_runs_for_plain_webhook_delivery(
     tmp_path, monkeypatch
 ):
-    """#1794 review: an ordinary webhook-delivered job cannot re-observe
-    an already-approved head, so it must not pay a list_reviews call
-    before the billed model review."""
+    """#1794 review: a plain webhook delivery for a head GitHub already
+    carries an LGTM marker for (the ledger-reset repro) must still be
+    deduped pre-review, not gated out by delivery provenance."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
-    _job(store)
-    scans = []
+    job = _job(store)
+    github = FakeGitHub()
+    tag = "<!-- pascal:lgtm:owner/repo#17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->"
+    github.reviews.append(
+        {
+            "id": 99,
+            "body": f"Pascal approves this change 🐶\n\n{tag}",
+            "state": "APPROVED",
+        }
+    )
+    model_calls = []
 
-    class CountingGitHub(FakeGitHub):
-        def list_reviews(self, repo, number, installation_id):
-            scans.append((repo, number))
-            return super().list_reviews(repo, number, installation_id)
+    def billed_review(pr, settings, *, budget):
+        model_calls.append(1)
+        return []
 
-    monkeypatch.setattr("delivery.worker.review_pr", _no_findings_review(store))
+    monkeypatch.setattr("delivery.worker.review_pr", billed_review)
     worker = DeliveryWorker(
         store,
-        cast(GitHubApp, CountingGitHub()),
+        cast(GitHubApp, github),
         _settings(),
         budget_usd="0.01",
         max_completion_tokens=100,
@@ -965,9 +973,11 @@ def test_pre_review_lgtm_scan_skipped_for_plain_webhook_delivery(
     result = worker.run_once(worker_id="test", now=time.time())
 
     assert result is not None
-    # list_reviews is still called once by _deliver's postflight, never
-    # twice (no pre-review scan for the plain webhook path).
-    assert len(scans) == 1
+    assert result["status"] == "posted"
+    assert result["review_id"] == 99
+    assert model_calls == []
+    assert github.create_count == 0
+    assert store.get_review_result(job.job_id)["state"] == "posted"
 
 
 def test_clean_pr_approve_is_deduped_when_lgtm_tag_already_posted(

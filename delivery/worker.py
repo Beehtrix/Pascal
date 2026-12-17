@@ -2201,11 +2201,12 @@ class DeliveryWorker:
         # this head, record it posted with that review id and skip the
         # model entirely. Ambiguous matches keep today's path (block at
         # delivery), and transient read errors fall through to a normal
-        # review. Gate the scan on the cheap local delivery provenance: only
-        # reconcile/command/takeover deliveries can re-observe an already
-        # approved head, so the common webhook path pays no extra API call
-        # (#1794 review).
-        if not self.dry_run and self.store.job_has_retrigger_delivery(claim.job_id):
+        # review. The scan runs for every non-dry-run job (including a
+        # plain webhook delivery after a ledger reset/restore, the #1794
+        # primary repro) — gating it on delivery provenance missed that
+        # case, so the single cheap read is kept unconditional (#1794
+        # review).
+        if not self.dry_run:
             lgtm_marker = (
                 f"<!-- pascal:lgtm:{claim.repo}#{claim.number}:{claim.head_sha} -->"
             )
@@ -2228,25 +2229,40 @@ class DeliveryWorker:
                     # head-changed-before-submission path (unlike the
                     # earlier stale check, which runs before any review
                     # work); keep it so the persisted state matches the
-                    # #1858 regression contract (#1794 review).
+                    # #1858 regression contract (#1794 review). Only
+                    # write one when the job has no result row yet — an
+                    # existing (e.g. retried ready) row must not be
+                    # silently replaced or left conflicting (#1794
+                    # review).
                     try:
-                        self.store.save_review_result(
+                        self.store.get_review_result(claim.job_id)
+                    except KeyError:
+                        try:
+                            self.store.save_review_result(
+                                claim.job_id,
+                                f"<!-- pascal:{claim.job_id} -->",
+                                {
+                                    "repo": claim.repo,
+                                    "number": claim.number,
+                                    "head_sha": claim.head_sha,
+                                    "prompt_version": claim.prompt_version,
+                                    "summary": "",
+                                    "comments": [],
+                                    "rejected_comments": [],
+                                    "outcome": "blocked",
+                                },
+                                state="blocked",
+                            )
+                        except SpendSettlementConflict:
+                            logger.debug(
+                                "blocked result row skipped on stale head for %s",
+                                claim.job_id,
+                            )
+                    else:
+                        logger.debug(
+                            "existing result row kept on stale head for %s",
                             claim.job_id,
-                            f"<!-- pascal:{claim.job_id} -->",
-                            {
-                                "repo": claim.repo,
-                                "number": claim.number,
-                                "head_sha": claim.head_sha,
-                                "prompt_version": claim.prompt_version,
-                                "summary": "",
-                                "comments": [],
-                                "rejected_comments": [],
-                                "outcome": "blocked",
-                            },
-                            state="blocked",
                         )
-                    except SpendSettlementConflict:
-                        pass
                     if not self._finish(claim, now=now, state="blocked"):
                         return {"job_id": claim.job_id, "status": "lease_lost"}
                     return {
