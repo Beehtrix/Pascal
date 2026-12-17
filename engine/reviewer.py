@@ -212,12 +212,14 @@ def _review_files_batch(
 
 
 def _dedupe_comments(comments: list[Comment]) -> list[Comment]:
-    """Union of findings, deduped by (path, line) keeping highest confidence."""
+    """Union of findings, deduped by (path, line) keeping the most severe,
+    then the most confident — matching the gate's severity-first dedupe
+    (#1229/#1606): a confident minor must not replace a same-line blocker."""
     seen: dict[tuple[str, int], Comment] = {}
     for c in (c for c in comments if is_well_formed(c)):
         key = (c.path, c.line)
         existing = seen.get(key)
-        if existing is None or c.confidence > existing.confidence:
+        if existing is None or c.sort_key() < existing.sort_key():
             seen[key] = c
     return sorted(seen.values(), key=lambda c: c.sort_key())
 
