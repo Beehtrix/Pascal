@@ -293,21 +293,78 @@ def test_fetch_diff_builds_expected_git_args():
 def test_fetch_diff_unborn_head_diffs_against_empty_tree():
     """Regression #694: in a repo with no commits, `git diff HEAD`
     errors ('unknown revision') — the default surface must fall
-    back to the well-known empty tree so a first-commit review
-    works. HEAD present -> unchanged args (probe runs first)."""
+    back to the empty tree so a first-commit review works. HEAD
+    present -> unchanged args (probe runs first)."""
     calls = []
 
     def runner(args, **kwargs):
         calls.append(args)
         if args[:2] == ["git", "rev-parse"]:
             return _FakeResult(returncode=128, stderr="fatal: Needed a single revision")
+        if args[:2] == ["git", "hash-object"]:
+            return _FakeResult(stdout=cli._EMPTY_TREE_HASH + "\n")
         return _FakeResult(stdout=SAMPLE_DIFF)
 
     assert cli.fetch_diff(runner=runner) == SAMPLE_DIFF
     assert calls == [
         ["git", "rev-parse", "--verify", "HEAD"],
+        ["git", "hash-object", "-t", "tree", "/dev/null"],
         ["git", "diff", cli._EMPTY_TREE_HASH],
     ]
+
+
+def test_fetch_diff_unborn_head_uses_sha256_empty_tree_from_probe():
+    """Regression #2102: an unborn SHA-256 repository must diff against
+    the repository's own empty-tree object, not the hardcoded SHA-1 id."""
+    sha256_empty = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+    calls = []
+
+    def runner(args, **kwargs):
+        calls.append(args)
+        if args[:2] == ["git", "rev-parse"]:
+            return _FakeResult(returncode=128, stderr="fatal: Needed a single revision")
+        if args[:2] == ["git", "hash-object"]:
+            return _FakeResult(stdout=sha256_empty + "\n")
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    assert cli.fetch_diff(runner=runner) == SAMPLE_DIFF
+    assert calls[-1] == ["git", "diff", sha256_empty]
+
+
+def test_fetch_diff_unborn_head_probe_failure_falls_back_to_sha1():
+    """A failed/empty hash-object probe falls back to the known SHA-1 id."""
+    calls = []
+
+    def runner(args, **kwargs):
+        calls.append(args)
+        if args[:2] == ["git", "rev-parse"]:
+            return _FakeResult(returncode=128, stderr="fatal: Needed a single revision")
+        if args[:2] == ["git", "hash-object"]:
+            return _FakeResult(returncode=1, stderr="boom")
+        return _FakeResult(stdout=SAMPLE_DIFF)
+
+    assert cli.fetch_diff(runner=runner) == SAMPLE_DIFF
+    assert calls[-1] == ["git", "diff", cli._EMPTY_TREE_HASH]
+
+
+def test_fetch_diff_unborn_head_real_sha256_repo(tmp_path):
+    """#2102 end-to-end (real git, when supported): an unborn SHA-256
+    repo reviews its staged working-tree content without aborting."""
+    probe = subprocess.run(
+        ["git", "init", "-q", "--object-format=sha256", str(tmp_path)],
+        capture_output=True,
+        text=True,
+    )
+    if probe.returncode != 0:
+        pytest.skip("git lacks SHA-256 object format support")
+    subprocess.run(
+        ["git", "config", "user.email", "t@example.com"], cwd=tmp_path, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "T"], cwd=tmp_path, check=True)
+    (tmp_path / "new.py").write_text("x = 2\n")
+    subprocess.run(["git", "add", "new.py"], cwd=tmp_path, check=True)
+    files = cli.parse_unified_diff(cli.fetch_diff(cwd=str(tmp_path)))
+    assert [f["filename"] for f in files] == ["new.py"]
 
 
 def test_fetch_diff_existing_head_keeps_default_surface():
