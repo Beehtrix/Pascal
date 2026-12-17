@@ -490,6 +490,39 @@ def test_apply_suggestions_replaces_lines_bottom_up_and_skips_unsafe():
         assert not (root.parent / "escape.py").exists()
 
 
+def test_apply_suggestions_skips_non_str_suggestion_and_bool_line(tmp_path):
+    """Regression #2051: a Comment is a plain dataclass and the gate does
+    not validate `suggestion` or reject a bool `line`. The applier must
+    skip a non-str suggestion instead of crashing with TypeError, and
+    skip a bool line instead of editing line 1."""
+    import tempfile
+    from pathlib import Path as _P
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _P(td)
+        (root / "a.py").write_text("x = 1\ny = 2\n")
+        bad_suggestion = Comment(
+            path="a.py", line=1, severity="major", category="correctness",
+            title="t", body="b", confidence=0.9, suggestion=123,
+        )
+        bad_line = Comment(
+            path="a.py", line=True, severity="major", category="correctness",
+            title="t", body="b", confidence=0.9, suggestion="z = 3",
+        )
+        assert cli.apply_suggestions(
+            [bad_suggestion, bad_line], root, allowed_paths={"a.py"}
+        ) == []
+        assert (root / "a.py").read_text() == "x = 1\ny = 2\n"
+        # Control: a valid suggestion still applies.
+        good = Comment(
+            path="a.py", line=2, severity="major", category="correctness",
+            title="t", body="b", confidence=0.9, suggestion="y = 9",
+        )
+        applied = cli.apply_suggestions([good], root, allowed_paths={"a.py"})
+        assert [(a["path"], a["line"]) for a in applied] == [("a.py", 2)]
+        assert (root / "a.py").read_text() == "x = 1\ny = 9\n"
+
+
 def _fix_main_setup(monkeypatch, tmp_path, review_sequence):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "src").mkdir(exist_ok=True)

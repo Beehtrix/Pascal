@@ -394,9 +394,19 @@ def apply_suggestions(
             c
             for c in comments
             if (
-                c.suggestion
+                # The applier boundary validates field types (#2051,
+                # mirroring build_inline_comments' isinstance guards):
+                # a Comment is a plain dataclass and is_well_formed does
+                # not check `suggestion` or reject a bool/non-int `line`.
+                # A non-str suggestion crashed the candidate filter with
+                # TypeError, and a bool line passed 1 <= True and edited
+                # line 1.
+                isinstance(c.suggestion, str)
+                and c.suggestion
                 and "\n" not in c.suggestion
                 and "\r" not in c.suggestion
+                and isinstance(c.line, int)
+                and not isinstance(c.line, bool)
                 and c.path in allowed_paths
             )
         ),
