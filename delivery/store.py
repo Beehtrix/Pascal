@@ -624,6 +624,10 @@ class EnqueueResult:
     job_id: str
     created: bool
     duplicate_delivery: bool
+    # True when an existing dead-lettered/blocked job row was requeued
+    # (#2031); callers that meter queued work (the reconcile sweep,
+    # #2058) must count it like created.
+    resurrected: bool = False
 
 
 @dataclass(frozen=True)
@@ -1828,6 +1832,7 @@ class DeliveryStore:
                 job_id,
                 created=created,
                 duplicate_delivery=prior_hit and not created and not resurrect,
+                resurrected=resurrect,
             )
         except Exception:
             conn.rollback()

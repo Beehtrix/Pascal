@@ -6010,3 +6010,52 @@ def test_changed_symbols_skips_overlong_identifiers():
         }
     ]
     assert _changed_symbols(files) == [at_bound, "ok"]
+
+
+def test_reconcile_resurrection_consumes_per_pass_enqueue_budget(tmp_path, caplog):
+    """Regression #2058: resurrecting a dead-lettered job returned
+    created=False from enqueue_review, so the reconciler counted 0
+    enqueues and could requeue far more than _RECONCILE_MAX_ENQUEUES
+    jobs in one pass without logging them. A resurrected job is queued
+    billable work and must consume the pass budget."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    total = 150
+    pulls = []
+    for number in range(1, total + 1):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/repo#{number}:{sha}:{PROMPT_VERSION}"
+        store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=number,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
+        pulls.append(_open_pull(number, sha))
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE review_jobs SET state = 'failed'")
+    conn.commit()
+    conn.close()
+
+    github = ReconcilingGitHub(pulls)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    with caplog.at_level("INFO", logger="delivery.worker"):
+        worker._maybe_reconcile(time.time())
+
+    counts = store.job_state_counts()
+    assert counts.get("queued", 0) == worker_module._RECONCILE_MAX_ENQUEUES
+    assert counts.get("failed", 0) == total - worker_module._RECONCILE_MAX_ENQUEUES
+    assert any(
+        f"enqueued {worker_module._RECONCILE_MAX_ENQUEUES} missed review"
+        in rec.getMessage()
+        for rec in caplog.records
+    )
