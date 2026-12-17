@@ -3364,6 +3364,26 @@ def _parse_retention_days_env() -> float | None:
     return value if value > 0 else None
 
 
+_DEFAULT_GITLAB_API_URL = "https://gitlab.com/api/v4"
+
+
+def _resolve_gitlab_api_url() -> str:
+    """GITLAB_API_URL, validated at startup (#1595): blank/whitespace
+    falls back to the documented default (like REVIEW_LOCAL_BASE_URL),
+    and a non-blank value must be an http(s) URL with a host — otherwise
+    every job dies at transport after a healthy boot."""
+    raw = os.environ.get("GITLAB_API_URL", "")
+    value = raw.strip() if isinstance(raw, str) else ""
+    if not value:
+        return _DEFAULT_GITLAB_API_URL
+    from engine.config import _validate_base_url
+
+    try:
+        return _validate_base_url(value, "GITLAB_API_URL")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
 def _parse_dry_run_env() -> bool:
     """REVIEW_DRY_RUN, fail-closed (#350): strip + recognise
     true/false/1/0/yes/no (case-insensitive); anything else is a
@@ -3494,9 +3514,7 @@ def main(argv=None) -> int:
         if platform == "gitlab":
             app: DeliveryClient = GitLabClient(
                 gitlab_token,
-                base_url=os.environ.get(
-                    "GITLAB_API_URL", "https://gitlab.com/api/v4"
-                ),
+                base_url=_resolve_gitlab_api_url(),
             )
         else:
             app = GitHubApp(app_id=app_id, private_key_path=key_path)
