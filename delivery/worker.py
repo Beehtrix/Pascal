@@ -83,7 +83,22 @@ def _follow_from(
         "pass_mode": pass_mode,
         "allow_draft": bool(getattr(claim, "allow_draft", False)),
         "first_seen": first_seen,
+        # #2101 (Pascal review): the retired incarnation's job id is
+        # the per-incarnation nonce that keeps each takeover a distinct
+        # delivery — a stable id would make a second takeover of the
+        # same head dedupe onto the first and strand it — while a
+        # retry of THIS follow-up (the enqueue rolled back) still
+        # dedupes on the same id.
+        "nonce": claim.job_id,
     }
+
+
+def _takeover_delivery_id(follow: dict) -> str:
+    """Stable within one follow-up, distinct across incarnations (#2101)."""
+    return (
+        f"takeover:{follow['repo']}#{follow['number']}:"
+        f"{follow['head_sha']}:{follow['nonce']}"
+    )
 
 
 # Floor for the total lease-age cap in _renew_lease_loop: renewal never
@@ -836,20 +851,16 @@ class DeliveryWorker:
     def _enqueue_follow_up(self, follow: dict, reason: str) -> set[str]:
         """Queue one head as a takeover job.
 
-        The delivery id is stable for a head, so a retried mark dedupes
-        on re-enqueue like any other delivery; ``received_at`` makes it
+        The delivery id carries the retired incarnation's nonce, so a
+        second takeover of the same head is a new delivery while a
+        retried mark of this one still dedupes; ``received_at`` makes it
         a spawn, so it never collides with the row it replaces.
         """
+        delivery_id = _takeover_delivery_id(follow)
         try:
             queued = self.store.enqueue_review(
-                delivery_id=f"takeover:{follow['repo']}#{follow['number']}:"
-                f"{follow['head_sha']}",
-                payload_sha256=hashlib.sha256(
-                    (
-                        f"takeover:{follow['repo']}#{follow['number']}:"
-                        f"{follow['head_sha']}"
-                    ).encode("utf-8")
-                ).hexdigest(),
+                delivery_id=delivery_id,
+                payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
                 repo=follow["repo"],
                 number=follow["number"],
                 head_sha=follow["head_sha"],
@@ -1893,15 +1904,12 @@ class DeliveryWorker:
             # A dead letter always takes a ramp origin: its last
             # attempt may still be billable for one interval.
             follow = _follow_from(dead, first_seen=time.time())
+            delivery_id = _takeover_delivery_id(follow)
             try:
                 queued = self.store.enqueue_review(
-                    delivery_id=f"takeover:{follow['repo']}#{follow['number']}:"
-                    f"{follow['head_sha']}",
+                    delivery_id=delivery_id,
                     payload_sha256=hashlib.sha256(
-                        (
-                            f"takeover:{follow['repo']}#{follow['number']}:"
-                            f"{follow['head_sha']}"
-                        ).encode("utf-8")
+                        delivery_id.encode("utf-8")
                     ).hexdigest(),
                     repo=follow["repo"],
                     number=follow["number"],

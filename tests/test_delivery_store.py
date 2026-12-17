@@ -5122,3 +5122,67 @@ def test_spawn_queues_a_fresh_job_without_touching_the_blocked_row(tmp_path):
             spawn=True,
             explicit_retry=True,
         )
+
+
+def test_legacy_row_with_unknown_state_does_not_wedge_migration(tmp_path):
+    """#2101 (Pascal review): the partial-index rebuild copies rows into
+    a table whose state CHECK only allows the five known tokens; a
+    legacy row carrying any other token must be projected to 'failed'
+    instead of rolling back and wedging every later init."""
+    path = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+        "number INTEGER NOT NULL CHECK (number > 0), head_sha TEXT NOT NULL, "
+        "installation_id INTEGER NOT NULL CHECK (installation_id > 0), "
+        "prompt_version TEXT NOT NULL, pass_mode TEXT NOT NULL DEFAULT 'single', "
+        "state TEXT NOT NULL, created_at REAL NOT NULL, "
+        "updated_at REAL NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, "
+        "lease_owner TEXT, lease_token TEXT, lease_until REAL, "
+        "allow_draft INTEGER NOT NULL DEFAULT 0, "
+        "UNIQUE (repo, number, head_sha, prompt_version, pass_mode))"
+    )
+    conn.execute(
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+        "installation_id, prompt_version, state, created_at, updated_at) "
+        "VALUES ('legacy-bogus', 'owner/repo', 17, ?, 3, 'v5', 'stuck', 1, 1)",
+        ("a" * 40,),
+    )
+    conn.commit()
+    conn.close()
+
+    DeliveryStore(path)
+    with sqlite3.connect(path) as check:
+        state = check.execute(
+            "SELECT state FROM review_jobs WHERE job_id = 'legacy-bogus'"
+        ).fetchone()
+        index = check.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' "
+            "AND name = 'idx_review_jobs_head'"
+        ).fetchone()
+    assert state == ("failed",)
+    assert index == ("idx_review_jobs_head",)
+    # Reopening after the converging migration is a stable no-op.
+    DeliveryStore(path)
+
+
+def test_command_delivery_never_transient_resurrects_an_aged_block(tmp_path):
+    """#2101 (Pascal review): same_head_delivery is computed beside the
+    dedupe block, and a command delivery only resurrects through its
+    explicit_retry path — never via the aged-transient arm."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    _block_with_not_sent(store, first.job_id, aged=True)
+    res = store.enqueue_review(
+        delivery_id="command:c1",
+        payload_sha256="c" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version="v5",
+    )
+    assert res.job_id == first.job_id
+    assert res.resurrected is False
+    assert store.claim_next(worker_id="w") is None

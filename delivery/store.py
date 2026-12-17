@@ -1398,6 +1398,18 @@ class DeliveryStore:
                         for row in conn.execute("PRAGMA table_info(review_jobs)")
                     ]
                     column_list = ", ".join(columns)
+                    # Legacy rows written before the state CHECK was
+                    # tightened can carry a token outside the new set;
+                    # projecting them to 'failed' keeps the copy from
+                    # rolling back and wedging init on every start.
+                    select_list = ", ".join(
+                        "CASE WHEN state IN ('queued', 'processing', "
+                        "'complete', 'blocked', 'failed') THEN state "
+                        "ELSE 'failed' END AS state"
+                        if column == "state"
+                        else column
+                        for column in columns
+                    )
                     conn.execute(
                         "CREATE TABLE review_jobs_spawn ("
                         "job_id TEXT PRIMARY KEY, "
@@ -1422,7 +1434,7 @@ class DeliveryStore:
                     )
                     conn.execute(
                         f"INSERT INTO review_jobs_spawn ({column_list}) "
-                        f"SELECT {column_list} FROM review_jobs"
+                        f"SELECT {select_list} FROM review_jobs"
                     )
                     conn.execute("DROP TABLE review_jobs")
                     conn.execute(
@@ -1734,6 +1746,12 @@ class DeliveryStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # #2101: the sweep, and a redelivery carrying the SAME head,
+            # may resurrect a job whose block was transient; a
+            # redelivery of a different head always supersedes the old
+            # row on its own and never reaches this gate. Computed
+            # before the dedupe block so both gates read one flag.
+            same_head_delivery = not delivery_id.startswith(("reconcile:", "command:"))
             prior = conn.execute(
                 "SELECT payload_sha256, job_id FROM webhook_deliveries "
                 "WHERE delivery_id = ?",
@@ -1790,13 +1808,6 @@ class DeliveryStore:
                         prior[1], created=False, duplicate_delivery=True
                     )
 
-            # #2101: the sweep, and a redelivery carrying the SAME head,
-            # may resurrect a job whose block was transient; a
-            # redelivery of a different head always supersedes the old
-            # row on its own and never reaches this gate.
-            same_head_delivery = not prior_hit and not delivery_id.startswith(
-                ("reconcile:", "command:")
-            )
             if spawn:
                 # #2101: the new row must not collide with the one it
                 # replaces, so that row leaves the head's unique key —

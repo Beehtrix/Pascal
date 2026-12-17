@@ -1966,7 +1966,10 @@ def test_worker_posts_failure_status_for_dead_lettered_poison_job(
             (job.job_id,),
         ).fetchall()
     assert takeover == [("a" * 40, "processing")]
-    assert delivery == [("takeover:owner/repo#17:" + "a" * 40,)]
+    # #2101 (Pascal review): the delivery id carries the retired
+    # incarnation's job id as its nonce, so a second takeover of this
+    # head is a distinct delivery rather than an exact replay.
+    assert delivery == [("takeover:owner/repo#17:" + "a" * 40 + ":" + job.job_id,)]
     # The dead-letter status is posted once and never re-posted: a later
     # scan finds the takeover's lease live and the dead letter gone.
     assert worker.run_once(worker_id="test", now=1200.0) is None
@@ -6530,10 +6533,74 @@ def test_reconcile_survives_corrupt_mixed_installation_ids(tmp_path, monkeypatch
     t0 = time.time()
     with caplog.at_level(logging.WARNING, logger="delivery.worker"):
         worker._maybe_reconcile(t0)  # must not raise TypeError
-    assert any(
-        "abc" in rec.getMessage() and "9" in rec.getMessage() for rec in caplog.records
-    )
+    assert any("abc" in rec.getMessage() and "9" in rec.getMessage() for rec in caplog.records)
     assert worker._last_reconcile_at == t0
+
+
+def test_second_takeover_of_a_head_is_not_deduped(tmp_path):
+    """#2101 (Pascal review): the takeover delivery id must not be
+    stable per head, or a takeover that itself dead-letters hits the
+    exact-replay dedupe on the next requeue and the head is stranded."""
+    import sqlite3
+
+    from delivery.store import DeadLetter
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    head_sha = "a" * 40
+    # Two dead-lettered incarnations of the same head.
+    first = _job(store)
+    second = store.enqueue_review(
+        delivery_id="takeover-seed",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha=head_sha,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+        spawn=True,
+    )
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET state = 'failed', attempt_count = 5"
+        )
+        conn.commit()
+    github = StatusGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        takeover_ramp_s=0,
+    )
+    deads = [
+        DeadLetter(first.job_id, "owner/repo", 17, head_sha, 3),
+        DeadLetter(second.job_id, "owner/repo", 17, head_sha, 3),
+    ]
+    ready = worker._requeue_dead_letters(deads)
+    # Both takeovers were created as fresh deliveries, not deduped onto
+    # the first one.
+    assert len(ready) == 2
+    with sqlite3.connect(store.path) as conn:
+        ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT delivery_id FROM webhook_deliveries "
+                "WHERE delivery_id LIKE 'takeover:%' ORDER BY delivery_id"
+            ).fetchall()
+        ]
+        spawned = conn.execute(
+            "SELECT COUNT(*) FROM review_jobs WHERE state = 'queued' "
+            "AND received_at IS NOT NULL"
+        ).fetchone()[0]
+    assert ids == sorted(
+        [
+            f"takeover:owner/repo#17:{head_sha}:{first.job_id}",
+            f"takeover:owner/repo#17:{head_sha}:{second.job_id}",
+        ]
+    )
+    assert spawned == 2
 
 
 def test_reconcile_survives_has_other_prompt_version_jobs_failure(
