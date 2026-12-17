@@ -1538,8 +1538,12 @@ class DeliveryWorker:
                     command["command_id"], claim_token=claim_token
                 )
             except Exception as exc:  # noqa: BLE001 — claim expires on lease
-                logger.warning(
-                    "pascal command %s mark-processed failed (%s); will retry",
+                # The handler has already run and applied its effect, so
+                # the re-claim after lease expiry can apply it a second
+                # time — surface at error level like the `not processed`
+                # branch below (#1612 review).
+                logger.error(
+                    "pascal command %s mark-processed failed (%s); effect may be re-applied",
                     command["command_id"],
                     exc,
                 )

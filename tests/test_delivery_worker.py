@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import sqlite3
 import sys
 import threading
@@ -2612,6 +2613,44 @@ def test_worker_retries_command_after_transient_failure(tmp_path, monkeypatch):
     assert worker.run_once(worker_id="test", now=time.time()) is None
     assert github.attempts == 2
     assert store.pending_commands() == []
+
+
+def test_command_mark_processed_failure_logs_error_and_reapply(
+    tmp_path, monkeypatch, caplog
+):
+    """#1612 review: the handler has already applied its effect before
+    mark_command_processed; a failure there can re-apply it after lease
+    expiry, so it must surface at error level (not a quiet warning)."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="alice",
+    )
+
+    def boom(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    monkeypatch.setattr(store, "mark_command_processed", boom)
+    with caplog.at_level("ERROR", logger="delivery.worker"):
+        worker._drain_commands()
+    errors = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.levelno >= logging.ERROR and "mark-processed failed" in rec.getMessage()
+    ]
+    assert errors, [rec.getMessage() for rec in caplog.records]
+    assert "re-applied" in errors[0]
 
 
 def test_worker_polls_reaction_feedback_for_stored_findings(tmp_path, monkeypatch):
