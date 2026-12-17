@@ -808,7 +808,11 @@ def handle_gitlab_webhook(headers, body: bytes, secret: str, store) -> tuple[int
     attrs = payload.get("object_attributes")
     if not isinstance(attrs, dict) or _GITLAB_ACTIONS.get(attrs.get("action")) is None:
         return 202, {"status": "ignored"}
-    if attrs.get("draft") is True or attrs.get("work_in_progress") is True:
+    # #1630: any truthy draft signal ignores the MR — a draft must not
+    # spend a billed review. Real GitLab sends booleans, but older or
+    # proxied/stringly-typed payloads ("true", 1) still signal draft;
+    # the fail-safe direction is to ignore.
+    if attrs.get("draft") or attrs.get("work_in_progress"):
         return 202, {"status": "ignored"}
     # Delivery-id check below every ignore path (#806), mirroring the
     # GitHub twin (delivery/webhook.py): unsupported events 202
