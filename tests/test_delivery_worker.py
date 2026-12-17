@@ -6198,5 +6198,48 @@ def test_reconcile_survives_corrupt_mixed_installation_ids(tmp_path, monkeypatch
     t0 = time.time()
     with caplog.at_level(logging.WARNING, logger="delivery.worker"):
         worker._maybe_reconcile(t0)  # must not raise TypeError
-    assert any("abc" in rec.getMessage() and "9" in rec.getMessage() for rec in caplog.records)
+    assert any(
+        "abc" in rec.getMessage() and "9" in rec.getMessage() for rec in caplog.records
+    )
     assert worker._last_reconcile_at == t0
+
+
+def test_reconcile_survives_has_other_prompt_version_jobs_failure(
+    tmp_path, monkeypatch
+):
+    """Regression #2108: has_other_prompt_version_jobs was called outside
+    the sweep's per-head try, so a transient store error escaped
+    _maybe_reconcile and killed the worker loop; it must log-and-skip
+    that head and keep processing the rest."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    github = ReconcilingGitHub(
+        [_open_pull(99, "c" * 40), _open_pull(100, "d" * 40)]
+    )
+
+    def flaky_check(repo, number, head_sha, prompt_version):
+        if number == 99:
+            raise sqlite3.OperationalError("database is locked")
+        return False
+
+    monkeypatch.setattr(store, "has_other_prompt_version_jobs", flaky_check)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    t0 = time.time()
+    worker._maybe_reconcile(t0)  # must not raise
+    assert worker._last_reconcile_at == t0
+    rows = []
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT number FROM review_jobs WHERE number IN (99, 100) "
+            "ORDER BY number"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [(100,)]
