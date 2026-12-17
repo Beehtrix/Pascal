@@ -412,11 +412,13 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
 
 
 # Strict ASCII numeric grammar for the float fallback (#2137): optional
-# leading `-`, ASCII digits with optional fraction and exponent. Python's
-# float() also accepts PEP 515 underscores ("1_0"), a leading "+" and
-# non-ASCII digits, so those spellings must be refused before calling it.
+# leading `-`, at least one ASCII digit before the dot and at least one
+# after it when a fraction is present, then an optional exponent.
+# Python's float() also accepts PEP 515 underscores ("1_0"), a leading
+# "+", trailing-dot/missing-integer forms ("1.", ".0"), and non-ASCII
+# digits, so those spellings must be refused before calling it.
 _STRICT_FLOAT_RE = re.compile(
-    r"-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", re.ASCII
+    r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII
 )
 
 

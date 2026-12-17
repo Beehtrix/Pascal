@@ -919,7 +919,7 @@ def test_verify_strict_float_index_spellings_are_malformed(monkeypatch, caplog):
     not silently target a different finding and refute it."""
     import logging
 
-    for bad in ("1_0", "+1", "1_0.0", "+1.0", "1_0e0"):
+    for bad in ("1_0", "+1", "1_0.0", "+1.0", "1_0e0", "1.", ".0", "-1.", "-.0"):
         verdicts = json.dumps(
             [
                 {"index": bad, "verdict": "refuted", "evidence": "x"},
@@ -934,7 +934,7 @@ def test_verify_strict_float_index_spellings_are_malformed(monkeypatch, caplog):
         assert "malformed" in caplog.text, bad
 
 
-@pytest.mark.parametrize("line", ["1_0", "+2", "1_0.0", "+2.0"])
+@pytest.mark.parametrize("line", ["1_0", "+2", "1_0.0", "+2.0", "1.", ".0", "-1.", "-.0"])
 def test_to_comment_strict_float_line_spellings_rejected(line):
     """Regression #2137: the shared _integral_string_index helper must
     refuse underscore/signed spellings too (they are not JSON numbers)."""
