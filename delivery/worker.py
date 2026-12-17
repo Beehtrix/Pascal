@@ -2201,8 +2201,11 @@ class DeliveryWorker:
         # this head, record it posted with that review id and skip the
         # model entirely. Ambiguous matches keep today's path (block at
         # delivery), and transient read errors fall through to a normal
-        # review.
-        if not self.dry_run:
+        # review. Gate the scan on the cheap local delivery provenance: only
+        # reconcile/command/takeover deliveries can re-observe an already
+        # approved head, so the common webhook path pays no extra API call
+        # (#1794 review).
+        if not self.dry_run and self.store.job_has_retrigger_delivery(claim.job_id):
             lgtm_marker = (
                 f"<!-- pascal:lgtm:{claim.repo}#{claim.number}:{claim.head_sha} -->"
             )
