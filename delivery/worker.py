@@ -706,6 +706,7 @@ class DeliveryWorker:
         now: float | None = None,
         reclaim: bool = True,
         ready_now: frozenset[str] = frozenset(),
+        once: bool = False,
     ) -> dict | None:
         """One tick: heartbeat, maintenance, claim, run, finish (#103).
 
@@ -723,7 +724,12 @@ class DeliveryWorker:
         # claims a job, or that returns without reclaiming, must leave
         # the mark in place for the next tick instead of dropping it.
         follow_up = self._follow_up
-        self._maybe_reconcile(current)
+        # #1822: a one-shot `--once` tick is "process one job and exit";
+        # the reconciliation sweep's throttle is per-process, so every
+        # short-lived process would incur a full repo listing/enqueue
+        # pass before its one claim. Only continuous workers sweep.
+        if not once:
+            self._maybe_reconcile(current)
         self._drain_commands()
         dead_lettered: list[DeadLetter] = []
         # Claim with a fresh timestamp sampled AFTER the (unbounded)
@@ -3148,7 +3154,7 @@ def run_worker_loop(
     ):
         raise ValueError("poll_seconds must be finite, positive, and <= 3600")
     while True:
-        result = worker.run_once()
+        result = worker.run_once(once=True) if once else worker.run_once()
         if result is None:
             logger.debug("delivery queue empty")
         else:
