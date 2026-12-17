@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from engine.config import KNOWN_PASS_MODES
+from engine.safe_repr import bounded_repr
 
 logger = logging.getLogger(__name__)
 
@@ -794,22 +795,6 @@ def _finite_money_text(text) -> Decimal:
     if not amount.is_finite() or amount < 0 or amount >= _MAX_SANE_STORED_USD:
         raise SpendError("stored spend amount is not finite and non-negative")
     return amount
-
-
-def _safe_repr(value, limit: int = 120) -> str:
-    """Bounded repr() for validation messages (#1950, #1957).
-
-    A huge int exceeds CPython's int_max_str_digits, a deep container
-    raises RecursionError, and a rambling value should not bloat the
-    message; fall back to the type name and cap the rendered text.
-    """
-    try:
-        text = repr(value)
-    except Exception:  # noqa: BLE001 — diagnostic repr must never raise
-        return f"<{type(value).__name__}>"
-    if len(text) > limit:
-        return text[: limit - 3] + "..."
-    return text
 
 
 def _validate_request_fingerprint(value: str) -> str:
@@ -1715,7 +1700,7 @@ class DeliveryStore:
         self._ensure_writable()
         if not isinstance(pass_mode, str) or pass_mode not in KNOWN_PASS_MODES:
             raise ValueError(
-                f"unknown pass_mode {_safe_repr(pass_mode)}: expected one of "
+                f"unknown pass_mode {bounded_repr(pass_mode)}: expected one of "
                 f"{sorted(KNOWN_PASS_MODES)}"
             )
         if not isinstance(allow_draft, bool):
@@ -2641,7 +2626,7 @@ class DeliveryStore:
         """Set an immutable review ceiling and optionally bind it to a shared cap."""
         limit = _money(limit_usd)
         if not isinstance(job_id, str):
-            raise KeyError(f"unknown review job {_safe_repr(job_id)}")
+            raise KeyError(f"unknown review job {bounded_repr(job_id)}")
         if spend_cap_id is not None and (
             not isinstance(spend_cap_id, str)
             or not spend_cap_id.strip()

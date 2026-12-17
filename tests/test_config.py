@@ -307,9 +307,7 @@ def test_settings_reject_unknown_pass_mode_and_prompt_version(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("field", ["pass_mode", "prompt_version"])
-def test_settings_bad_mode_repr_cannot_escape_named_error(
-    tmp_path, monkeypatch, field
-):
+def test_settings_bad_mode_repr_cannot_escape_named_error(tmp_path, monkeypatch, field):
     """Regression #1949: formatting pass_mode/prompt_version with !r
     must not raise the raw digit-limit ValueError or RecursionError
     instead of the named field refusal."""
@@ -1117,9 +1115,7 @@ def test_readme_local_model_prerequisite_uses_model_port_not_webhook_port():
     root = Path(__file__).resolve().parent.parent
     text = (root / "README.md").read_text()
     prereq = next(
-        line
-        for line in text.splitlines()
-        if line.startswith("- A local model server")
+        line for line in text.splitlines() if line.startswith("- A local model server")
     )
     assert "http://localhost:8080/v1" in prereq
     assert "8765" not in prereq
@@ -1141,9 +1137,7 @@ def test_readme_documents_live_posting_as_default_dry_run_opt_in():
     assert "Live** (default)" in section
     assert "REVIEW_DRY_RUN=true" in section
     assert "REVIEW_DRY_RUN=false" not in section
-    quick = next(
-        line for line in text.splitlines() if "Check the PR: Pascal" in line
-    )
+    quick = next(line for line in text.splitlines() if "Check the PR: Pascal" in line)
     assert "dry-run by default" not in quick
     assert "REVIEW_DRY_RUN=true" in quick
 
@@ -1448,8 +1442,15 @@ def test_category_thresholds_normalize_keys_before_the_gate(tmp_path, monkeypatc
     )
     settings = Settings.from_env()
     assert settings.category_thresholds == {"correctness": 0.9}
-    comment = Comment(path="a.py", line=1, severity="major", category="correctness",
-                      title="t", body="b", confidence=0.7)
+    comment = Comment(
+        path="a.py",
+        line=1,
+        severity="major",
+        category="correctness",
+        title="t",
+        body="b",
+        confidence=0.7,
+    )
     assert not passes_gate(comment, 0.3, False, settings.category_thresholds)
     direct = replace(settings, category_thresholds={" SECURITY ": 0.95})
     assert direct.category_thresholds == {"security": 0.95}
@@ -1614,6 +1615,8 @@ def test_settings_rejects_invalid_local_retry_values(tmp_path, monkeypatch):
     ok = Settings(**base, local_retry_enabled=False, local_retry_attempts=1)
     assert ok.local_retry_enabled is False
     assert ok.local_retry_attempts == 1
+
+
 def test_category_thresholds_deeply_nested_json_returns_none(tmp_path, monkeypatch):
     """Regression #2065: deeply nested REVIEW_CATEGORY_THRESHOLDS JSON
     raises RecursionError from json.loads; the parser must map it to
@@ -1635,9 +1638,7 @@ def test_log_file_expands_tilde_in_review_delivery_db(tmp_path, monkeypatch):
     from engine.config import log_file
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv(
-        "REVIEW_DELIVERY_DB", "~/pascal-data/delivery.sqlite3"
-    )
+    monkeypatch.setenv("REVIEW_DELIVERY_DB", "~/pascal-data/delivery.sqlite3")
     assert log_file("worker") == tmp_path / "pascal-data" / "logs" / "worker.log"
     assert log_file("server") == tmp_path / "pascal-data" / "logs" / "server.log"
 
@@ -1660,3 +1661,48 @@ def test_settings_rejects_non_string_or_empty_category_threshold_keys():
     assert Settings(
         **base, category_thresholds={" Correctness ": 0.9}
     ).category_thresholds == {"correctness": 0.9}
+
+
+def test_no_module_shadows_a_top_level_function_definition():
+    """Regression #2048: engine/config.py defined _safe_repr twice and
+    the second silently shadowed the first. No source module may define
+    the same top-level function name twice."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    duplicates = []
+    for directory in ("engine", "delivery", "scripts"):
+        for path in sorted((root / directory).rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            seen = set()
+            for node in tree.body:
+                if isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                ):
+                    if node.name in seen:
+                        duplicates.append(
+                            f"{path.relative_to(root)}:{node.lineno} {node.name}"
+                        )
+                    seen.add(node.name)
+    assert duplicates == []
+
+
+def test_bounded_repr_shared_helper_contract():
+    """#2048: the consolidated bounded_repr keeps each caller's behavior."""
+    from engine.safe_repr import bounded_repr
+
+    assert bounded_repr("x" * 200) == repr("x" * 200)[:117] + "..."
+    assert bounded_repr("x" * 200, limit=40) == repr("x" * 200)[:37] + "..."
+    assert bounded_repr(10**5000) == "<int>"
+    assert bounded_repr(10**5000, fallback="<unrepresentable value>") == (
+        "<unrepresentable value>"
+    )
+    class _DeepRepr:
+        def __repr__(self):
+            raise RecursionError("maximum recursion depth exceeded")
+
+    assert bounded_repr(_DeepRepr(), limit=40, fallback="<unrepresentable value>") == (
+        "<unrepresentable value>"
+    )
+    assert bounded_repr(_DeepRepr()) == "<_DeepRepr>"

@@ -37,6 +37,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from engine.safe_repr import bounded_repr
 from engine.schema import is_finite_number
 
 DEFAULT_TIMEOUT_S = 120.0
@@ -138,14 +139,7 @@ def _usable_timeout(value: object) -> bool:
 
 def _describe(value: object) -> str:
     """A short repr, so a huge int does not put 400 digits in the message."""
-    try:
-        text = repr(value)
-    except Exception:
-        # repr() raises instead of printing for an int past int_max_str_digits
-        # (ValueError) and for a deeply nested list or dict (RecursionError),
-        # and a diagnostic must never escape the never-raises contract.
-        return "<unrepresentable value>"
-    return text if len(text) <= 40 else text[:37] + "..."
+    return bounded_repr(value, limit=40, fallback="<unrepresentable value>")
 
 
 def run_check(

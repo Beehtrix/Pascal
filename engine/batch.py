@@ -54,6 +54,7 @@ import urllib.request
 from pathlib import Path
 
 from . import cache, providers
+from .safe_repr import bounded_repr
 from .config import Settings
 
 logger = logging.getLogger(__name__)
@@ -160,15 +161,12 @@ def _read_claim(key: str) -> dict | None:
 def _describe(value: object) -> str:
     """A short repr, so a huge int does not put 400 digits in the message.
 
-    Mirrors executor._describe (#1902): repr() raises instead of printing
-    for an int past int_max_str_digits or deeply nested containers, and a
-    refusal message must stay inside the documented BatchError family.
+    Shares engine.safe_repr.bounded_repr (#2048) with executor._describe
+    (#1902): repr() raises instead of printing for an int past
+    int_max_str_digits or deeply nested containers, and a refusal message
+    must stay inside the documented BatchError family.
     """
-    try:
-        text = repr(value)
-    except Exception:
-        return "<unrepresentable value>"
-    return text if len(text) <= 40 else text[:37] + "..."
+    return bounded_repr(value, limit=40, fallback="<unrepresentable value>")
 
 
 def _fsync_dir(directory: Path) -> None:
