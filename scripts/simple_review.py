@@ -28,7 +28,12 @@ def _load_pr(path: Path) -> dict:
     for raw in path.read_text().split("\n"):
         line = raw.strip()
         if line:
-            pr = json.loads(line)
+            try:
+                pr = json.loads(line)
+            except RecursionError as exc:
+                raise ValueError(
+                    f"PR file {path} exceeds maximum JSON nesting depth"
+                ) from exc
             # Valid JSON that is not an object (a JSONL array export, a bare
             # number) reaches review_pr's pr.get() and tracebacks there; fail
             # here instead so the CLI reports it like any other bad file (#730).

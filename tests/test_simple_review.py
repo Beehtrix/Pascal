@@ -302,3 +302,12 @@ def test_main_huge_int_line_is_clean_not_traceback(tmp_path, monkeypatch, capsys
     captured = capsys.readouterr()
     assert "Traceback" not in captured.err
     assert json.loads(captured.out)[0]["line"] is None
+
+
+def test_load_pr_rejects_deeply_nested_json_with_value_error(tmp_path):
+    """Regression #1519: deeply nested JSON raises RecursionError out of
+    json.loads; _load_pr must normalize it to its documented ValueError."""
+    pr_file = tmp_path / "deep.jsonl"
+    pr_file.write_text('{"title": ' + "[" * 50000 + "1" + "]" * 50000 + "}\n")
+    with pytest.raises(ValueError, match="nesting depth"):
+        simple_review._load_pr(pr_file)
