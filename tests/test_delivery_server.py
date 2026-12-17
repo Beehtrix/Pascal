@@ -461,10 +461,24 @@ def test_shutdown_drains_inflight_handler_bounded(monkeypatch):
         with socket.create_connection(("127.0.0.1", server.server_port)) as sock:
             sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
             assert started.wait(1)
+            # Run drain while the handler is still blocked: it must not
+            # return until the handler finishes (proves drain actually
+            # waits, rather than passing because the handler was already
+            # released before the call).
+            drain_done = threading.Event()
+
+            def run_drain():
+                server.drain_handlers(2.0)
+                drain_done.set()
+
+            drain_thread = threading.Thread(target=run_drain, daemon=True)
+            drain_thread.start()
+            assert not drain_done.wait(0.2)
+            assert not finished.is_set()
             release.set()
-            # Handler completes; drain returns only after it finished.
-            server.drain_handlers(2.0)
+            assert drain_done.wait(2)
             assert finished.is_set()
+            drain_thread.join(2)
     finally:
         release.set()
         server.shutdown()
