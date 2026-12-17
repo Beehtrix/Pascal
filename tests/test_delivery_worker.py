@@ -6603,6 +6603,48 @@ def test_second_takeover_of_a_head_is_not_deduped(tmp_path):
     assert spawned == 2
 
 
+def test_pending_follow_up_survives_a_tick_that_claims_a_job(tmp_path):
+    """#2101 (Pascal review): a follow-up mark left by a failed takeover
+    enqueue is only cleared once it is actually delivered — a tick that
+    claims a job must not silently drop it and strand the lapped head."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    lapped = _job(store)
+    # A second, unrelated claimable job: the next tick claims it.
+    store.enqueue_review(
+        delivery_id="delivery-2",
+        payload_sha256="b" * 64,
+        repo="owner/other",
+        number=18,
+        head_sha="b" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    github = StatusGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=True,
+    )
+    follow = {
+        "repo": "owner/repo",
+        "number": 17,
+        "head_sha": "a" * 40,
+        "installation_id": 3,
+        "pass_mode": "single",
+        "allow_draft": False,
+        "first_seen": 1.0,
+        "nonce": lapped.job_id,
+    }
+    worker._follow_up = (follow, "leash")
+    worker.run_once(worker_id="test")
+    # The tick claimed `other`, so the mark was never delivered; it must
+    # still be queued for the next tick.
+    assert worker._follow_up == (follow, "leash")
+
+
 def test_reconcile_survives_has_other_prompt_version_jobs_failure(
     tmp_path, monkeypatch
 ):

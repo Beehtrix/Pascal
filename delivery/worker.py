@@ -718,9 +718,11 @@ class DeliveryWorker:
         self._record_heartbeat(worker_id, current)
         self._maybe_prune_retention(current)
         # #2101: a follow-up left by the previous tick means the
-        # incarnation it lapped is gone (see _launch_after_leash).
+        # incarnation it lapped is gone (see _launch_after_leash). It is
+        # cleared only once it has actually been (re)queued: a tick that
+        # claims a job, or that returns without reclaiming, must leave
+        # the mark in place for the next tick instead of dropping it.
         follow_up = self._follow_up
-        self._follow_up = None
         self._maybe_reconcile(current)
         self._drain_commands()
         dead_lettered: list[DeadLetter] = []
@@ -757,6 +759,9 @@ class DeliveryWorker:
                 queued = self._enqueue_follow_up(*follow_up)
                 if not queued:
                     return None
+                # The mark is delivered: clear it before the recursive
+                # claim pass so the re-claimed row does not re-enqueue.
+                self._follow_up = None
                 ready.update(queued)
             if ready:
                 # The head is queued again: claim it now, with the ramp

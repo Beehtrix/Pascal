@@ -5236,3 +5236,55 @@ def test_partial_head_index_survives_reinit_and_convergence(tmp_path):
     ).fetchone()
     conn.close()
     assert sql and "WHERE received_at IS NULL" in sql[0]
+
+
+def test_settled_valid_block_never_ages_into_a_resurrection(tmp_path):
+    """#2101 (Pascal review): a settled attempt with a VALID attestation
+    means the review was sent and billed; an aged block carrying it must
+    not be resurrected (which would re-run and re-bill the head)."""
+    import time
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    first = _enqueue(store)
+    store.set_review_budget(first.job_id, "0.50")
+    assert (
+        store.reserve_attempt(
+            first.job_id, "settled-ok", "0.10", request_fingerprint="a" * 64
+        )
+        is True
+    )
+    assert (
+        store.settle_attempt(
+            first.job_id,
+            "settled-ok",
+            "0.10",
+            details={
+                "attestation_valid": True,
+                "model": "m",
+                "provider": "p",
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "actual_cost_usd": "0.10",
+                "max_prompt_tokens": 10,
+                "max_completion_tokens": 10,
+                "completion_limit_parameter": "max_tokens",
+                "generation_id": "gen",
+                "response_content": "answer",
+            },
+        )
+        is True
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute(
+        "UPDATE review_jobs SET state = 'blocked', attempt_count = 1, "
+        "updated_at = ? WHERE job_id = ?",
+        (time.time() - 7200, first.job_id),
+    )
+    conn.execute(
+        "UPDATE spend_attempts SET created_at = ? WHERE job_id = ?",
+        (time.time() - 7200, first.job_id),
+    )
+    conn.commit()
+    conn.close()
+    _reconcile_enqueue(store)
+    assert store.claim_next(worker_id="w") is None

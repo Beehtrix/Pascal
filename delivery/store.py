@@ -75,8 +75,10 @@ def _aged_transient_block(conn, job_id: str, now: float, updated_at) -> bool:
     """True when a blocked, result-less job failed transiently (#2031/#2101).
 
     The money side must be exactly the transient shape: no breach
-    attempt, and no settled attempt whose attestation is not valid
-    (a deterministic refusal that stays explicit-retry-only, #1904).
+    attempt, and no settled attempt that was not superseded at an
+    earlier resurrection (a valid attestation is a completed send; an
+    unattested one is a deterministic refusal, #1904 — both stay
+    explicit-retry-only).
     On top of that, one signal that the block was transient, each
     aged past RESURRECTION_ORPHAN_MIN_AGE_S so it cannot still be in
     flight:
@@ -104,11 +106,13 @@ def _aged_transient_block(conn, job_id: str, now: float, updated_at) -> bool:
         if state == "breach":
             return False
         if state == "settled":
+            # Any settled attempt that was not superseded at an earlier
+            # resurrection means the money side is not the transient
+            # shape (a valid attestation is a completed send; an
+            # unattested one is a deterministic refusal) — both stay
+            # explicit-retry-only.
             details = _loads_spend_details(details_json)
-            if (
-                details.get("attestation_valid") is not True
-                and details.get("resurrection_superseded") is not True
-            ):
+            if details.get("resurrection_superseded") is not True:
                 return False
         elif state == "reserved":
             reserved.append(created_at)
