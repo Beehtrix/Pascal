@@ -1900,11 +1900,13 @@ def build_messages_checklist(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
     """v10: same structure as build_messages_v9 but uses SYSTEM_V10.
 
     The system prompt now enumerates every review category explicitly, so
     the model cannot skip a category it has not been trained to surface.
+    Follow-up rounds (#1611) still carry the incremental update_diff.
     """
     return _build_messages_with_system(
         SYSTEM_V10,
@@ -1915,6 +1917,7 @@ def build_messages_checklist(
         linked_issues=linked_issues,
         memory=memory,
         contracts=contracts,
+        update_diff=update_diff,
     )
 
 
@@ -1976,8 +1979,13 @@ def build_messages_expert(
     linked_issues: list | None = None,
     memory: list | None = None,
     contracts: list | None = None,
+    update_diff: list | None = None,
 ) -> list[dict]:
-    """Build messages for a category-specific expert reviewer."""
+    """Build messages for a category-specific expert reviewer.
+
+    Follow-up rounds (#1611) pass update_diff so every specialist reviews
+    the incremental diff instead of silently dropping the follow-up scope.
+    """
     if not isinstance(expert_category, str):
         # Don't hash unhashable categories or repr() a huge int (#1968).
         label = f"<{type(expert_category).__name__}>"
@@ -2000,6 +2008,7 @@ def build_messages_expert(
         linked_issues=linked_issues,
         memory=memory,
         contracts=contracts,
+        update_diff=update_diff,
     )
 
 

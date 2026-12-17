@@ -861,6 +861,29 @@ def test_followup_instruction_omitted_when_update_diff_filters_to_empty():
         assert "instead summarize" not in msgs[0]["content"]
 
 
+def test_checklist_and_expert_builders_carry_update_diff():
+    """#1611: follow-up rounds must not silently drop update_diff in
+    checklist and experts pass modes."""
+    from engine.prompt import build_messages_checklist, build_messages_expert
+
+    files = [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-old\n+new"}]
+    update = [{"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    checklist_msgs = build_messages_checklist("t", "b", files, update_diff=update)
+    assert _payload(checklist_msgs[1]["content"])["update_diff"] == [
+        {"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    ]
+    expert_msgs = build_messages_expert(
+        "t", "b", files, "security", update_diff=update
+    )
+    assert _payload(expert_msgs[1]["content"])["update_diff"] == [
+        {"path": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}
+    ]
+    # No update_diff on first rounds.
+    assert "update_diff" not in _payload(
+        build_messages_checklist("t", "b", files)[1]["content"]
+    )
+
+
 def test_non_string_linked_and_memory_fields_drop_not_str_coerce():
     """Regression #1045: non-string title/body/path/finding_title are
     dropped at the prompt boundary, never str()-coerced into repr text
