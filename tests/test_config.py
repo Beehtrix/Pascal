@@ -1293,6 +1293,13 @@ def test_settings_rejects_nonsensical_finite_bounds(tmp_path, monkeypatch):
         dict(timeout_s=0.0),
         dict(batch_wait_s=-1.0),
         dict(max_blended_rate=-1.0),
+        # Regression #1596: finite-but-absurd upper magnitudes were
+        # accepted and silently disabled the price guardrail / wedged
+        # the batch poll deadline for ~10^300 years.
+        dict(batch_wait_s=1e308),
+        dict(batch_wait_s=604801.0),
+        dict(max_blended_rate=1e308),
+        dict(max_blended_rate=1000.01),
         dict(min_confidence=2.0),
         dict(min_confidence=-1.0),
         dict(category_thresholds={"style": "high"}),
@@ -1315,6 +1322,14 @@ def test_settings_rejects_nonsensical_finite_bounds(tmp_path, monkeypatch):
         category_thresholds={"style": 0.5, "correctness": 1},
     )
     assert ok.min_confidence == 0.0
+    # Boundary-valid upper values accepted (#1596).
+    ok_high = Settings(
+        **base,
+        batch_wait_s=604800.0,
+        max_blended_rate=1000.0,
+    )
+    assert ok_high.batch_wait_s == 604800.0
+    assert ok_high.max_blended_rate == 1000.0
 
 
 # ── keyless Kilo route (#kilo-fallback) ───────────────────────────────
