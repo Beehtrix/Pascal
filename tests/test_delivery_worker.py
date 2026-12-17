@@ -3910,6 +3910,40 @@ def test_main_valid_config_runs_once_and_returns_zero(monkeypatch, tmp_path):
     assert seen == {"once": False, "poll_seconds": 5.0, "budget": "1.00"}
 
 
+def test_main_bad_app_id_exits_cleanly_without_creating_ledger(
+    monkeypatch, tmp_path
+):
+    """Regression #1623: a non-decimal GITHUB_APP_ID must abort with the
+    entrypoint's clean SystemExit (not a raw ValueError traceback from
+    GitHubApp) and before the ledger DB is created/migrated."""
+    db_path = tmp_path / "delivery.sqlite3"
+    _main_env(
+        monkeypatch, tmp_path, GITHUB_APP_ID="abc123", REVIEW_DELIVERY_DB=str(db_path)
+    )
+    with pytest.raises(SystemExit, match="GitHub App ID"):
+        worker_module.main()
+    assert not db_path.exists()
+
+
+def test_main_whitespace_gitlab_token_exits_cleanly_without_creating_ledger(
+    monkeypatch, tmp_path
+):
+    """Regression #1623: a whitespace-only GITLAB_TOKEN passes the truthy
+    check unless stripped, then GitLabClient raises raw ValueError — it
+    must abort cleanly at the guard before building the store."""
+    db_path = tmp_path / "delivery.sqlite3"
+    _main_env(
+        monkeypatch,
+        tmp_path,
+        PASCAL_PLATFORM="gitlab",
+        GITLAB_TOKEN="   ",
+        REVIEW_DELIVERY_DB=str(db_path),
+    )
+    with pytest.raises(SystemExit, match="GITLAB_TOKEN"):
+        worker_module.main()
+    assert not db_path.exists()
+
+
 def test_main_loads_dotenv_before_resolving_log_file(monkeypatch, tmp_path):
     """REVIEW_DELIVERY_DB may be defined only in .env: resolving
     log_file() before load_dotenv() anchored worker.log beside the
