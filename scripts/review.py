@@ -275,6 +275,35 @@ def _head_resolves(runner, cwd) -> bool:
     return probe.returncode == 0
 
 
+def _empty_tree_hash(runner, cwd) -> str:
+    """Empty-tree object id in the repository's own object format (#2102).
+
+    ``git hash-object -t tree /dev/null`` returns the SHA-1 id in a
+    SHA-1 repo and the SHA-256 id in a SHA-256 repo, so an unborn
+    SHA-256 HEAD diffs against an object that exists. On any probe
+    failure (missing git, timeout, unexpected output) fall back to the
+    well-known SHA-1 id (#694)."""
+    try:
+        probe = runner(
+            ["git", "hash-object", "-t", "tree", os.devnull],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            cwd=cwd,
+            check=False,
+            timeout=_FETCH_DIFF_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return _EMPTY_TREE_HASH
+    if probe.returncode != 0:
+        return _EMPTY_TREE_HASH
+    candidate = (probe.stdout or "").strip().lower()
+    if len(candidate) in (40, 64) and all(ch in "0123456789abcdef" for ch in candidate):
+        return candidate
+    return _EMPTY_TREE_HASH
+
+
 def fetch_diff(
     *,
     staged: bool = False,
@@ -291,7 +320,9 @@ def fetch_diff(
         # Default surface diffs against HEAD; on an unborn HEAD (no
         # commits yet, #694) `git diff HEAD` errors outright, so fall
         # back to the empty tree — the same working-tree surface.
-        target = "HEAD" if _head_resolves(runner, cwd) else _EMPTY_TREE_HASH
+        target = (
+            "HEAD" if _head_resolves(runner, cwd) else _empty_tree_hash(runner, cwd)
+        )
         args = ["git", "diff", target]
     return _run_git_diff(args, cwd=cwd, runner=runner)
 
