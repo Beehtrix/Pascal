@@ -237,10 +237,13 @@ def _env_positive_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from None
+    stripped = raw.strip()
+    # Strict ASCII decimal only (#2138, #1252): int() would otherwise
+    # accept ``1_0``/``+5``/non-ASCII digits and silently change the
+    # configured count.
+    if not (stripped.isascii() and stripped.isdecimal()):
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    value = int(stripped)
     if value <= 0:
         raise ValueError(f"{name} must be a positive integer, got {raw!r}")
     return value

@@ -1593,6 +1593,16 @@ def test_local_retry_defaults_env_switch_and_attempt_count(tmp_path, monkeypatch
     monkeypatch.setenv("REVIEW_LOCAL_RETRY_ATTEMPTS", "abc")
     with pytest.raises(ValueError, match="REVIEW_LOCAL_RETRY_ATTEMPTS"):
         Settings.from_env()
+    # Regression #2138: int() spellings (PEP 515 underscores, signs,
+    # non-ASCII digits) must be refused, not silently reinterpreted.
+    for bad in ("1_0", "+5", "-5", "١٢", "²", "1 0"):
+        monkeypatch.setenv("REVIEW_LOCAL_RETRY_ATTEMPTS", bad)
+        with pytest.raises(ValueError, match="REVIEW_LOCAL_RETRY_ATTEMPTS"):
+            Settings.from_env()
+    # An oversized ASCII digit run is still an integer, just out of range.
+    monkeypatch.setenv("REVIEW_LOCAL_RETRY_ATTEMPTS", "9" * 100)
+    with pytest.raises(ValueError, match="local_retry_attempts"):
+        Settings.from_env()
 
 
 def test_settings_rejects_invalid_local_retry_values(tmp_path, monkeypatch):
