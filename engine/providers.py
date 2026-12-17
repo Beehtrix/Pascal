@@ -508,6 +508,55 @@ class ModelOffer(NamedTuple):
     order: int
 
 
+def normalize_base_url(base_url: str) -> str:
+    """Canonical spelling of an http(s) base URL for equality checks (#2135).
+
+    Lowercases scheme and host, drops a default port (80/443) and trailing
+    slashes, and preserves the path so ``https://api.openai.com/v1/``,
+    ``https://api.openai.com:443/v1`` and ``https://API.OPENAI.COM/v1`` all
+    compare equal to ``https://api.openai.com/v1``. Unparseable values are
+    returned stripped but otherwise unchanged.
+    """
+    if not isinstance(base_url, str):
+        return ""
+    stripped = base_url.strip()
+    try:
+        parsed = urlsplit(stripped)
+    except ValueError:
+        return stripped
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname
+    if not scheme or not hostname:
+        return stripped.rstrip("/")
+    try:
+        port = parsed.port
+    except ValueError:
+        # Malformed port (`:abc`, `:99999`) — SplitResult.port raises
+        # ValueError; fall back to the stripped string per the docstring.
+        return stripped.rstrip("/")
+    default_port = {"http": 80, "https": 443}.get(scheme)
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None and port != default_port:
+        netloc = f"{netloc}:{port}"
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo = f"{userinfo}:{parsed.password}"
+        netloc = f"{userinfo}@{netloc}"
+    path = parsed.path.rstrip("/")
+    query = f"?{parsed.query}" if parsed.query else ""
+    fragment = f"#{parsed.fragment}" if parsed.fragment else ""
+    return f"{scheme}://{netloc}{path}{query}{fragment}"
+
+
+DIRECT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+
+
+def is_direct_openai_base_url(base_url: str) -> bool:
+    """Whether ``base_url`` is the direct OpenAI API endpoint (#2064/#2135)."""
+    return normalize_base_url(base_url) == DIRECT_OPENAI_BASE_URL
+
+
 def is_openrouter(base_url: str) -> bool:
     """Whether a route endpoint speaks the OpenRouter API."""
     if not isinstance(base_url, str):
@@ -515,8 +564,9 @@ def is_openrouter(base_url: str) -> bool:
     try:
         parsed = urlsplit(base_url)
         return (
-            parsed.scheme == "https"
-            and parsed.hostname == "openrouter.ai"
+            parsed.scheme.lower() == "https"
+            and parsed.hostname is not None
+            and parsed.hostname.lower() == "openrouter.ai"
             and parsed.port in (None, 443)
             and parsed.username is None
             and parsed.password is None
@@ -1179,7 +1229,7 @@ def openai_cost_bounds(
     base_url: str, model: str, messages: list[dict]
 ) -> ProviderCostBounds:
     """Bound direct GPT-6 Luna input by serialized bytes and price published rates."""
-    if base_url != "https://api.openai.com/v1" or model != "gpt-6-luna":
+    if not is_direct_openai_base_url(base_url) or model != "gpt-6-luna":
         raise UnpriceableRoute("no verified direct-OpenAI price bound for this route")
     prompt_bound = _serialized_prompt_bound(messages, "direct-OpenAI")
     if prompt_bound > 1_050_000:
@@ -1275,7 +1325,7 @@ def chat_temperature_for_request(
     """Return the supported Chat Completions temperature for a pinned route."""
     if (
         provider.casefold() == "openai"
-        and base_url == "https://api.openai.com/v1"
+        and is_direct_openai_base_url(base_url)
         and model == "gpt-6-luna"
         and reasoning != "none"
     ):

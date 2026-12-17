@@ -468,8 +468,10 @@ def _resolve_routes(
         # temperature, direct-OpenAI send/recovery identity and spend
         # attestation key on. Labelling it "explicit" made every worker
         # job on the hatch block UnpriceableRoute before any send.
+        from . import providers  # local: config stays importable without it
+
         provider = (
-            "openai" if base_url == "https://api.openai.com/v1" else "explicit"
+            "openai" if providers.is_direct_openai_base_url(base_url) else "explicit"
         )
         return (
             Route(
