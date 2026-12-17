@@ -624,10 +624,14 @@ def _context_allocation_with_texts(files: list[dict], total_chars: int):
     caller instead of recomputing _cap_line_chars (#1955).
     """
     line_caps = _compute_context_caps(files)
-    texts = [
-        "\n".join(_cap_line_chars(f["context"]).splitlines()[:cap])
-        for f, cap in zip(files, line_caps)
-    ]
+    texts = []
+    for f, cap in zip(files, line_caps):
+        if cap <= 0:
+            texts.append("")
+            continue
+        capped = _cap_line_chars(f["context"])
+        lines = capped.split("\n")
+        texts.append(capped if cap >= len(lines) else "\n".join(lines[:cap]))
     counts = [_utf8_len(t) for t in texts]
     total = sum(counts)
     if total <= total_chars:
@@ -1001,7 +1005,7 @@ def _compute_caps(files: list[dict]) -> list[int]:
 
 
 def _compute_context_caps(files: list[dict]) -> list[int]:
-    counts = [len(f["context"].splitlines()) for f in files]
+    counts = [len(f["context"].split("\n")) for f in files]
     total = sum(counts)
     if total <= MAX_CONTEXT_LINES:
         return counts

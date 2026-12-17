@@ -1662,3 +1662,15 @@ def test_allocation_helpers_preserve_shares_on_large_input():
     _, ctx_caps, _ = _context_allocation_with_texts(big_ctx, 150_000)
     assert len(ctx_caps) == 6000
     assert sum(ctx_caps) <= 150_000
+
+
+def test_build_payload_files_preserves_non_lf_line_separators_in_source_context():
+    """Regression #1551: source_context must split on LF only so FF/VT/NEL/U+2028
+    are preserved verbatim instead of rewriting lines and shifting line numbers."""
+    ctx = "def f():\n    a = 1\x0cb = 2\n    c = 3\u2028d = 4\n    return a + c\n"
+    payload = build_payload_files(
+        [{"path": "a.py", "patch": "@@ -1,4 +1,4 @@\n+    return a + c", "context": ctx}]
+    )
+    assert len(payload) == 1
+    assert payload[0]["source_context"] == ctx
+    assert len(payload[0]["source_context"].split("\n")) == len(ctx.split("\n"))
