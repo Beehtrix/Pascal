@@ -817,7 +817,9 @@ def review_pr(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
         chat_version = PROMPT_VERSION_CHECKLIST
 
     extra = {}
-    if chat_version in ("v15", "v16") and pr.get("update_diff"):
+    if chat_version in ("v15", "v16", PROMPT_VERSION_CHECKLIST) and pr.get(
+        "update_diff"
+    ):
         extra["update_diff"] = pr["update_diff"]
     messages = build(
         pr.get("title", ""),
@@ -908,6 +910,7 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
             linked_issues=pr.get("linked_issues"),
             memory=pr.get("feedback_memory"),
             contracts=pr.get("contracts"),
+            update_diff=pr.get("update_diff") or None,
         )
         kwargs = {"budget": batch_budget} if budget is not None else {}
         # Parse inside the same try as the transport call (#654): a

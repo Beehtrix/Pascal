@@ -465,6 +465,31 @@ def test_checklist_pass_mode_dispatches_checklist_prompt(monkeypatch):
     assert seen == {"system": SYSTEM_V10, "version": PROMPT_VERSION_CHECKLIST}
 
 
+def test_checklist_and_experts_receive_update_diff_in_prompt(monkeypatch):
+    """#1611: follow-up scope reaches the model in checklist and experts
+    pass modes instead of being dropped at the builder boundary."""
+    import json as _json
+
+    seen = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        payload = _json.loads(messages[1]["content"].split("\n", 1)[1])
+        seen.append(payload.get("update_diff"))
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    pr = _expert_pr()
+    pr["update_diff"] = [
+        {"filename": "a.py", "patch": "@@ -9 +10 @@\n+only-in-update"}
+    ]
+    reviewer.review_pr(pr, _settings(pass_mode="checklist"))
+    assert seen[0] and seen[0][0]["patch"] == "@@ -9 +10 @@\n+only-in-update"
+    seen.clear()
+    reviewer.review_pr(pr, _settings(pass_mode="experts"))
+    assert len(seen) == 3
+    assert all(ud and ud[0]["patch"] == "@@ -9 +10 @@\n+only-in-update" for ud in seen)
+
+
 def test_verification_includes_executed_check_evidence(monkeypatch):
     """#25: operator check command runs in an ephemeral workspace and its
     output reaches the verify prompt as evidence (never auto-approving)."""
