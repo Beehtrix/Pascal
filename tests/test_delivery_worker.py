@@ -3267,7 +3267,44 @@ def test_worker_addressed_lookup_failure_degrades_to_empty(
             "body": "**[major/correctness] Bug**\n\nBreaks.",
         }
     ]
-    assert "addressed lookup skipped for owner/repo#17" in caplog.text
+    # #1610: the single shared snapshot lookup is what logs now.
+    assert "follow-up scope lookup skipped for owner/repo#17" in caplog.text
+
+
+def test_review_fetches_previous_review_snapshot_once(tmp_path, monkeypatch):
+    """Regression #1610: the follow-up scope and the addressed-findings
+    section must share one previous-review snapshot; re-querying after
+    the model call could pick a prior review posted mid-review and pair
+    A's update_diff with addressed-vs-B."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    _seed_prior_posted(store)
+    update = [{"filename": "src/a.py", "patch": "@@ -1 +1 @@\n-x\n+y"}]
+    github = _UpdateFakeGitHub(update_files=update)
+    calls = []
+    real_prior = store.previous_review_result
+
+    def counting_prior(*args, **kwargs):
+        calls.append(1)
+        return real_prior(*args, **kwargs)
+
+    monkeypatch.setattr(store, "previous_review_result", counting_prior)
+    monkeypatch.setattr(
+        "delivery.worker.review_pr",
+        _capturing_review(store, []),
+    )
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None and result["status"] == "dry_run"
+    assert len(calls) == 1
+    stored = store.get_review_result(job.job_id)
+    assert stored["result"]["previous_head_sha"] == "b" * 40
 
 
 def test_review_body_includes_addressed_section_and_keeps_default(tmp_path):
