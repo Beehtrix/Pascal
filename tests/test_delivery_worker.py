@@ -1209,6 +1209,10 @@ def test_command_drain_store_error_does_not_stop_run_once(tmp_path, monkeypatch)
         budget_usd="0.01",
         max_completion_tokens=100,
     )
+    # #1612 review: also make _drain_commands itself raise so the
+    # run_once prologue guard (not just the inner drain guard) is the
+    # code under test.
+    monkeypatch.setattr(worker, "_drain_commands", boom)
     result = worker.run_once(worker_id="test", now=time.time())
     # The tick still claimed and ran the queued job.
     assert result is not None
