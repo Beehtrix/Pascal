@@ -1243,6 +1243,44 @@ def test_explicit_hatch_labels_only_openai_endpoint_as_openai(tmp_path, monkeypa
     assert s.routes[0].provider == "explicit"
 
 
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "https://api.openai.com/v1/",
+        "https://api.openai.com:443/v1",
+        "https://API.OPENAI.COM/v1",
+        "https://api.openai.com/v1//",
+    ],
+)
+def test_explicit_hatch_normalizes_equivalent_openai_urls(
+    tmp_path, monkeypatch, spelling
+):
+    """Regression #2135: equivalent spellings of the direct-OpenAI
+    endpoint (trailing slash, default port, uppercase host) must still
+    label the hatch provider="openai" and price the pinned model."""
+    from engine import providers
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REVIEW_BASE_URL", spelling)
+    monkeypatch.setenv("REVIEW_API_KEY", "sk-test")
+    monkeypatch.setenv("REVIEW_MODEL", "gpt-6-luna")
+    s = Settings.from_env()
+    assert s.routes[0].provider == "openai"
+    messages = [{"role": "user", "content": "hi"}]
+    assert providers.openai_cost_bounds(spelling, "gpt-6-luna", messages)
+    assert (
+        providers.chat_temperature_for_request("openai", spelling, "gpt-6-luna", "high")
+        is None
+    )
+    assert providers.is_direct_openai_base_url(spelling) is True
+    # A lookalike host with the same path is NOT the direct endpoint.
+    assert providers.is_direct_openai_base_url("https://api.openai.com.evil/v1") is False
+    assert providers.normalize_base_url("https://API.OPENAI.COM:443/v1/") == (
+        "https://api.openai.com/v1"
+    )
+
+
 def test_from_env_strips_padded_review_model_pin(tmp_path, monkeypatch):
     """Regression #878: a padded cloud REVIEW_MODEL pin was refused
     by exact-match lookup (`model in _models_of(s)` on the

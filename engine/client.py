@@ -438,7 +438,8 @@ def _call_route(
     try:
         client = OpenAI(base_url=route.base_url, api_key=route.api_key or "missing-key")
         is_direct_openai = (
-            route.provider == "openai" and route.base_url == "https://api.openai.com/v1"
+            route.provider == "openai"
+            and providers.is_direct_openai_base_url(route.base_url)
         )
         temperature = providers.chat_temperature_for_request(
             route.provider, route.base_url, model, settings.reasoning
@@ -1383,7 +1384,7 @@ def _recover_budgeted_response(
                 ) from None
         elif (
             route.provider == "openai"
-            and route.base_url == "https://api.openai.com/v1"
+            and providers.is_direct_openai_base_url(route.base_url)
             and identity.get("requested_provider") == "openai"
         ):
             try:
@@ -1544,7 +1545,7 @@ def _recover_budgeted_response(
                 and (
                     (
                         route.provider == "openai"
-                        and route.base_url == "https://api.openai.com/v1"
+                        and providers.is_direct_openai_base_url(route.base_url)
                         and isinstance(requested_provider, str)
                         and requested_provider.casefold() == "openai"
                     )
