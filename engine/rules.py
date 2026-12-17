@@ -114,6 +114,9 @@ class Rule:
     text: str
     paths: tuple[str, ...] = ()
     severity: str | None = None
+    # #1808: true when the fetch-side total budget cut this rule's file
+    # text before parsing, so the prompt payload can mark it truncated.
+    truncated: bool = False
     _matcher: re.Pattern[str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -158,6 +161,10 @@ class Rule:
             raise ValueError(
                 f"Rule.severity must be one of {sorted(_SEVERITIES)} or None, "
                 f"got {_safe_repr(self.severity)}"
+            )
+        if not isinstance(self.truncated, bool):
+            raise TypeError(
+                f"Rule.truncated must be bool, got {type(self.truncated).__name__}"
             )
         # One combined regex per rule (#749): at the documented caps
         # (53 rules x 100 globs x 3000 files) per-glob fnmatch spent
@@ -206,6 +213,8 @@ class Rule:
             entry["paths"] = list(self.paths)
         if self.severity:
             entry["severity"] = self.severity
+        if self.truncated:
+            entry["truncated"] = True
         return entry
 
 
@@ -377,13 +386,15 @@ def _parse_path_item(raw: str) -> str:
     return item.strip("'\"")
 
 
-def parse_rule_file(source: str, text: str) -> Rule:
+def parse_rule_file(source: str, text: str, *, truncated: bool = False) -> Rule:
     """Split optional frontmatter (``paths`` / ``severity``) from the body.
 
     Frontmatter is a deliberately tiny YAML subset parsed by hand (no new
     dependency): ``key: value`` lines, an inline ``[a, b]`` list or a
     following ``- item`` block list for ``paths``, and a scalar
     ``severity``. Anything unrecognized is ignored; the body is the rule.
+    ``truncated`` marks text already cut by the caller's fetch budget
+    (#1808) and rides through to ``as_payload()``.
     """
     paths: tuple[str, ...] = ()
     severity: str | None = None
@@ -442,7 +453,13 @@ def parse_rule_file(source: str, text: str) -> Rule:
                     candidate = value.strip().strip("'\"").lower()
                     severity = candidate if candidate in _SEVERITIES else None
             paths = tuple(collected[:_MAX_PATH_GLOBS])
-    return Rule(source=source, text=body.strip(), paths=paths, severity=severity)
+    return Rule(
+        source=source,
+        text=body.strip(),
+        paths=paths,
+        severity=severity,
+        truncated=truncated,
+    )
 
 
 def _glob_literal_runs(glob: str) -> tuple[str, str]:
@@ -634,7 +651,8 @@ def fetch_repo_rules(
     ``github`` is duck-typed like ``GitHubApp`` (``get_file_contents`` /
     ``list_directory``). A missing/invalid ref or any fetch failure yields
     defaults for that piece — repo config must never block a review.
-    Contracts are the config-named in-repo files (#27), capped at
+    Rules cut by the total budget carry Rule.truncated (#1808). Contracts
+    are the config-named in-repo files (#27), capped at
     MAX_CONTRACT_CHARS total, as {"source", "text"} dicts with a
     "truncated" flag on partial text. ``config`` may be pre-fetched via
     fetch_repo_config (#652) to avoid a second review.toml read.
@@ -661,7 +679,9 @@ def fetch_repo_rules(
         nonlocal budget
         if budget <= 0 or not text:
             return
-        rule = parse_rule_file(source, text[:budget])
+        rule = parse_rule_file(
+            source, text[:budget], truncated=len(text) > budget
+        )
         if not rule.text:
             return
         budget -= len(rule.text)

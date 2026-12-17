@@ -489,6 +489,35 @@ def test_fetch_repo_rules_caps_total_rule_text():
     assert sum(len(r.text) for r in rules) <= MAX_RULES_TOTAL_CHARS
 
 
+def test_fetch_repo_rules_marks_truncated_rule_text():
+    """#1808: a rule file cut by the fetch-side total budget carries
+    truncated=True through Rule and as_payload(); complete rules do not."""
+    from engine.rules import Rule
+
+    big = "x" * (MAX_RULES_TOTAL_CHARS + 5000)
+    github = FakeRulesGitHub(
+        files={".pascal/rules/big.md": big}, listing=["big.md"]
+    )
+    _, rules, _contracts = fetch_repo_rules(github, "owner/repo", BASE_SHA, 3)
+    assert len(rules) == 1
+    assert rules[0].truncated is True
+    assert rules[0].as_payload()["truncated"] is True
+
+    small = FakeRulesGitHub(
+        files={".pascal/rules/small.md": "Always test."}, listing=["small.md"]
+    )
+    _, small_rules, _contracts = fetch_repo_rules(
+        small, "owner/repo", BASE_SHA, 3
+    )
+    assert small_rules[0].truncated is False
+    assert "truncated" not in small_rules[0].as_payload()
+
+    marked = parse_rule_file("r.md", "Body", truncated=True)
+    assert marked.as_payload()["truncated"] is True
+    with pytest.raises(TypeError, match=r"Rule\.truncated must be bool"):
+        Rule(source="s", text="t", truncated="yes")
+
+
 def test_parse_rule_file_capitalized_keys_scope_identically():
     """Regression #579: frontmatter keys dispatched by exact lowercase
     match, so Paths:/Severity: were ignored as unknown keys and the

@@ -678,6 +678,8 @@ def _rules_payload(rules: list | None) -> list[dict]:
     (MAX_RULE_TEXT_CHARS / MAX_RULES_TOTAL_CHARS, sequential fill
     mirroring _contracts_payload) because pr["rules"] records and
     directly-constructed Rule objects bypass the fetch-side 8k cap.
+    Entries cut here or already flagged by the fetch layer carry
+    ``"truncated": True``, mirroring _contracts_payload (#1808).
     """
     # Container guard (#868 idiom, via _contracts_payload): a truthy
     # non-iterable must degrade to [] like absent input, never raise.
@@ -736,6 +738,8 @@ def _rules_payload(rules: list | None) -> list[dict]:
             continue
         remaining -= len(kept)
         entry["text"] = kept
+        if len(kept) < len(text) or rule.get("truncated") is True:
+            entry["truncated"] = True
         payload.append(entry)
     return payload
 

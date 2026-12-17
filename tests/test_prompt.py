@@ -1180,6 +1180,44 @@ def test_rules_payload_caps_text_per_entry_and_total():
     assert out[0]["text"] == "y" * MAX_RULE_TEXT_CHARS  # earlier entries keep full text
 
 
+def test_rules_payload_reports_truncation_like_contracts():
+    """#1808: rule entries cut per-entry, by the total budget, or
+    flagged by the fetch layer carry truncated=True; complete entries
+    keep the plain {"source", "text"} shape."""
+    from engine.prompt import (
+        MAX_RULES_TOTAL_CHARS,
+        MAX_RULE_TEXT_CHARS,
+        _rules_payload,
+    )
+    from engine.rules import Rule
+
+    entry_capped = _rules_payload(
+        [{"source": "a.md", "text": "x" * (MAX_RULE_TEXT_CHARS + 5)}]
+    )
+    assert entry_capped == [
+        {"source": "a.md", "text": "x" * MAX_RULE_TEXT_CHARS, "truncated": True}
+    ]
+    assert _rules_payload([{"source": "a.md", "text": "short"}]) == [
+        {"source": "a.md", "text": "short"}
+    ]
+    assert _rules_payload(
+        [{"source": "a.md", "text": "short", "truncated": True}]
+    ) == [{"source": "a.md", "text": "short", "truncated": True}]
+    assert _rules_payload(
+        [{"source": "a.md", "text": "short", "truncated": "yes"}]
+    ) == [{"source": "a.md", "text": "short"}]
+    assert _rules_payload(
+        [Rule(source="a.md", text="short", truncated=True)]
+    ) == [{"source": "a.md", "text": "short", "truncated": True}]
+
+    per_entry = MAX_RULE_TEXT_CHARS - 1000
+    many = [{"source": f"r{i}.md", "text": "y" * per_entry} for i in range(4)]
+    total = _rules_payload(many)
+    assert sum(len(e["text"]) for e in total) == MAX_RULES_TOTAL_CHARS
+    assert [e.get("truncated") for e in total] == [None, None, None, True]
+    assert len(total[-1]["text"]) == MAX_RULES_TOTAL_CHARS - 3 * per_entry
+
+
 def test_rules_payload_caps_rule_object_text():
     """#153 arm: a real Rule object with huge text (constructed
     directly, bypassing the fetch cap) is capped identically."""
