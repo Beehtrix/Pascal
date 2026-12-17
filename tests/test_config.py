@@ -1146,6 +1146,22 @@ def test_readme_documents_live_posting_as_default_dry_run_opt_in():
     assert "REVIEW_DRY_RUN=true" in quick
 
 
+def test_readme_webhook_table_lists_comment_created_and_edited():
+    """Regression #2059: the webhook table documented comment commands as
+    action `created` only, but delivery/webhook.py accepts `edited` too
+    (#1900), so a command added by editing a comment queues a review."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    text = (root / "README.md").read_text()
+    for event in ("issue_comment", "pull_request_review_comment"):
+        row = next(
+            line for line in text.splitlines() if line.startswith(f"| `{event}` |")
+        )
+        actions = [a.strip() for a in row.split("|")[2].split(",")]
+        assert "created" in actions and "edited" in actions, row
+
+
 def test_docker_local_model_docs_use_review_local_base_url(tmp_path, monkeypatch):
     """Regression #885: README + .env.example routed Docker operators
     to the host model via REVIEW_BASE_URL (the experiment hatch in

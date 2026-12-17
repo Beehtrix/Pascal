@@ -156,8 +156,8 @@ python -m delivery.server
 | Event | Action | Description |
 |-------|--------|-------------|
 | `pull_request` | opened, reopened, synchronize, ready_for_review | Queues a review |
-| `issue_comment` | created | `@pascal review` / `@pascal explain <n>` commands |
-| `pull_request_review_comment` | created | `@pascal review` / `@pascal explain <n>` commands |
+| `issue_comment` | created, edited | `@pascal review` / `@pascal explain <n>` commands |
+| `pull_request_review_comment` | created, edited | `@pascal review` / `@pascal explain <n>` commands |
 
 ### Production Deployment Checklist
 - [ ] GitHub App created with correct permissions
