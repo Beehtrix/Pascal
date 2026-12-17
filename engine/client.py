@@ -372,18 +372,28 @@ def _call_route(
                         route_index,
                     )
                 except SpendAttemptUnsettled as exc:
+                    provably_not_sent = (
+                        exc.recoverable
+                        and exc.status_code in _PROVABLY_NOT_SENT_STATUSES
+                        and exc.not_sent_proof is not None
+                    )
+                    # #2099: 404 (model_not_found), 400, 401 and 403 are
+                    # deterministic per-route refusals — resending the same
+                    # request to the same endpoint cannot change the answer.
+                    # Only 429 (rate limit) earns same-route backoff retries.
+                    deterministic_not_sent = (
+                        provably_not_sent and exc.status_code != 429
+                    )
                     if (
                         exc.status_code not in _PROVABLY_NOT_SENT_STATUSES
                         or exc.not_sent_proof is None
+                        or deterministic_not_sent
                         or retry == attempts - 1
                     ):
-                        # Non-recoverable error, or max retries reached for this route
-                        # If this was a provably-not-sent status on the last retry, try next route
-                        if (
-                            exc.recoverable
-                            and exc.status_code in _PROVABLY_NOT_SENT_STATUSES
-                            and route_index < len(routes) - 1
-                        ):
+                        # Non-recoverable error, a deterministic refusal, or
+                        # max retries reached: try the next route when the
+                        # failure proved nothing was sent.
+                        if provably_not_sent and route_index < len(routes) - 1:
                             logger.warning(
                                 "route %s@%s provably-not-sent %s (%s) — trying next route",
                                 route.model,

@@ -4638,3 +4638,175 @@ def test_from_env_direct_openai_hatch_prices_and_settles(tmp_path, monkeypatch):
     )
     assert store.spend_state(job.job_id)["reserved_usd"] == "0"
     assert Decimal(store.spend_state(job.job_id)["charged_usd"]) == Decimal("0.000035")
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_budgeted_deterministic_not_sent_status_falls_through_without_retry(
+    tmp_path, monkeypatch, status
+):
+    """Regression #2099: 404 model_not_found (and 400/401/403) are
+    deterministic per-route refusals; the budgeted loop must fall through
+    to the next route immediately instead of burning MAX_ATTEMPTS sends
+    and backoff on the same endpoint. 429 still retries (control below)."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id=f"deterministic-{status}",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    routes = (
+        Route(
+            provider="local",
+            base_url="http://localhost:3001/v1",
+            api_key="key",
+            models=("bad-model",),
+        ),
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key2",
+            models=("good-model",),
+        ),
+    )
+    settings = Settings(
+        base_url=routes[0].base_url,
+        api_key="key",
+        model=routes[0].model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=routes,
+        max_blended_rate=10.0,
+        local_retry_enabled=True,
+        local_retry_attempts=5,
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda _base, models, *_a, **_kw: ("good-model", "GoodProvider", 0.000001),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "direct_cost_bounds", lambda *_a, **_kw: _bound()
+    )
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **k: None)
+    calls = []
+    sleeps = []
+
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        if route.provider == "local":
+            raise SpendAttemptUnsettled(
+                "not sent",
+                recoverable=True,
+                status_code=status,
+                not_sent_proof=f"status={status}",
+            )
+        return "good-answer"
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", fake_budgeted_route)
+    monkeypatch.setattr(client_mod.time, "sleep", fake_sleep)
+
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "good-answer"
+    )
+    assert calls == [(0, "bad-model", "local"), (1, "good-model", "GoodProvider")]
+    assert sleeps == []
+
+
+def test_budgeted_429_still_retries_same_route_before_falling_through(
+    tmp_path, monkeypatch
+):
+    """Control for #2099: a 429 rate limit is transient and still earns
+    same-route retries before the chain falls through."""
+    monkeypatch.chdir(tmp_path)
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="transient-429-retry",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha="b" * 40,
+        installation_id=1,
+        prompt_version="v5",
+    )
+    store.set_review_budget(job.job_id, "0.01")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=100)
+    routes = (
+        Route(
+            provider="local",
+            base_url="http://localhost:3001/v1",
+            api_key="key",
+            models=("bad-model",),
+        ),
+        Route(
+            provider="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="key2",
+            models=("good-model",),
+        ),
+    )
+    settings = Settings(
+        base_url=routes[0].base_url,
+        api_key="key",
+        model=routes[0].model,
+        min_confidence=0.5,
+        allow_nits=False,
+        routes=routes,
+        max_blended_rate=10.0,
+        local_retry_enabled=True,
+        local_retry_attempts=3,
+    )
+    monkeypatch.setattr(
+        client_mod.providers,
+        "select_target",
+        lambda _base, models, *_a, **_kw: ("good-model", "GoodProvider", 0.000001),
+    )
+    monkeypatch.setattr(
+        client_mod.providers, "direct_cost_bounds", lambda *_a, **_kw: _bound()
+    )
+    monkeypatch.setattr(client_mod.batch, "reconcile", lambda *a, **k: None)
+    calls = []
+    sleeps = []
+
+    def fake_budgeted_route(
+        route, messages, settings_, model, slug, prompt_version, budget_, route_index
+    ):
+        calls.append((route_index, model, slug))
+        if route.provider == "local":
+            raise SpendAttemptUnsettled(
+                "not sent",
+                recoverable=True,
+                status_code=429,
+                not_sent_proof="RateLimitError status=429",
+            )
+        return "good-answer"
+
+    monkeypatch.setattr(client_mod, "_call_budgeted_route", fake_budgeted_route)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda s: sleeps.append(s))
+
+    assert (
+        client_mod.chat(
+            [{"role": "user", "content": "hi"}], settings, "v5", budget=budget
+        )
+        == "good-answer"
+    )
+    assert calls == [
+        (0, "bad-model", "local"),
+        (0, "bad-model", "local"),
+        (0, "bad-model", "local"),
+        (1, "good-model", "GoodProvider"),
+    ]
+    assert len(sleeps) == 2
