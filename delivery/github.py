@@ -417,11 +417,10 @@ class GitHubApp:
         # paths containing a space, and the filename's own
         # leading/trailing spaces are significant -- .strip() would
         # eat a trailing-space name so it never matches its
-        # files-API row. Drop exactly one trailing \r (CRLF line
-        # ending), mirroring scripts/review.py:_diff_target_path.
+        # files-API row. CRLF line endings are already stripped from
+        # every diff line by _split_diff_patches (#2073), the sole
+        # caller, so no trailing-CR strip is needed here.
         target = target.split("\t", 1)[0]
-        if target.endswith("\r"):
-            target = target[:-1]
         target = unquote_git_path(target)
         if target.startswith(prefix):
             target = target[len(prefix) :]
