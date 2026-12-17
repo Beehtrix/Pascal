@@ -388,8 +388,40 @@ HARD_MAX_FIX_ITERATIONS = 5
 MAX_FIX_FILE_BYTES = 4 * 1024 * 1024
 
 
+def _snapshot_working_tree(paths) -> dict[str, list[str]]:
+    """Capture the reviewed working-tree content for the given paths (#1618).
+
+    `--fix` applies each suggestion to the file *as it exists at apply
+    time*, after a billed, multi-second review. Snapshotting the lines
+    the model actually reviewed lets `apply_suggestions` skip any
+    `(path, line)` whose current text no longer matches, instead of
+    overwriting an unrelated concurrent edit at that line number.
+    """
+    root = Path.cwd()
+    snapshot: dict[str, list[str]] = {}
+    for path in paths:
+        if not isinstance(path, str):
+            continue
+        try:
+            target = (root / path).resolve()
+            if not target.is_relative_to(root.resolve()) or not target.is_file():
+                continue
+            with target.open("r", encoding="utf-8", newline="") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        snapshot[path] = text.split("\n")
+    return snapshot
+
+
 def apply_suggestions(
-    comments: list[Comment], root: str | Path, allowed_paths
+    comments: list[Comment],
+    root: str | Path,
+    allowed_paths,
+    *,
+    reviewed_snapshot: dict[str, list[str]] | None = None,
 ) -> list[dict]:
     """Apply single-line suggestion blocks to working-tree files (#22).
 
@@ -539,9 +571,23 @@ def apply_suggestions(
         loaded = _load(comment.path)
         if loaded is None:
             continue
-        _, _, real_line_count, _ = loaded
+        target, lines, real_line_count, _ = loaded
         if not 1 <= comment.line <= real_line_count:
             continue
+        if reviewed_snapshot is not None:
+            # #1618: the suggestion was authored against the reviewed
+            # snapshot. If the file changed during the billed review
+            # (editor save, formatter, another process) the target line
+            # now holds different text — skip instead of overwriting an
+            # unrelated edit. A path absent from the snapshot (changed
+            # shape/unreadable) also fails closed.
+            snap_lines = reviewed_snapshot.get(comment.path)
+            if (
+                snap_lines is None
+                or comment.line > len(snap_lines)
+                or snap_lines[comment.line - 1] != lines[comment.line - 1]
+            ):
+                continue
         selected_by_file.setdefault(comment.path, []).append(comment)
         selected_count += 1
 
@@ -943,6 +989,15 @@ def _run_fix_loop(args) -> int:
             if applied_total > 0:
                 comments = []
             break
+        allowed_paths = {f["filename"] for f in pr["files"] if f.get("patch")}
+        # Snapshot BEFORE the (billed, multi-second) review call (#1618):
+        # the working tree the model reviews is what suggestions are
+        # authored against; a concurrent edit during the call makes the
+        # target line text differ, so apply_suggestions skips it.
+        try:
+            reviewed_snapshot = _snapshot_working_tree(allowed_paths)
+        except Exception:  # noqa: BLE001 — fail closed to no snapshot
+            reviewed_snapshot = {}
         try:
             if settings is None:
                 settings = _cli_settings()
@@ -955,7 +1010,8 @@ def _run_fix_loop(args) -> int:
         applied = apply_suggestions(
             comments,
             Path.cwd(),
-            allowed_paths={f["filename"] for f in pr["files"] if f.get("patch")},
+            allowed_paths=allowed_paths,
+            reviewed_snapshot=reviewed_snapshot,
         )
         if not applied:
             break
