@@ -221,7 +221,15 @@ def read(key: str) -> str | None:
     return content if isinstance(content, str) else None
 
 
-def write(key: str, content: str) -> None:
+def write(key: str, content: str) -> bool:
+    """Persist one cache entry; True iff the entry is readable back (#2113).
+
+    A poisoned/unusable destination is a non-fatal skip (logged, returns
+    False) so a billed answer is never lost (#1892); transient OSErrors
+    (ENOSPC) still propagate so batch.call keeps its claim recoverable.
+    Callers that delete a recovery claim after writing (batch call/
+    reconcile) must only clear it when this returns True.
+    """
     directory = cache_dir()
     cache_file = directory / f"{key}.json"
     try:
@@ -234,7 +242,7 @@ def write(key: str, content: str) -> None:
         # (#1892); transient OSErrors (ENOSPC) still propagate so
         # batch.call keeps its claim recoverable.
         logger.warning("cache write skipped for %s: %s", key, exc)
-        return
+        return False
     try:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
@@ -244,7 +252,7 @@ def write(key: str, content: str) -> None:
             os.replace(temp_path, cache_file)
         except _UNUSABLE_CACHE_DESTINATION as exc:
             logger.warning("cache write failed for %s: %s", key, exc)
-            return
+            return False
         # fsync parent dir so the rename itself is durable (#1003),
         # mirroring delivery/server.py (#754); best-effort after commit.
         try:
@@ -269,3 +277,4 @@ def write(key: str, content: str) -> None:
             os.unlink(temp_path)
         except FileNotFoundError:
             pass
+    return True
