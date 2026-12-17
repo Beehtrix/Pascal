@@ -470,9 +470,17 @@ def _resolve_routes(
         if not key:
             key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         resolved_model = (model or "").strip() or _hatch_default_model(base_url)
+        # #2064: the documented direct-OpenAI hatch must carry the
+        # "openai" provider label that the budgeted pricing, request
+        # temperature, direct-OpenAI send/recovery identity and spend
+        # attestation key on. Labelling it "explicit" made every worker
+        # job on the hatch block UnpriceableRoute before any send.
+        provider = (
+            "openai" if base_url == "https://api.openai.com/v1" else "explicit"
+        )
         return (
             Route(
-                provider="explicit",
+                provider=provider,
                 base_url=base_url,
                 models=(resolved_model,),
                 api_key=key,

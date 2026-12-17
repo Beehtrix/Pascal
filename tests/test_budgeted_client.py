@@ -4540,3 +4540,101 @@ def test_budgeted_openai_reuses_settled_response_with_per_file_pass_mode(
     )
     assert len(sends) == 1
     assert store.spend_attempts(job.job_id)[0]["state"] == "settled"
+
+
+def test_from_env_direct_openai_hatch_prices_and_settles(tmp_path, monkeypatch):
+    """Regression #2064: the documented REVIEW_BASE_URL direct-OpenAI
+    hatch was labelled provider="explicit", which the budgeted pricing
+    and identity checks (`provider == "openai"`) rejected — every worker
+    job blocked UnpriceableRoute before a send. The hatch route must
+    carry the "openai" label so gpt-6-luna prices, reserves, sends with
+    reasoning (omitting temperature) and settles."""
+    monkeypatch.chdir(tmp_path)
+    for var in (
+        "OPENROUTER_API_KEY",
+        "CROWLLM_API_KEY",
+        "LOCAL_API_KEY",
+        "NVIDIA_API_KEY",
+        "NOUS_API_KEY",
+        "REVIEW_LOCAL_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("REVIEW_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("REVIEW_API_KEY", "sk-test")
+    monkeypatch.setenv("REVIEW_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("REVIEW_REASONING", "medium")
+
+    settings = Settings.from_env()
+    route = settings.routes[0]
+    assert route.provider == "openai"
+    assert route.base_url == "https://api.openai.com/v1"
+    assert route.models == ("gpt-6-luna",)
+    assert (
+        client_mod.providers.chat_temperature_for_request(
+            route.provider, route.base_url, "gpt-6-luna", "medium"
+        )
+        is None
+    )
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = store.enqueue_review(
+        delivery_id="openai-hatch-env",
+        payload_sha256="e" * 64,
+        repo="owner/repo",
+        number=11,
+        head_sha="f" * 40,
+        installation_id=1,
+        prompt_version="openai-v1",
+    )
+    store.set_review_budget(job.job_id, "0.10")
+    budget = ReviewBudget(ledger=store, job_id=job.job_id, max_completion_tokens=1024)
+    calls = []
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs):
+            assert kwargs["follow_redirects"] is False
+
+    class FakeCompletion:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return types.SimpleNamespace(
+                id="chatcmpl-hatch-test",
+                model="gpt-6-luna",
+                choices=[
+                    types.SimpleNamespace(message=types.SimpleNamespace(content="[]"))
+                ],
+                usage=types.SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+            )
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            assert kwargs["base_url"] == "https://api.openai.com/v1"
+            assert kwargs["max_retries"] == 0
+            self.chat = types.SimpleNamespace(completions=FakeCompletion())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "DefaultHttpxClient", FakeHTTPClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
+
+    answer = client_mod.chat(
+        [{"role": "user", "content": "hi"}],
+        settings,
+        "openai-v1",
+        budget=budget,
+    )
+    assert answer == "[]"
+    assert len(calls) == 1
+    assert calls[0]["model"] == "gpt-6-luna"
+    assert "temperature" not in calls[0]
+    assert calls[0]["reasoning_effort"] == "medium"
+    attempt = store.spend_attempts(job.job_id)[0]
+    assert attempt["state"] == "settled"
+    assert attempt["details"]["attestation_valid"] is True
+    assert (
+        attempt["details"]["price_policy_id"]
+        == "openai:gpt-6-luna:standard-2026-10-19"
+    )
+    assert store.spend_state(job.job_id)["reserved_usd"] == "0"
+    assert Decimal(store.spend_state(job.job_id)["charged_usd"]) == Decimal("0.000035")
