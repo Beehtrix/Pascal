@@ -1258,6 +1258,86 @@ class DeliveryStore:
                             if row[1] in new_columns
                         ]
                         column_list = ", ".join(columns)
+                        # Legacy rows predating the fresh CHECKs (#2126)
+                        # could carry stale state values, non-binary
+                        # allow_draft, or non-positive number/
+                        # installation_id. Copying them verbatim raised
+                        # IntegrityError inside init and wedged every
+                        # boot. Repair constrained columns on the way in
+                        # and log the affected job ids so the ledger
+                        # always opens.
+                        select_exprs = []
+                        for _col in columns:
+                            if _col == "state":
+                                select_exprs.append(
+                                    "CASE WHEN state IN ('queued', "
+                                    "'processing', 'complete', 'blocked', "
+                                    "'failed') THEN state ELSE 'failed' END"
+                                )
+                            elif _col == "allow_draft":
+                                select_exprs.append(
+                                    "CASE WHEN allow_draft IN (0, 1) "
+                                    "THEN allow_draft ELSE 0 END"
+                                )
+                            elif _col == "installation_id":
+                                select_exprs.append(
+                                    "CASE WHEN typeof(installation_id) = "
+                                    "'integer' AND installation_id > 0 "
+                                    "THEN installation_id ELSE 1 END"
+                                )
+                            elif _col == "number":
+                                # Non-positive/corrupt numbers get a
+                                # fresh positive value above every valid
+                                # number, offset by rowid so repaired
+                                # rows cannot collide with each other.
+                                select_exprs.append(
+                                    "CASE WHEN typeof(number) = 'integer' "
+                                    "AND number > 0 THEN number ELSE "
+                                    "(SELECT COALESCE(MAX(number), 0) "
+                                    "FROM review_jobs WHERE "
+                                    "typeof(number) = 'integer' "
+                                    "AND number > 0) + rowid END"
+                                )
+                            else:
+                                select_exprs.append(_col)
+                        repair_predicates = []
+                        if "state" in columns:
+                            repair_predicates.append(
+                                "state IS NULL OR state NOT IN ('queued', "
+                                "'processing', 'complete', 'blocked', "
+                                "'failed')"
+                            )
+                        if "allow_draft" in columns:
+                            repair_predicates.append(
+                                "allow_draft IS NULL OR allow_draft NOT IN (0, 1)"
+                            )
+                        if "installation_id" in columns:
+                            repair_predicates.append(
+                                "typeof(installation_id) != 'integer' "
+                                "OR installation_id <= 0"
+                            )
+                        if "number" in columns:
+                            repair_predicates.append(
+                                "typeof(number) != 'integer' OR number <= 0"
+                            )
+                        if repair_predicates:
+                            repaired_jobs = [
+                                row[0]
+                                for row in conn.execute(
+                                    "SELECT job_id FROM review_jobs WHERE "
+                                    + " OR ".join(repair_predicates)
+                                )
+                            ]
+                            if repaired_jobs:
+                                logger.warning(
+                                    "repaired %d legacy review_jobs row(s) "
+                                    "with stale constraint values during "
+                                    "rebuild: %s",
+                                    len(repaired_jobs),
+                                    ", ".join(
+                                        str(job) for job in repaired_jobs[:20]
+                                    ),
+                                )
                         # A leftover review_jobs_new means an interrupted
                         # legacy rebuild (pre-3.12 implicit DDL commit)
                         # (#702). It is migration scratch — created and
@@ -1328,7 +1408,7 @@ class DeliveryStore:
                         )
                         conn.execute(
                             f"INSERT INTO review_jobs_new ({column_list}) "
-                            f"SELECT {column_list} FROM review_jobs"
+                            f"SELECT {', '.join(select_exprs)} FROM review_jobs"
                         )
                         conn.execute("DROP TABLE review_jobs")
                         conn.execute(

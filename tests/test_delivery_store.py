@@ -2485,6 +2485,101 @@ def test_pre_pass_mode_migration_tolerates_preexisting_fk_orphans(tmp_path, capl
     assert "foreign key" in caplog.text.lower()
 
 
+def _legacy_jobs_no_check_db(path, rows):
+    """Build a pre-CHECK, pre-pass_mode review_jobs table (4-col UNIQUE)
+    matching the #2126 legacy shape: no CHECK constraints, allow_draft
+    appended by ALTER."""
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE review_jobs ("
+        "job_id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+        "number INTEGER NOT NULL, head_sha TEXT NOT NULL, "
+        "installation_id INTEGER NOT NULL, prompt_version TEXT NOT NULL, "
+        "state TEXT NOT NULL, created_at REAL NOT NULL, "
+        "updated_at REAL NOT NULL, attempt_count INTEGER NOT NULL DEFAULT 0, "
+        "lease_owner TEXT, lease_token TEXT, lease_until REAL, "
+        "allow_draft INTEGER NOT NULL DEFAULT 0, "
+        "UNIQUE (repo, number, head_sha, prompt_version))"
+    )
+    conn.executemany(
+        "INSERT INTO review_jobs (job_id, repo, number, head_sha, "
+        "installation_id, prompt_version, state, created_at, updated_at, "
+        "allow_draft) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def test_legacy_review_jobs_rebuild_sanitizes_stale_state_and_allow_draft(
+    tmp_path, caplog
+):
+    """Regression #2126: the review_jobs rebuild copied legacy rows
+    verbatim into the fresh CHECK constraints, so one stale state or
+    allow_draft raised IntegrityError inside init and wedged every boot.
+    Init must sanitize the row, log it, and keep the ledger openable."""
+    import logging
+
+    path = _legacy_jobs_no_check_db(
+        tmp_path / "jobs.sqlite3",
+        [
+            (
+                "stale-job",
+                "owner/repo",
+                5,
+                "a" * 40,
+                3,
+                "v5",
+                "pending",
+                1.0,
+                2.0,
+                2,
+            ),
+        ],
+    )
+    with caplog.at_level(logging.WARNING, logger="delivery.store"):
+        DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    row = conn.execute(
+        "SELECT state, allow_draft, pass_mode FROM review_jobs "
+        "WHERE job_id = 'stale-job'"
+    ).fetchone()
+    conn.close()
+    assert row == ("failed", 0, "single")
+    assert "stale-job" in caplog.text
+
+
+def test_legacy_review_jobs_rebuild_shifts_nonpositive_number_and_installation_id(
+    tmp_path,
+):
+    """Regression #2126: a legacy row with number or installation_id
+    <= 0 violated the fresh CHECKs and wedged init. Init must keep the
+    row with positive values and leave valid rows untouched."""
+    path = _legacy_jobs_no_check_db(
+        tmp_path / "jobs2.sqlite3",
+        [
+            ("valid-job", "owner/repo", 1, "a" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+            ("zero-job", "owner/repo", 0, "b" * 40, 0, "v5", "queued", 1.0, 2.0, 0),
+        ],
+    )
+    store = DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    rows = {
+        r[0]: r[1:]
+        for r in conn.execute(
+            "SELECT job_id, number, installation_id, state FROM review_jobs"
+        )
+    }
+    conn.close()
+    assert rows["valid-job"][:2] == (1, 3)
+    assert rows["zero-job"][0] > 0
+    assert rows["zero-job"][1] > 0
+    assert rows["zero-job"][0] != rows["valid-job"][0]
+    assert rows["zero-job"][2] == "queued"
+    assert store is not None
+
+
 def test_read_only_store_rejects_every_write(tmp_path):
     """A store opened with read_only=True raises ValueError on every
     mutating method instead of leaking a raw sqlite OperationalError."""
