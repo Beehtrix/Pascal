@@ -1765,6 +1765,11 @@ class DeliveryStore:
             conn.execute("PRAGMA query_only=ON")
         else:
             conn = sqlite3.connect(self.path, timeout=10.0)
+        # #2136: decode-replace invalid UTF-8 TEXT on every connection.
+        # The default strict text_factory raised OperationalError during
+        # fetch on one corrupt cell, killing the worker's claim/reconcile
+        # path; only recent_jobs had a local override (#1643).
+        conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=10000")
         return conn
@@ -2484,7 +2489,9 @@ class DeliveryStore:
                         "SELECT state FROM review_results WHERE job_id = ?",
                         (row[0],),
                     ).fetchone()
-                    result_state = result_row[0] if result_row else None
+                    result_state = (
+                        _coerce_text(result_row[0]) if result_row else None
+                    )
                     if result_state in ("posted", "dry_run"):
                         job_state = "complete"
                     elif result_state in ("posting", "ready"):
@@ -2515,12 +2522,12 @@ class DeliveryStore:
                     if dead_lettered is not None and job_state != "complete":
                         dead_lettered.append(
                             DeadLetter(
-                                row[0],
-                                row[1],
+                                _coerce_text(row[0]),
+                                _coerce_text(row[1]),
                                 row[2],
-                                row[3],
+                                _coerce_text(row[3]),
                                 row[4],
-                                pass_mode=row[6],
+                                pass_mode=_coerce_text(row[6]),
                                 allow_draft=bool(row[8]),
                             )
                         )
@@ -2536,17 +2543,17 @@ class DeliveryStore:
                 )
                 conn.commit()
                 return JobClaim(
-                    row[0],
-                    row[1],
+                    _coerce_text(row[0]),
+                    _coerce_text(row[1]),
                     row[2],
-                    row[3],
+                    _coerce_text(row[3]),
                     row[4],
-                    row[5],
+                    _coerce_text(row[5]),
                     attempt,
                     worker_id,
                     token,
                     until,
-                    pass_mode=row[6],
+                    pass_mode=_coerce_text(row[6]),
                     allow_draft=bool(row[8]),
                 )
         except Exception:
@@ -3770,7 +3777,17 @@ class DeliveryStore:
             "source_kind",
             "created_at",
         )
-        return [dict(zip(keys, row)) for row in rows]
+        return [
+            {
+                key: (
+                    _coerce_text(value)
+                    if isinstance(value, (bytes, bytearray, memoryview))
+                    else value
+                )
+                for key, value in zip(keys, row)
+            }
+            for row in rows
+        ]
 
     def claim_command(
         self, command_id: str, claim_token: str, *, now: float | None = None
@@ -3967,7 +3984,7 @@ class DeliveryStore:
         """
         with closing(self._connect()) as conn:
             rows = conn.execute(KNOWN_REPOS_SQL).fetchall()
-        return [(row[0], row[1]) for row in rows]
+        return [(_coerce_text(row[0]), row[1]) for row in rows]
 
     def has_other_prompt_version_jobs(
         self, repo: str, number: int, head_sha: str, prompt_version: str
@@ -4487,7 +4504,7 @@ class DeliveryStore:
             rows = conn.execute(
                 "SELECT state, COUNT(*) FROM review_jobs GROUP BY state"
             ).fetchall()
-        return {state: count for state, count in rows}
+        return {_coerce_text(state): count for state, count in rows}
 
     def recent_jobs(
         self, *, limit: int = 20, comments_limit: int | None = None

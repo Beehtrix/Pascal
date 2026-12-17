@@ -5559,3 +5559,69 @@ def test_settled_valid_block_never_ages_into_a_resurrection(tmp_path):
     conn.close()
     _reconcile_enqueue(store)
     assert store.claim_next(worker_id="w") is None
+
+
+def test_corrupt_invalid_utf8_and_blob_cells_do_not_crash_readers(tmp_path):
+    """Regression #2136: a single invalid-UTF-8 TEXT cell (or a BLOB in a
+    TEXT column) raised OperationalError during fetch in every reader
+    except recent_jobs. claim_next, known_repos, pending_commands and
+    job_state_counts must decode-replace and keep working."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    command_id = store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="2",
+        actor="alice",
+        source_comment_id=42,
+    )
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET repo = CAST(x'fffe' AS TEXT) WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.execute(
+            "UPDATE pascal_commands SET repo = CAST(x'fffe' AS TEXT), "
+            "actor = ? WHERE command_id = ?",
+            (sqlite3.Binary(b"\xff\x00blob-actor"), command_id),
+        )
+        conn.commit()
+
+    counts = store.job_state_counts()
+    assert all(isinstance(k, str) for k in counts)
+    assert sum(counts.values()) == 1
+
+    repos = store.known_repos()
+    assert any(isinstance(repo, str) and "\ufffd" in repo for repo, _ in repos)
+
+    commands = store.pending_commands()
+    assert len(commands) == 1
+    assert isinstance(commands[0]["repo"], str)
+    assert "\ufffd" in commands[0]["repo"]
+    assert isinstance(commands[0]["actor"], str)
+    json.dumps(commands, allow_nan=False)
+
+    # claim_next must not raise decoding the corrupt repo cell either.
+    assert store.claim_next(worker_id="w") is not None
+
+
+def test_claim_next_survives_corrupt_repo_column(tmp_path):
+    """Regression #2136: claim_next decoding a corrupt repo TEXT cell
+    must return a usable JobClaim (decode-replaced) instead of raising."""
+    path = tmp_path / "delivery.sqlite3"
+    store = DeliveryStore(path)
+    job = _enqueue(store)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE review_jobs SET repo = CAST(x'fffe' AS TEXT) WHERE job_id = ?",
+            (job.job_id,),
+        )
+        conn.commit()
+
+    claim = store.claim_next(worker_id="w")
+    assert claim is not None
+    assert isinstance(claim.repo, str) and "\ufffd" in claim.repo
+    assert isinstance(claim.job_id, str)
