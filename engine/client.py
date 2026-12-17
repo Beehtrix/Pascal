@@ -1780,6 +1780,13 @@ def chat(
             except cache.UnkeyableMessages:
                 pass
         return content
-    if not_sent_err is not None:
+    # Only prefer the chain's provably-not-sent refusal over a later
+    # deterministic refusal (UnpriceableRoute), never over a genuine
+    # non-transient failure from a later route (review finding on
+    # #2100): masking an auth/config error with route 0's clearing 429
+    # hides the real failure from the worker and logs.
+    if not_sent_err is not None and (
+        last_err is None or isinstance(last_err, providers.UnpriceableRoute)
+    ):
         raise not_sent_err
     raise last_err if last_err else RuntimeError("no routes configured")
