@@ -3993,13 +3993,18 @@ class DeliveryStore:
 
         Read-only mirror of ``enqueue_review``'s ``reconcile:`` dedupe
         pre-check: a prior delivery row with the same payload whose job
-        is not resurrectable (dead-lettered ``failed``, or ``blocked``
-        with no result in the aged-unsettled money shape) would dedupe
-        straight back out. The reconciliation sweep uses this batch
-        lookup so already-delivered open heads never take the SQLite
-        write lock (``BEGIN IMMEDIATE``) for nothing. Unknown ids,
-        missing job rows, and payload conflicts stay OUT of the set so
-        the caller still calls ``enqueue_review`` for them (conflict
+        is not resurrectable — ``failed`` with no stored result (the
+        dead-letter resurrection predicate: ``resurrect = not
+        has_result and state == "failed"``), or ``blocked`` with no
+        result in the aged-unsettled money shape — would dedupe back
+        out. A ``failed`` job that already has a stored result is not
+        resurrected either (results are immutable, #1798), so its
+        replay is a no-op; only the resurrectable shape stays OUT of
+        the set. The reconciliation sweep uses this batch lookup so
+        already-delivered open heads never take the SQLite write lock
+        (``BEGIN IMMEDIATE``) for nothing. Unknown ids, missing job
+        rows, and payload conflicts also stay OUT of the set so the
+        caller still calls ``enqueue_review`` for them (conflict
         validation, new jobs, resurrection).
         """
         if not items:
@@ -4014,23 +4019,38 @@ class DeliveryStore:
                 rows = conn.execute(
                     "SELECT d.delivery_id, d.payload_sha256, d.job_id, j.state, "
                     "EXISTS(SELECT 1 FROM review_results r "
-                    "WHERE r.job_id = d.job_id) "
+                    "WHERE r.job_id = d.job_id), j.updated_at "
                     "FROM webhook_deliveries d "
                     "LEFT JOIN review_jobs j ON j.job_id = d.job_id "
                     f"WHERE d.delivery_id IN ({placeholders})",
                     chunk,
                 ).fetchall()
-                for delivery_id, payload_sha, job_id, state, has_result in rows:
+                for (
+                    delivery_id,
+                    payload_sha,
+                    job_id,
+                    state,
+                    has_result,
+                    updated_at,
+                ) in rows:
                     if payload_sha != wanted[delivery_id]:
                         continue  # conflict: let enqueue_review raise/log
-                    if state is None or state == "failed":
-                        continue  # missing row or resurrectable dead-letter
+                    if state is None or (state == "failed" and not has_result):
+                        # Missing row, or the dead-letter shape
+                        # enqueue_review resurrects (failed, no result).
+                        continue
+                    if state == "failed":
+                        # Failed WITH a stored result: enqueue_review
+                        # does not resurrect it (has_result gates
+                        # resurrect), so the replay is a no-op.
+                        noops.add(delivery_id)
+                        continue
                     if (
                         state == "blocked"
                         and not has_result
-                        and _aged_unsettled_block(conn, job_id, now)
+                        and _aged_transient_block(conn, job_id, now, updated_at)
                     ):
-                        continue  # #2031 aged-unsettled resurrection
+                        continue  # #2031/#2101 aged transient resurrection
                     noops.add(delivery_id)
         return noops
 

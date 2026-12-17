@@ -6874,6 +6874,20 @@ def test_reconcile_noop_precheck_keeps_resurrection_and_conflicts(tmp_path):
     mismatch = store.reconcile_noop_delivery_ids([(done_id, "d" * 64)], now=time.time())
     assert mismatch == set()
 
+    # Pascal review #2143: a failed job WITH a stored result is not
+    # resurrected by enqueue_review (resurrect = not has_result and
+    # state == "failed"), so its replay is a no-op and must be in the
+    # set. Only failed-without-result stays out (resurrects).
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE review_jobs SET state = 'failed' WHERE job_id = ?", (done.job_id,))
+    conn.commit()
+    conn.close()
+    failed_with_result = store.reconcile_noop_delivery_ids(
+        [(done_id, hashlib.sha256(done_id.encode("utf-8")).hexdigest())],
+        now=time.time(),
+    )
+    assert failed_with_result == {done_id}
+
 
 def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
     """#1813: a repo returning thousands of open PRs must not make a
