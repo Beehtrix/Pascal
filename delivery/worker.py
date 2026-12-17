@@ -730,7 +730,14 @@ class DeliveryWorker:
         # pass before its one claim. Only continuous workers sweep.
         if not once:
             self._maybe_reconcile(current)
-        self._drain_commands()
+        # #1612: the command drain is best-effort like the heartbeat and
+        # retention sweeps; a transient store error (e.g. database is
+        # locked) must not propagate out of the prologue before any job
+        # is claimed and starve the main queue.
+        try:
+            self._drain_commands()
+        except Exception as exc:  # noqa: BLE001 — drain must not block the queue
+            logger.warning("command drain skipped (%s)", exc)
         dead_lettered: list[DeadLetter] = []
         # Claim with a fresh timestamp sampled AFTER the (unbounded)
         # command drain (#980): reusing tick-start `current` would make
@@ -1476,9 +1483,24 @@ class DeliveryWorker:
         explain replies are prevented by claim renewal during handling
         (#1077)), never silently lose the command.
         """
-        for command in self.store.pending_commands(limit=limit):
+        # #1612: one bad command row (or a transient store error reading
+        # the queue) must not kill the tick; log and stop this drain.
+        try:
+            commands = self.store.pending_commands(limit=limit)
+        except Exception as exc:  # noqa: BLE001 — drain must not block the queue
+            logger.warning("pending command read failed (%s); skipping drain", exc)
+            return
+        for command in commands:
             claim_token = uuid.uuid4().hex
-            if not self.store.claim_command(command["command_id"], claim_token):
+            try:
+                if not self.store.claim_command(command["command_id"], claim_token):
+                    continue
+            except Exception as exc:  # noqa: BLE001 — one bad row must not kill the tick
+                logger.warning(
+                    "pascal command %s claim failed (%s); skipping",
+                    command.get("command_id"),
+                    exc,
+                )
                 continue
             # Renew the claim while handling (#1077): without this a
             # handler slower than the 300s command lease loses its
@@ -1499,14 +1521,34 @@ class DeliveryWorker:
                     command["command_id"],
                     type(exc).__name__,
                 )
-                self.store.release_command(command["command_id"], claim_token)
+                try:
+                    self.store.release_command(command["command_id"], claim_token)
+                except Exception as release_exc:  # noqa: BLE001 — claim expires on lease
+                    logger.warning(
+                        "pascal command %s release failed (%s); claim will expire",
+                        command["command_id"],
+                        release_exc,
+                    )
                 continue
             finally:
                 stop_renewal.set()
                 renewal.join(timeout=1)
-            if not self.store.mark_command_processed(
-                command["command_id"], claim_token=claim_token
-            ):
+            try:
+                processed = self.store.mark_command_processed(
+                    command["command_id"], claim_token=claim_token
+                )
+            except Exception as exc:  # noqa: BLE001 — claim expires on lease
+                # The handler has already run and applied its effect, so
+                # the re-claim after lease expiry can apply it a second
+                # time — surface at error level like the `not processed`
+                # branch below (#1612 review).
+                logger.error(
+                    "pascal command %s mark-processed failed (%s); effect may be re-applied",
+                    command["command_id"],
+                    exc,
+                )
+                continue
+            if not processed:
                 # Claim lost mid-flight (expired and reclaimed, or the
                 # renewal failed): the effect may already have been
                 # applied twice — surface it instead of dropping quietly.
