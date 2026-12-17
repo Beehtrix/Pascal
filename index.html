@@ -238,7 +238,7 @@ if(copyBtn)copyBtn.addEventListener('click',function(e){
         var copied=false;
         try{copied=document.execCommand('copy');}catch(err2){}
         if(copied){document.body.removeChild(ta);reset('Copied');return 'copied';}
-        reset('Press Ctrl+C');return 'kept';
+        reset('Press Ctrl+C/Cmd+C');return 'kept';
       }catch(err3){return false;}
     }
   }
@@ -247,7 +247,7 @@ if(copyBtn)copyBtn.addEventListener('click',function(e){
   catch(err){clipboardWrite=Promise.reject(err);}
   clipboardWrite.then(function(){
     reset('Copied');
-  }).catch(function(){var r=selectCmd();if(r===true||r==='kept'||r===false)reset('Press Ctrl+C');});
+  }).catch(function(){var r=selectCmd();if(r===true||r==='kept'||r===false)reset('Press Ctrl+C/Cmd+C');});
 });
 </script>
 </body>
