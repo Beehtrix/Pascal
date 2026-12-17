@@ -534,7 +534,8 @@ def compose_explain_reply(finding: dict, index: int, total: int) -> str:
     already carries severity, title, body, and any suggestion, so the
     reply restates that finding in-thread with its location.
     """
-    path = finding.get("path") if isinstance(finding.get("path"), str) else "?"
+    raw_path = finding.get("path") if isinstance(finding.get("path"), str) else "?"
+    path = _marker_safe(" ".join(raw_path.splitlines()).replace("`", "'")) or "?"
     line = finding.get("line")
     body = finding.get("body") if isinstance(finding.get("body"), str) else ""
     # The stored body opens with the posted comment's bold title line
