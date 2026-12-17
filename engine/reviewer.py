@@ -434,16 +434,35 @@ def _integral_string_index(raw: str) -> int | None:
     return None
 
 
+_PATH_ALIASES = ("path", "filename", "file_path")
+
+
+def _first_usable_path(d: dict) -> str | None:
+    """First usable string among path → filename → file_path (#1607).
+
+    A non-string or blank `path` must not shadow a valid `filename`,
+    mirroring the `file_path_key` idiom in engine/gate.py."""
+    for key in _PATH_ALIASES:
+        value = d.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
 def to_comment(d: dict) -> Comment | None:
     """Map one raw model dict to a Comment, clamping junk values."""
-    path = d.get("path")
+    path = _first_usable_path(d)
     # Keep the raw path so a legitimate filename with leading/trailing
     # whitespace survives the gate (#1907). Reject whitespace-only paths
     # here; the gate resolves padded model output via its stripped
     # fallback (#580).
-    if not isinstance(path, str) or not path.strip():
+    if path is None:
         return None
     raw_line = d.get("line")
+    if raw_line is None:
+        # #1607: model finding-side alias — fall back to line_number only
+        # when `line` itself is absent (None is absent, not a value).
+        raw_line = d.get("line_number")
     if isinstance(raw_line, bool):
         return None
     raw_confidence = d.get("confidence")
