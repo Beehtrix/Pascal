@@ -433,6 +433,19 @@ def test_fetch_diff_probe_oserror_is_runtime_error():
         cli.fetch_diff(runner=runner)
 
 
+def test_fetch_diff_staged_and_base_oserror_is_runtime_error():
+    """#1621: a spawn OSError on the --staged and --base surfaces must
+    surface as the documented RuntimeError, not leak raw (the default
+    surface already wraps it via _head_resolves)."""
+
+    def runner(args, **kwargs):
+        raise FileNotFoundError("git")
+
+    for kwargs in ({"staged": True}, {"base": "main"}):
+        with pytest.raises(RuntimeError):
+            cli.fetch_diff(runner=runner, **kwargs)
+
+
 def test_fetch_diff_raises_with_stderr_on_git_failure():
     def runner(args, **kwargs):
         return _FakeResult(returncode=128, stderr="fatal: not a git repository\n")
