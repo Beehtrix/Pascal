@@ -727,7 +727,7 @@ def _rules_payload(rules: list | None) -> list[dict]:
         if not text:
             continue
         entry = {
-            "source": source,
+            "source": source[:MAX_RULE_SOURCE_CHARS],
             "text": text,
         }
         raw_paths = rule.get("paths")
@@ -741,11 +741,22 @@ def _rules_payload(rules: list | None) -> list[dict]:
                 entry["paths"] = paths
         severity = rule.get("severity")
         if isinstance(severity, str) and severity:
-            entry["severity"] = severity
-        kept = entry["text"][: min(MAX_RULE_TEXT_CHARS, remaining)]
+            entry["severity"] = severity[:MAX_RULE_SEVERITY_CHARS]
+        # #2107: charge the WHOLE surviving entry against the total
+        # budget, not just text — source/severity/paths are part of the
+        # serialized payload too (100x500 paths per rule x many rules
+        # could otherwise reach megabytes under a 24k text-only budget).
+        non_text = len(entry["source"]) + len(entry.get("severity", ""))
+        non_text += sum(len(p) for p in entry.get("paths", ()))
+        if non_text >= remaining:
+            continue
+        text_room = min(MAX_RULE_TEXT_CHARS, remaining - non_text)
+        if text_room <= 0:
+            continue
+        kept = entry["text"][:text_room]
         if not kept:
             continue
-        remaining -= len(kept)
+        remaining -= len(kept) + non_text
         entry["text"] = kept
         if len(kept) < len(text) or rule.get("truncated") is True:
             entry["truncated"] = True
@@ -876,6 +887,13 @@ MAX_RULE_PATH_CHARS = 500
 # entries truncate to the remaining budget and drop once spent.
 MAX_RULE_TEXT_CHARS = 8000
 MAX_RULES_TOTAL_CHARS = 24000
+# Per-entry caps for the other serialized fields (#2107): source and
+# severity were copied verbatim at any length and paths could carry
+# 100 x 500 chars per rule without ever being charged to the total
+# budget. Mirror MAX_CONTRACT_SOURCE_CHARS for source; severity values
+# are short labels (blocker/major/minor/nit), so a small cap suffices.
+MAX_RULE_SOURCE_CHARS = 500
+MAX_RULE_SEVERITY_CHARS = 50
 
 
 def _contracts_payload(contracts: list | None) -> list[dict]:
