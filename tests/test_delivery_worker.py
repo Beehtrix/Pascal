@@ -6926,6 +6926,15 @@ def test_resolve_gitlab_api_url_rejects_schemeless_or_hostless(monkeypatch, bad)
         worker_module._resolve_gitlab_api_url()
 
 
+def test_resolve_gitlab_api_url_returns_valid_value_unchanged(monkeypatch):
+    """#1595 review: a valid non-blank value is returned as-is."""
+    monkeypatch.setenv("GITLAB_API_URL", "https://gitlab.example.com/api/v4")
+    assert (
+        worker_module._resolve_gitlab_api_url()
+        == "https://gitlab.example.com/api/v4"
+    )
+
+
 def test_main_bad_gitlab_api_url_exits_cleanly(monkeypatch, tmp_path):
     """#1595: main() exits via the clean SystemExit path for a bad URL."""
     _main_env(
