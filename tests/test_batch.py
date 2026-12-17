@@ -311,6 +311,48 @@ def test_completed_answer_is_durable_before_claim_clears(tmp_path, monkeypatch):
     assert not (tmp_path / "data" / "batch" / f"{KEY}.json").exists()
 
 
+def test_unusable_cache_destination_keeps_batch_claim(tmp_path, monkeypatch):
+    """Regression #2113: cache.write silently skips an unusable cache
+    destination; call() must NOT clear the paid batch claim — otherwise
+    the next identical request submits a second billed batch."""
+    monkeypatch.chdir(tmp_path)
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(blocker))
+    fake = _install(monkeypatch, [_submitted("b-1"), _completed(KEY, "answer-1")])
+    out = batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30)
+    assert out == "answer-1"
+    assert cache.read(KEY) is None
+    claim = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert claim.exists()
+    assert json.loads(claim.read_text())["batch_id"] == "b-1"
+
+    # Second identical call adopts the recorded claim — zero fresh POSTs.
+    fake2 = _install(monkeypatch, [_completed(KEY, "answer-1")])
+    assert batch.call(OR, "k", "m/x:batch", KEY, BODY, wait_s=30) == "answer-1"
+    assert [c[0] for c in fake2.calls] == ["GET"]
+    posts = [c for c in fake.calls + fake2.calls if c[0] == "POST"]
+    assert len(posts) == 1
+
+
+def test_reconcile_unusable_cache_keeps_claim_and_does_not_report_filed(
+    tmp_path, monkeypatch
+):
+    """Regression #2113: a skipped cache write means the answer was not
+    filed — reconcile must keep the claim and leave key out of `filed`."""
+    monkeypatch.chdir(tmp_path)
+    _claim_file(tmp_path, KEY, "b-done")
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setenv("REVIEW_CACHE_DIR", str(blocker))
+    _install(monkeypatch, [_completed(KEY, "answer-1")])
+    assert batch.reconcile(OR, "k") == []
+    assert cache.read(KEY) is None
+    claim = tmp_path / "data" / "batch" / f"{KEY}.json"
+    assert claim.exists()
+    assert json.loads(claim.read_text())["batch_id"] == "b-done"
+
+
 def test_cache_commit_failure_keeps_batch_claim_recoverable(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _install(monkeypatch, [_submitted("b-cache"), _completed(KEY, "answer-1")])

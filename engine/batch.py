@@ -507,8 +507,19 @@ def call(
             except BatchRequestError:
                 _clear(custom_id)  # no answer produced — retry ok
                 raise
-            cache.write(custom_id, content)
-            _clear(custom_id)
+            # #2113: only clear the claim when the answer was actually
+            # persisted — a silently skipped write (unusable cache dir)
+            # must keep the claim so the next call adopts this batch
+            # instead of billing a second one.
+            if cache.write(custom_id, content):
+                _clear(custom_id)
+            else:
+                logger.warning(
+                    "batch %s answered %s but the response cache write was "
+                    "skipped — claim kept; reconcile will retry",
+                    batch_id,
+                    custom_id,
+                )
             return content
         if s in _FINAL_DEAD:
             _clear(custom_id)  # no answer will ever come
@@ -574,7 +585,16 @@ def reconcile(base_url: str, api_key: str) -> list[str]:
         except BatchError as e:
             logger.warning("batch %s: %s — claim kept", batch_id, e)
             continue
-        cache.write(key, content)
+        # #2113: a skipped cache write means the answer was NOT filed —
+        # keep the claim (and out of `filed`) so the next pass retries.
+        if not cache.write(key, content):
+            logger.warning(
+                "batch %s answered %s but the response cache write was "
+                "skipped — claim kept",
+                batch_id,
+                key,
+            )
+            continue
         _clear(key)
         filed.append(key)
         logger.info(
