@@ -1429,3 +1429,32 @@ def test_history_unserializable_response_returns_structured_500(tmp_path, monkey
         assert json.loads(body) == {"status": "handler_error"}
     finally:
         server.server_close()
+
+
+def test_server_sanitizes_control_chars_in_logged_requestline(tmp_path, caplog):
+    """Regression #1513: raw ESC/NUL/newlines in the HTTP request line
+    must be sanitized before logging in log_request/log_error."""
+    import logging
+    import socket
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    server, _thread = _serve(store, SECRET, settings=_dashboard_settings())
+    try:
+        host, port = server.server_address[:2]
+        with caplog.at_level(logging.INFO, logger="delivery.server"):
+            with socket.create_connection((host, port), timeout=5) as sock:
+                sock.sendall(b"GET /\x1b[31mRED\x1b[0m HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                sock.recv(4096)
+            with socket.create_connection((host, port), timeout=5) as sock:
+                sock.sendall(b"BAD\x00METHOD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                sock.recv(4096)
+        messages = [rec.getMessage() for rec in caplog.records if rec.name == "delivery.server"]
+        assert any("RED" in m for m in messages)
+        assert any("BAD" in m for m in messages)
+        for m in messages:
+            assert "\x1b" not in m
+            assert "\x00" not in m
+            assert "\n" not in m
+            assert "\r" not in m
+    finally:
+        server.server_close()
