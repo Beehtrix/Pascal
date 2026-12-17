@@ -5040,6 +5040,36 @@ def test_recent_jobs_projects_comment_line_to_safe_int(tmp_path, raw_line, expec
     json.dumps(rows, allow_nan=False)
 
 
+def test_known_repos_aggregation_uses_covering_indexes(tmp_path):
+    """Regression #1793: known_repos() aggregates MAX(updated_at) /
+    MAX(created_at) per (repo, installation_id) on every sweep pass,
+    so without a covering index SQLite scanned both ledgers and built
+    temp B-trees over the whole history. The (repo, installation_id,
+    timestamp) indexes let each GROUP BY stream from the index alone.
+    (Mutation-verified: dropping either index line turns that leg of
+    the plan back into a non-covering scan.)"""
+    path = tmp_path / "delivery.sqlite3"
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    try:
+        plan = "\n".join(
+            r[-1]
+            for r in conn.execute(
+                f"EXPLAIN QUERY PLAN {_store_module.KNOWN_REPOS_SQL}"
+            )
+        )
+    finally:
+        conn.close()
+    assert (
+        "SCAN review_jobs USING COVERING INDEX "
+        "idx_review_jobs_repo_install_updated" in plan
+    )
+    assert (
+        "SCAN pascal_commands USING COVERING INDEX "
+        "idx_pascal_commands_repo_install_created" in plan
+    )
+
+
 def test_known_repos_dedupes_across_tables_and_orders_by_newest_activity(tmp_path):
     """Regression #1810: known_repos promises distinct (repo,
     installation_id) pairs, most-recently-active first. Pin both: a pair

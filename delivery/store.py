@@ -46,6 +46,26 @@ RESURRECTION_ORPHAN_MIN_AGE_S = 3600.0
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
+# #1793: known_repos() aggregation query, kept as a module constant so
+# the covering-index regression test explains the REAL production query
+# (not a hand-copied SQL string that could drift from it).
+KNOWN_REPOS_SQL = (
+    "SELECT repo, installation_id FROM ("
+    "  SELECT repo, installation_id, MAX(CASE"
+    "    WHEN typeof(updated_at) IN ('integer', 'real')"
+    "    AND updated_at > -9e999 AND updated_at < 9e999"
+    "    THEN updated_at END) AS seen"
+    "  FROM review_jobs GROUP BY repo, installation_id"
+    "  UNION ALL"
+    "  SELECT repo, installation_id, MAX(CASE"
+    "    WHEN typeof(created_at) IN ('integer', 'real')"
+    "    AND created_at > -9e999 AND created_at < 9e999"
+    "    THEN created_at END) AS seen"
+    "  FROM pascal_commands GROUP BY repo, installation_id"
+    ") GROUP BY repo, installation_id"
+    " ORDER BY MAX(seen) DESC, repo, installation_id"
+)
+
 
 def _to_float(value) -> float:
     """float() that maps OverflowError to ValueError (#608).
@@ -374,6 +394,11 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received
     ON webhook_deliveries(received_at);
 CREATE INDEX IF NOT EXISTS idx_review_jobs_claim
     ON review_jobs(state, lease_until, created_at);
+-- known_repos() aggregates MAX(updated_at) per (repo, installation_id)
+-- every sweep (#1793): a covering index lets that GROUP BY stream
+-- without scanning the whole ledger or building a temp B-tree.
+CREATE INDEX IF NOT EXISTS idx_review_jobs_repo_install_updated
+    ON review_jobs(repo, installation_id, updated_at);
 CREATE TABLE IF NOT EXISTS review_budgets (
     job_id                   TEXT PRIMARY KEY REFERENCES review_jobs(job_id),
     limit_usd                TEXT NOT NULL,
@@ -447,6 +472,9 @@ CREATE TABLE IF NOT EXISTS pascal_commands (
 );
 CREATE INDEX IF NOT EXISTS idx_pascal_commands_pending
     ON pascal_commands(processed_at, created_at);
+-- Companion covering index for known_repos() (#1793).
+CREATE INDEX IF NOT EXISTS idx_pascal_commands_repo_install_created
+    ON pascal_commands(repo, installation_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pascal_commands_source
     ON pascal_commands(repo, source_kind, source_comment_id)
     WHERE source_comment_id IS NOT NULL AND source_kind IS NOT NULL;
@@ -3811,22 +3839,7 @@ class DeliveryStore:
         before a dormant one when the sweep budget is tight.
         """
         with closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT repo, installation_id FROM ("
-                "  SELECT repo, installation_id, MAX(CASE"
-                "    WHEN typeof(updated_at) IN ('integer', 'real')"
-                "    AND updated_at > -9e999 AND updated_at < 9e999"
-                "    THEN updated_at END) AS seen"
-                "  FROM review_jobs GROUP BY repo, installation_id"
-                "  UNION ALL"
-                "  SELECT repo, installation_id, MAX(CASE"
-                "    WHEN typeof(created_at) IN ('integer', 'real')"
-                "    AND created_at > -9e999 AND created_at < 9e999"
-                "    THEN created_at END) AS seen"
-                "  FROM pascal_commands GROUP BY repo, installation_id"
-                ") GROUP BY repo, installation_id"
-                " ORDER BY MAX(seen) DESC, repo, installation_id"
-            ).fetchall()
+            rows = conn.execute(KNOWN_REPOS_SQL).fetchall()
         return [(row[0], row[1]) for row in rows]
 
     def has_other_prompt_version_jobs(
