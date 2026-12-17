@@ -706,6 +706,36 @@ def test_gitlab_webhook_token_auth_and_enqueue(tmp_path):
     assert claim.installation_id == 42
 
 
+@pytest.mark.parametrize(
+    "draft_signal",
+    [
+        {"draft": "true"},
+        {"draft": 1},
+        {"work_in_progress": "true"},
+        {"work_in_progress": 1},
+        {"draft": False, "work_in_progress": "true"},
+    ],
+)
+def test_gitlab_webhook_ignores_truthy_non_boolean_draft(
+    tmp_path, draft_signal
+):
+    """Regression #1630: truthy non-boolean draft signals (stringly-typed
+    'true', 1 on either key) must ignore the MR instead of queuing a
+    billed review; only literal True was ignored before."""
+    store = DeliveryStore(tmp_path / "s.sqlite3")
+    payload = _mr_payload()
+    attrs = payload["object_attributes"]
+    attrs.pop("draft", None)
+    attrs.pop("work_in_progress", None)
+    attrs.update(draft_signal)
+    headers, body = _gitlab_request(payload)
+    assert handle_gitlab_webhook(headers, body, "secret", store) == (
+        202,
+        {"status": "ignored"},
+    )
+    assert store.claim_next(worker_id="w") is None
+
+
 def test_gitlab_webhook_update_same_head_dedups_new_head_enqueues(tmp_path):
     """Metadata-only updates (same head) dedup in the store; pushes queue."""
     store = DeliveryStore(tmp_path / "s.sqlite3")
