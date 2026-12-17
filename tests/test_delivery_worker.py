@@ -1188,6 +1188,80 @@ def test_retention_sweep_disabled_by_default(tmp_path):
     assert calls == []
 
 
+def test_command_drain_store_error_does_not_stop_run_once(tmp_path, monkeypatch):
+    """Regression #1612: _drain_commands runs in the run_once prologue
+    between the two best-effort store guards (heartbeat, retention); a
+    transient store fault there used to propagate and starve the main
+    queue before any job was claimed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+
+    def boom(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "pending_commands", boom)
+    github = FakeGitHub()
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+    # The tick still claimed and ran the queued job.
+    assert result is not None
+
+
+def test_command_drain_claim_error_skips_bad_row(tmp_path, monkeypatch):
+    """Regression #1612: a store error claiming one command row must not
+    stop the drain or the tick; the next row (and the job queue) proceed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _job(store)
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="1",
+        actor="alice",
+        source_comment_id=1,
+        source_kind="issue_comment",
+    )
+    store.record_command(
+        repo="owner/repo",
+        number=17,
+        installation_id=3,
+        command="explain",
+        argument="2",
+        actor="alice",
+        source_comment_id=2,
+        source_kind="issue_comment",
+    )
+    real_claim = store.claim_command
+    calls = {"n": 0}
+
+    def flaky_claim(command_id, token, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_claim(command_id, token, **kw)
+
+    monkeypatch.setattr(store, "claim_command", flaky_claim)
+    handled = []
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, FakeGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    monkeypatch.setattr(worker, "_handle_command", lambda cmd: handled.append(cmd))
+    result = worker.run_once(worker_id="test", now=time.time())
+    assert result is not None
+    assert len(handled) == 1
+
+
 @pytest.mark.parametrize(
     "raw,expected",
     [(None, None), ("", None), ("0", None), ("-3", None), ("30", 30.0), (" 7.5 ", 7.5)],
