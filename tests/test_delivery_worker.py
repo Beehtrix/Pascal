@@ -6901,6 +6901,53 @@ def test_main_help_exits_zero_and_unknown_flag_exits_two(monkeypatch, tmp_path):
     assert bogus_exc.value.code == 2
 
 
+@pytest.mark.parametrize("blank", [None, "", "   "])
+def test_resolve_gitlab_api_url_blank_falls_back_to_default(monkeypatch, blank):
+    """#1595: unset/blank GITLAB_API_URL uses the documented default
+    instead of becoming an empty base that fails every job at transport."""
+    if blank is None:
+        monkeypatch.delenv("GITLAB_API_URL", raising=False)
+    else:
+        monkeypatch.setenv("GITLAB_API_URL", blank)
+    assert worker_module._resolve_gitlab_api_url() == (
+        "https://gitlab.com/api/v4"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad", ["gitlab.com/api/v4", "ftp://gitlab.com/api/v4", "https://", "https://g p"]
+)
+def test_resolve_gitlab_api_url_rejects_schemeless_or_hostless(monkeypatch, bad):
+    """#1595: a non-blank value must be an http(s) URL with a host; a
+    bad value aborts at startup cleanly instead of healthy boot + per-job
+    transport failures."""
+    monkeypatch.setenv("GITLAB_API_URL", bad)
+    with pytest.raises(SystemExit, match="GITLAB_API_URL"):
+        worker_module._resolve_gitlab_api_url()
+
+
+def test_resolve_gitlab_api_url_returns_valid_value_unchanged(monkeypatch):
+    """#1595 review: a valid non-blank value is returned as-is."""
+    monkeypatch.setenv("GITLAB_API_URL", "https://gitlab.example.com/api/v4")
+    assert (
+        worker_module._resolve_gitlab_api_url()
+        == "https://gitlab.example.com/api/v4"
+    )
+
+
+def test_main_bad_gitlab_api_url_exits_cleanly(monkeypatch, tmp_path):
+    """#1595: main() exits via the clean SystemExit path for a bad URL."""
+    _main_env(
+        monkeypatch,
+        tmp_path,
+        PASCAL_PLATFORM="gitlab",
+        GITLAB_TOKEN="glpat-x",
+        GITLAB_API_URL="gitlab.com/api/v4",
+    )
+    with pytest.raises(SystemExit, match="GITLAB_API_URL"):
+        worker_module.main()
+
+
 def test_main_explicit_argv_once_flag_reaches_loop(monkeypatch, tmp_path):
     """#1875: flags passed as argv=[]/['--once'] drive main() without
     patching sys.argv (which is set to a conflicting --once above)."""
