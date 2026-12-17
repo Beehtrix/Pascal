@@ -124,8 +124,10 @@ def _fence_closer(line: str, indent: str) -> tuple[str, int] | None:
     """(char, run length) when `line` is a closing fence line, else None.
 
     A closing fence line is <=3 `indent` characters, then a run of one
-    fence char, then nothing but fence chars, spaces, tabs and one
-    trailing CR.
+    fence char, then nothing but spaces, tabs and one trailing CR
+    (CommonMark: the closing fence uses the same char as the opener and
+    may only be followed by spaces/tabs, so `` ```~ `` is content, not a
+    closer).
     """
     if line.endswith("\r"):
         line = line[:-1]
@@ -141,10 +143,6 @@ def _fence_closer(line: str, indent: str) -> tuple[str, int] | None:
     run = j - i
     if run < 3:
         return None
-    # After the run only more fence chars, then only spaces/tabs. Those
-    # extra chars do not lengthen the run the opener has to match.
-    while j < len(line) and line[j] in "`~":
-        j += 1
     if any(c not in " \t" for c in line[j:]):
         return None
     return char, run
