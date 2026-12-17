@@ -453,10 +453,22 @@ class GitHubApp:
             lines.pop()  # trailing-newline artifact, not a body line
         for raw_line in lines:
             line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-            if line.startswith("diff --git "):
+            if line.startswith(("diff --git ", "diff --cc ", "diff --combined ")):
                 flush()
                 path = fallback = None
                 hunks = []
+                if not line.startswith("diff --git "):
+                    # Combined-diff section (#2095): ONE path token, no
+                    # a/ b/ pair, so read the fallback from the header
+                    # itself (mirrors scripts/review.py parse_unified_diff).
+                    parts = line.split(" ", 2)
+                    rest = parts[2] if len(parts) >= 3 else ""
+                    if rest:
+                        fallback = (
+                            unquote_git_path(rest)
+                            if rest.startswith('"')
+                            else rest.strip('"')
+                        )
             elif line.startswith("+++ ") and not hunks:
                 target = cls._diff_target_path(line[4:], "b/")
                 if target != "/dev/null":
