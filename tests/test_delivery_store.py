@@ -2592,7 +2592,7 @@ def test_legacy_review_jobs_rebuild_repaired_number_above_all_values(tmp_path):
             # Valid row at 1; a REAL 5.0 that MAX(number) over
             # typeof='integer' ignored; a 0 that gets repaired.
             ("valid-job", "owner/repo", 1, "a" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
-            ("real-job", "owner/repo", 5.0, "b" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+            ("real-job", "owner/repo", 5.5, "b" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
             ("zero-job", "owner/repo", 0, "c" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
         ],
     )
@@ -2606,6 +2606,51 @@ def test_legacy_review_jobs_rebuild_repaired_number_above_all_values(tmp_path):
     # Strictly above the REAL 5.0 (old MAX(int)+rowid could be <= 5).
     assert row[0] > 5
     assert store is not None
+
+
+def test_legacy_review_jobs_rebuild_logs_number_only_repair(tmp_path, caplog):
+    """Regression #2126 review: a row repaired ONLY for a bad number
+    satisfied every other constraint and was rewritten before the logging
+    query ran, so it never appeared in the WARNING log. Capture the
+    number-repaired job ids and include them in the log."""
+    import logging
+
+    path = _legacy_jobs_no_check_db(
+        tmp_path / "jobs4.sqlite3",
+        [
+            ("valid-job", "owner/repo", 1, "a" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+            ("zero-number-job", "owner/repo", 0, "b" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+        ],
+    )
+    with caplog.at_level(logging.WARNING, logger="delivery.store"):
+        DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    row = conn.execute(
+        "SELECT number FROM review_jobs WHERE job_id = 'zero-number-job'"
+    ).fetchone()
+    conn.close()
+    assert row is not None and row[0] > 0
+    assert "zero-number-job" in caplog.text
+
+
+def test_legacy_review_jobs_rebuild_keeps_positive_real_number(tmp_path):
+    """Regression #2126 review: a positive REAL number (e.g. 5.5) passes
+    the CHECK after INTEGER affinity and must NOT be treated as corrupt
+    and renumbered; only non-numeric or non-positive numbers are."""
+    path = _legacy_jobs_no_check_db(
+        tmp_path / "jobs5.sqlite3",
+        [
+            ("valid-job", "owner/repo", 1, "a" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+            ("real-job", "owner/repo", 5.5, "b" * 40, 3, "v5", "queued", 1.0, 2.0, 0),
+        ],
+    )
+    DeliveryStore(path)
+    conn = sqlite3.connect(path)
+    num = conn.execute(
+        "SELECT number FROM review_jobs WHERE job_id = 'real-job'"
+    ).fetchone()[0]
+    conn.close()
+    assert num == 5.5
 
 
 def test_read_only_store_rejects_every_write(tmp_path):

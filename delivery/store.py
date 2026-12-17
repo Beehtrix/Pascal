@@ -1308,9 +1308,16 @@ class DeliveryStore:
                                 "OR installation_id <= 0"
                             )
                         if "number" in columns:
+                            # Validity matches the max query below: a
+                            # positive REAL satisfies CHECK (number > 0)
+                            # after INTEGER affinity stores it (e.g.
+                            # 5.0 -> 5), so it must not be renumbered
+                            # (#2126 review).
                             repair_predicates.append(
-                                "typeof(number) != 'integer' OR number <= 0"
+                                "typeof(number) NOT IN ('integer', 'real') "
+                                "OR number <= 0"
                             )
+                        number_repaired_jobs = []
                         if "number" in columns:
                             # #2126 review: repaired numbers must be
                             # guaranteed above EVERY existing positive
@@ -1334,15 +1341,24 @@ class DeliveryStore:
                                 if max_row is not None and max_row[0] is not None
                                 else 0
                             )
-                            bad_number_rowids = [
-                                r[0]
+                            bad_number_rows = [
+                                (r[0], r[1])
                                 for r in conn.execute(
-                                    "SELECT rowid FROM review_jobs "
-                                    "WHERE typeof(number) != 'integer' "
+                                    "SELECT rowid, job_id FROM review_jobs "
+                                    "WHERE typeof(number) NOT IN ('integer', 'real') "
                                     "OR number <= 0 ORDER BY rowid"
                                 )
                             ]
-                            for offset, rowid in enumerate(bad_number_rowids, start=1):
+                            # Capture the number-only repairs here: the
+                            # UPDATE below makes the repair predicate
+                            # false, so the logging query after it would
+                            # never see these rows (#2126 review).
+                            number_repaired_jobs = [
+                                job_id for _, job_id in bad_number_rows
+                            ]
+                            for offset, (rowid, _job_id) in enumerate(
+                                bad_number_rows, start=1
+                            ):
                                 conn.execute(
                                     "UPDATE review_jobs SET number = ? "
                                     "WHERE rowid = ?",
@@ -1356,6 +1372,9 @@ class DeliveryStore:
                                     + " OR ".join(repair_predicates)
                                 )
                             ]
+                            for job_id in number_repaired_jobs:
+                                if job_id not in repaired_jobs:
+                                    repaired_jobs.append(job_id)
                             if repaired_jobs:
                                 logger.warning(
                                     "repaired %d legacy review_jobs row(s) "
