@@ -1574,11 +1574,8 @@ def build_messages_v15(
     Follow-up rounds (#634) pass the incremental diff since the last
     reviewed head as update_diff; the system prompt then scopes the
     summary to those latest changes instead of the whole PR."""
-    system = SYSTEM_V15
-    if update_diff:
-        system += _FOLLOWUP_SUMMARY_INSTRUCTION
     return _build_messages_with_system(
-        system,
+        SYSTEM_V15,
         title,
         body,
         files,
@@ -1587,6 +1584,7 @@ def build_messages_v15(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_SUMMARY_INSTRUCTION,
     )
 
 
@@ -1607,11 +1605,8 @@ def build_messages_v16(
     payload shaping; the system instructs extract-never-invent proof
     and the follow-up intent scope (#634) still applies when an
     update_diff is supplied."""
-    system = SYSTEM_V16
-    if update_diff:
-        system += _FOLLOWUP_INTENT_INSTRUCTION
     return _build_messages_with_system(
-        system,
+        SYSTEM_V16,
         title,
         body,
         files,
@@ -1620,6 +1615,7 @@ def build_messages_v16(
         memory=memory,
         contracts=contracts,
         update_diff=update_diff,
+        followup_instruction=_FOLLOWUP_INTENT_INSTRUCTION,
     )
 
 
@@ -1901,6 +1897,7 @@ def _build_messages_with_system(
     memory: list | None = None,
     contracts: list | None = None,
     update_diff: list | None = None,
+    followup_instruction: str = "",
 ) -> list[dict]:
     """Shared message construction for v9/v10/v11/v12-style prompts.
 
@@ -1913,7 +1910,11 @@ def _build_messages_with_system(
     payload_files = build_payload_files(files)
     payload = {"title": title or "", "description": body or "", "files": payload_files}
     if update_diff:
-        payload["update_diff"] = build_payload_files(update_diff)
+        filtered_update_diff = build_payload_files(update_diff)
+        if filtered_update_diff:
+            payload["update_diff"] = filtered_update_diff
+            if followup_instruction:
+                system += followup_instruction
     review_rules = _rules_payload(rules)
     if review_rules:
         payload["review_rules"] = review_rules
