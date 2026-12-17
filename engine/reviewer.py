@@ -48,7 +48,9 @@ def _estimate_tokens(text: str) -> int:
     tokens by chars but cost ~8000 real tokens (3-byte UTF-8). The
     byte-based figure is a floor — ASCII text is unchanged
     (1 byte/char), so ordinary batches group exactly as before."""
-    return len(text.encode("utf-8", "surrogatepass")) // 4  # lone surrogates (#1799): estimate, never raise
+    return (
+        len(text.encode("utf-8", "surrogatepass")) // 4
+    )  # lone surrogates (#1799): estimate, never raise
 
 
 # Fixed per-call prompt overhead reserved against max_tokens_per_call
@@ -74,7 +76,9 @@ def _group_files_for_review(
       reserve (never negative: a giant single file still batches
       alone rather than vanishing).
     """
-    files_with_patch = [f for f in files or [] if isinstance(f, dict) and f.get("patch")]  # None tolerated (#163)
+    files_with_patch = [
+        f for f in files or [] if isinstance(f, dict) and f.get("patch")
+    ]  # None tolerated (#163)
     if not files_with_patch:
         return []
 
@@ -264,6 +268,7 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
             source_blobs.append(patch)
         if isinstance(context, str) and context:
             source_blobs.append(context)
+
     def _lf_only(value: str) -> str:
         # #1631: the v7 builder joins source/patch lines with LF (dropping
         # the CR of CRLF files), so a multi-line quote copied from the
@@ -424,11 +429,7 @@ def _integral_string_index(raw: str) -> int | None:
             as_float = float(stripped)
         except ValueError:
             as_float = None
-        if (
-            as_float is not None
-            and math.isfinite(as_float)
-            and as_float.is_integer()
-        ):
+        if as_float is not None and math.isfinite(as_float) and as_float.is_integer():
             return int(as_float)
     return None
 
@@ -840,7 +841,18 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
         # Degenerate config (bypassing Settings validation): fail
         # clearly here rather than misfiring the quorum raise below.
         raise RuntimeError("experts mode needs at least 2 specialist passes")
-    batch_budget = budget.for_batch(len(categories)) if budget is not None else None
+    # Mirror #1825 (review_pr_per_file): when verification is on it runs
+    # as one more RPC after the specialist passes, so split the review
+    # budget into categories+1 equal shares for BOTH the specialists and
+    # the verify pass (#1917). Splitting only the specialists while
+    # verify took the root budget let per-RPC caps sum to 2x the review
+    # budget, so verify's reservation sized from the live prompt could
+    # exceed the remaining budget and block the head with BudgetExceeded.
+    shares = (
+        len(categories) + 1 if getattr(settings, "verify", False) else len(categories)
+    )
+    batch_budget = budget.for_batch(shares) if budget is not None else None
+    verify_budget = batch_budget
 
     union: list[Comment] = []
     failures: list[Exception] = []
@@ -896,12 +908,14 @@ def review_pr_experts(pr: dict, settings: Settings, *, budget=None) -> list[Comm
         ),
         key=lambda c: c.sort_key(),
     )
-    return _maybe_verify(comments, pr, settings, budget)
+    return _maybe_verify(comments, pr, settings, verify_budget)
 
 
 def review_pr_per_file(pr: dict, settings: Settings, *, budget=None) -> list[Comment]:
     """Review PR by processing files in focused batches, then union + dedupe."""
-    all_files = [f for f in pr.get("files") or [] if isinstance(f, dict) and f.get("patch")]
+    all_files = [
+        f for f in pr.get("files") or [] if isinstance(f, dict) and f.get("patch")
+    ]
     if not all_files:
         return []
 
