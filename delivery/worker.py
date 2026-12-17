@@ -2486,7 +2486,21 @@ class DeliveryWorker:
         # Follow-up rounds (#634): when a prior review was posted for
         # a different head, scope the summary to the incremental diff
         # since that head. Findings still anchor to the full PR diff.
-        previous_head_sha, update_files = self._update_scope(claim)
+        # #1610: fetch the previous-review snapshot ONCE and pass it to
+        # both the follow-up scope and the addressed-findings helpers —
+        # re-querying after the model call could pick a different prior
+        # row posted mid-review, pairing A's update_diff with
+        # addressed-vs-B.
+        try:
+            prior_snapshot = self.store.previous_review_result(
+                claim.repo, claim.number, exclude_head_sha=claim.head_sha
+            )
+        except Exception:  # noqa: BLE001 — follow-up scope is best-effort
+            logger.debug(
+                "follow-up scope lookup skipped for %s#%s", claim.repo, claim.number
+            )
+            prior_snapshot = None
+        previous_head_sha, update_files = self._update_scope(claim, prior_snapshot)
         if update_files:
             pr["update_diff"] = update_files
             pr["previous_head_sha"] = previous_head_sha
@@ -2502,7 +2516,7 @@ class DeliveryWorker:
         _proof = pr.get("proof")
         proof = _proof.strip()[:_PROOF_MAX_CHARS] if isinstance(_proof, str) else ""
         inline, rejected = build_inline_comments(findings, files)
-        addressed = self._addressed_findings(claim, inline)
+        addressed = self._addressed_findings(claim, inline, prior_snapshot)
         attestation = self._attestation(claim)
         # Clean PRs use a head-stable LGTM tag as the store marker; it doubles
         # as the atomic idempotency key (queue dedups by head) so a clean PR
@@ -2773,7 +2787,9 @@ class DeliveryWorker:
             f["context"] = kept
             budget -= len(kept)
 
-    def _update_scope(self, claim: JobClaim) -> tuple[str, list[dict]]:
+    def _update_scope(
+        self, claim: JobClaim, prior: dict | None = None
+    ) -> tuple[str, list[dict]]:
         """Follow-up scope (#634): (previous_head_sha, update_files).
 
         Best-effort like the addressed annotation: any failure (no
@@ -2781,16 +2797,7 @@ class DeliveryWorker:
         malformed rows) degrades to ("", []) so the review falls back
         to the full-PR summary instead of failing.
         """
-        try:
-            prior = self.store.previous_review_result(
-                claim.repo, claim.number, exclude_head_sha=claim.head_sha
-            )
-        except Exception:  # noqa: BLE001 — follow-up scope is best-effort
-            logger.debug(
-                "follow-up scope lookup skipped for %s#%s", claim.repo, claim.number
-            )
-            return "", []
-        if not prior:
+        if prior is None:
             return "", []
         prev_sha = prior.get("head_sha")
         compare = getattr(self.github, "compare_pull_files", None)
@@ -2829,19 +2836,16 @@ class DeliveryWorker:
             return "", []
         return prev_sha, clean
 
-    def _addressed_findings(self, claim: JobClaim, inline: list[dict]) -> list[dict]:
+    def _addressed_findings(
+        self, claim: JobClaim, inline: list[dict], prior: dict | None = None
+    ) -> list[dict]:
         """Prior-head findings no longer present in this review (#21).
 
         Best-effort annotation: any store failure degrades to no
         addressed section rather than blocking the review itself.
+        #1610: `prior` is the snapshot fetched once in _review so the
+        scope and addressed sections share one prior review.
         """
-        try:
-            prior = self.store.previous_review_result(
-                claim.repo, claim.number, exclude_head_sha=claim.head_sha
-            )
-        except Exception:  # noqa: BLE001 — addressed annotation is best-effort
-            logger.debug("addressed lookup skipped for %s#%s", claim.repo, claim.number)
-            return []
         if not prior:
             return []
         prior_comments = prior["result"].get("comments")
