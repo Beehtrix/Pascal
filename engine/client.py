@@ -337,6 +337,13 @@ def _call_route(
                 logger.warning("batch reconcile failed (%s) — continuing", e)
 
         last_transient: SpendAttemptUnsettled | None = None
+        # #2098: a route that proved NOT SENT (429/404 refusal, nothing
+        # billed) is the chain's transient failure. A later route's
+        # deterministic refusal (an unpriceable fallback) must never
+        # mask it: raising UnpriceableRoute out of the chain makes the
+        # worker block the job permanently for a rate limit that clears,
+        # instead of retrying it.
+        not_sent_failure: SpendAttemptUnsettled | None = None
         # Start at the caller's route: chat() iterates routes itself and
         # calls us once per route, so re-walking earlier routes would
         # re-attempt (and re-reserve against) targets already failed.
@@ -357,6 +364,8 @@ def _call_route(
                         route.provider,
                     )
                     continue
+                if not_sent_failure is not None:
+                    raise not_sent_failure
                 raise
             attempts = _route_attempts(route, settings)
             for retry in range(attempts):
@@ -401,6 +410,7 @@ def _call_route(
                                 exc.status_code,
                                 exc.not_sent_proof,
                             )
+                            not_sent_failure = exc
                             break  # break retry loop, continue to next route
                         raise
                     last_transient = exc
@@ -420,6 +430,8 @@ def _call_route(
                     if last_transient
                     else RuntimeError("all routes exhausted retries")
                 )
+        if not_sent_failure is not None:
+            raise not_sent_failure
         raise last_transient if last_transient else RuntimeError("no routes configured")
 
     client = None
@@ -1623,6 +1635,12 @@ def chat(
         except Exception as e:  # noqa: BLE001 — ledger housekeeping never blocks
             logger.warning("batch reconcile failed (%s) — continuing", e)
     last_err: Exception | None = None
+    # #2098: the chain's transient failure (a route that proved NOT
+    # SENT — nothing billed) outranks a later route's deterministic
+    # refusal. Raises UnpriceableRoute only when no route in the chain
+    # was merely rate-limited, so the worker retries a clearing 429
+    # instead of blocking the job forever.
+    not_sent_err: SpendAttemptUnsettled | None = None
     for route_index, route in enumerate(routes):
         resolved_pin: str | None = None
         if budget is None:
@@ -1723,6 +1741,7 @@ def chat(
                     exc.not_sent_proof,
                 )
                 last_err = exc
+                not_sent_err = exc
                 continue
             raise
         except Exception as e:  # noqa: BLE001 — try the next route in the chain
@@ -1761,4 +1780,6 @@ def chat(
             except cache.UnkeyableMessages:
                 pass
         return content
+    if not_sent_err is not None:
+        raise not_sent_err
     raise last_err if last_err else RuntimeError("no routes configured")
