@@ -22,6 +22,11 @@ ALLOWED_INSTALLATIONS_ENV = "PASCAL_ALLOWED_INSTALLATIONS"
 MAX_BODY_BYTES = 1_048_576
 SUPPORTED_ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 COMMENT_EVENTS = {"issue_comment", "pull_request_review_comment"}
+# Only repo-trusted commenters may drive a @pascal command (#1919):
+# a command resurrects dead-lettered jobs with a fresh spend budget, so
+# an untrusted commenter on a public repo must not be able to trigger
+# billed reviews. Default-deny: missing/unknown associations are ignored.
+TRUSTED_COMMAND_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 # Valid GitHub App slug shape (lowercase alnum + hyphens, <=64 chars).
 # The deployed bot login is ``<app_slug>[bot]``, so users naturally
 # nudge it by that name ("@pascal-review review") — a silent no-op
@@ -320,6 +325,17 @@ def _handle_comment_event(
     # user, missing or unknown type, lowercase "bot") is treated as
     # untrusted noise rather than a command with actor=None.
     if not isinstance(user, dict) or user.get("type") != "User":
+        return _response(202, "ignored")
+    # #1919: require the commenter to be associated with the repo
+    # (owner/member/collaborator). The payload's author_association is
+    # present on both issue_comment and pull_request_review_comment
+    # events; anything else (NONE, FIRST_TIME_CONTRIBUTOR, missing,
+    # non-string) cannot queue a command.
+    association = comment.get("author_association")
+    if (
+        not isinstance(association, str)
+        or association.upper() not in TRUSTED_COMMAND_ASSOCIATIONS
+    ):
         return _response(202, "ignored")
     text = comment.get("body")
     if not isinstance(text, str):
