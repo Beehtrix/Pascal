@@ -164,10 +164,14 @@ _RETENTION_INTERVAL_S = 3600.0
 # degrades to webhook-only behavior instead of a hot loop.
 _RECONCILE_INTERVAL_S = 300.0
 _RECONCILE_FAILURE_RETRY_S = 60.0
-# Per-sweep bounds: repos rescanned and PRs enqueued per pass, so a
-# huge install cannot monopolize a tick (the next pass continues).
+# Per-sweep bounds: repos rescanned, open heads examined, and PRs
+# enqueued per pass, so a huge install cannot monopolize a tick (the
+# next pass continues). Examined counts already-delivered heads too: a
+# busy repo returning thousands of open PRs must not turn a pass into
+# thousands of store checks (#1813).
 _RECONCILE_MAX_REPOS = 20
 _RECONCILE_MAX_ENQUEUES = 100
+_RECONCILE_MAX_EXAMINED = 200
 # Ceiling for per-pair exponential backoff on a dead (repo, installation)
 # pair (#1791), so a stale row does not trigger a list call every pass.
 _RECONCILE_PAIR_MAX_BACKOFF_S = 3600.0
@@ -1001,6 +1005,7 @@ class DeliveryWorker:
                 )
             known = kept
         enqueued = 0
+        examined = 0
         failed = False
         # Rotating window (Pascal, PR #1774): the scan bound is
         # per-pass, not a permanent cut-off — advance a cursor over
@@ -1056,9 +1061,13 @@ class DeliveryWorker:
                 self._reconcile_cursor = (offset + 1) % total
         failed_repos: list[tuple[str, int]] = []
         for repo, installation_id in window:
-            # Enqueue budget spent: stop listing further repos too, not
-            # just enqueueing from them (each list_open is paginated).
-            if enqueued >= _RECONCILE_MAX_ENQUEUES:
+            # Enqueue or examined budget spent: stop listing further
+            # repos too, not just enqueueing from them (each list_open
+            # is paginated).
+            if (
+                enqueued >= _RECONCILE_MAX_ENQUEUES
+                or examined >= _RECONCILE_MAX_EXAMINED
+            ):
                 break
             pair = (repo, installation_id)
             # #1791: a permanently dead (repo, installation_id) pair (e.g.
@@ -1095,10 +1104,68 @@ class DeliveryWorker:
                 continue
             self._reconcile_pair_failures.pop(pair, None)
             self._reconcile_pair_next_try.pop(pair, None)
+            candidates = []
             for pull in pulls:
+                if examined >= _RECONCILE_MAX_EXAMINED:
+                    break
+                examined += 1
+                candidate = self._reconcile_candidate(repo, pull)
+                if candidate is not None:
+                    candidates.append(candidate)
+            if not candidates:
+                continue
+            # #1813: one read-only batch lookup per repo keeps the sweep
+            # from taking a SQLite write transaction for every open head
+            # that is already delivered (the common steady state).
+            try:
+                noops = self.store.reconcile_noop_delivery_ids(
+                    [
+                        (
+                            delivery_id,
+                            hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+                        )
+                        for _, _, delivery_id in candidates
+                    ],
+                    now=now,
+                )
+            except Exception as exc:  # noqa: BLE001 — pre-check is an optimization
+                logger.warning(
+                    "reconciliation dedupe pre-check failed for %s (%s);"
+                    " falling back to enqueue_review",
+                    repo,
+                    exc,
+                )
+                noops = set()
+            for number, head_sha, delivery_id in candidates:
                 if enqueued >= _RECONCILE_MAX_ENQUEUES:
                     break
-                if self._enqueue_reconciled(repo, installation_id, pull):
+                if delivery_id in noops:
+                    continue
+                # #1785: a head already reviewed under an earlier prompt
+                # version is a prior review, not a missed webhook — a
+                # routine PROMPT_VERSION bump must not make the sweep
+                # re-review every open head. Heads with a job at the
+                # current version still flow through (dedupe + #2031
+                # resurrection). Checked after the batch no-op skip so
+                # already-delivered heads cost one read query per repo,
+                # not one per head (#1813).
+                try:
+                    if self.store.has_other_prompt_version_jobs(
+                        repo, number, head_sha, PROMPT_VERSION
+                    ):
+                        continue
+                except Exception as exc:  # noqa: BLE001 — one head must not block the sweep
+                    logger.warning(
+                        "reconciliation prompt-version check failed for %s#%s (%s);"
+                        " skipping",
+                        repo,
+                        number,
+                        exc,
+                    )
+                    continue
+                if self._enqueue_reconciled(
+                    repo, installation_id, number, head_sha, delivery_id
+                ):
                     enqueued += 1
         # Cadence on every pass, failure or not (Pascal, PR #1774):
         # a clean pass waits the full interval; a pass with a
@@ -1130,8 +1197,10 @@ class DeliveryWorker:
         """Retry-after mark for a failed pass: bounded delay, not a hot loop."""
         return now - (_RECONCILE_INTERVAL_S - _RECONCILE_FAILURE_RETRY_S)
 
-    def _enqueue_reconciled(self, repo: str, installation_id: int, pull) -> bool:
-        """Enqueue one listed open head; True iff a job was created/reused.
+    def _reconcile_candidate(
+        self, repo: str, pull
+    ) -> tuple[int, str, str] | None:
+        """Validate one listed open head and derive its reconcile delivery id.
 
         The platform record is re-validated with the same shape guards
         the command path uses (#874): a non-dict entry, a bool/float
@@ -1141,7 +1210,7 @@ class DeliveryWorker:
         a rescan dedupes at the delivery row too.
         """
         if not isinstance(pull, dict):
-            return False
+            return None
         number = pull.get("number")
         head = pull.get("head")
         if (
@@ -1154,25 +1223,7 @@ class DeliveryWorker:
             or not isinstance(head.get("sha"), str)
             or not _SHA_RE.fullmatch(head["sha"])
         ):
-            return False
-        # #1785: a head already reviewed under an earlier prompt
-        # version is a prior review, not a missed webhook — a routine
-        # PROMPT_VERSION bump must not make the sweep re-review every
-        # open head. Heads with a job at the current version still
-        # flow through (dedupe + #2031 resurrection).
-        try:
-            if self.store.has_other_prompt_version_jobs(
-                repo, number, head["sha"], PROMPT_VERSION
-            ):
-                return False
-        except Exception as exc:  # noqa: BLE001 — sweep must not block the drain
-            logger.warning(
-                "reconciliation prompt-version check failed for %s#%s (%s); skipping",
-                repo,
-                number,
-                exc,
-            )
-            return False
+            return None
         # Keep the legacy identity whenever it fits the store's 128-char
         # delivery-id cap so pre-deploy reconcile rows still dedupe at the
         # delivery row (#1786 review); only long repo names that could
@@ -1186,13 +1237,24 @@ class DeliveryWorker:
             delivery_id = (
                 f"reconcile:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
             )
+        return number, head["sha"], delivery_id
+
+    def _enqueue_reconciled(
+        self,
+        repo: str,
+        installation_id: int,
+        number: int,
+        head_sha: str,
+        delivery_id: str,
+    ) -> bool:
+        """Enqueue one validated reconcile head; True iff created/resurrected."""
         try:
             result = self.store.enqueue_review(
                 delivery_id=delivery_id,
                 payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
                 repo=repo,
                 number=number,
-                head_sha=head["sha"],
+                head_sha=head_sha,
                 installation_id=installation_id,
                 prompt_version=PROMPT_VERSION,
                 pass_mode="single",
