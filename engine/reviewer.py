@@ -533,6 +533,15 @@ def to_comment(d: dict) -> Comment | None:
                 return fallback
         return fallback
 
+    title = _text("title").strip()
+    body = _text("body").strip()
+    # #1605: a finding with BOTH title and body blank posts a
+    # contentless comment (just the `**[severity/category] **` header),
+    # burning a capped comment slot while telling the author nothing.
+    # Drop it here; either one present still posts (preserving the
+    # #866 blank-title-with-body behavior).
+    if not title and not body:
+        return None
     return Comment(
         path=path,
         line=max(line, 0),
@@ -544,8 +553,8 @@ def to_comment(d: dict) -> Comment | None:
         # Missing/blank title stays "" (#866): the old "untitled"
         # fallback fabricated a shared title that dedupe and
         # expert-agreement treated as genuine agreement.
-        title=_text("title").strip(),
-        body=_text("body").strip(),
+        title=title,
+        body=body,
         confidence=min(max(confidence, 0.0), 1.0),
         reasoning=_text("reasoning").strip(),
         suggestion=suggestion,

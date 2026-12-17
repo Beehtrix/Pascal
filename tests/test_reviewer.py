@@ -79,7 +79,9 @@ def test_to_comment_accepts_integral_float_string_lines(line, expected):
     """Regression #1604: integral float-string line numbers ("2.0",
     "1e1") were rejected by int(), dropping a sole real finding to a
     false-clean, while the verify parser accepted them (#998)."""
-    c = reviewer.to_comment({"path": "a.py", "line": line, "confidence": 0.9})
+    c = reviewer.to_comment(
+        {"path": "a.py", "line": line, "confidence": 0.9, "title": "t", "body": "b"}
+    )
     assert c is not None and c.line == expected
 
 
@@ -561,11 +563,11 @@ def test_review_pr_v15_threads_summary_and_findings(monkeypatch):
 
 def test_to_comment_keeps_suggestion_and_drops_injection():
     c = reviewer.to_comment(
-        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "return None"}
+        {"path": "a.py", "line": 10, "confidence": 0.9, "title": "t", "body": "b", "suggestion": "return None"}
     )
     assert c is not None and c.suggestion == "return None"
     fenced = reviewer.to_comment(
-        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "```\nrm -rf /"}
+        {"path": "a.py", "line": 10, "confidence": 0.9, "title": "t", "body": "b", "suggestion": "```\nrm -rf /"}
     )
     assert fenced is not None and fenced.suggestion == ""
     # Regression #1633: the v15/v16 builders ask for a bare replacement
@@ -573,7 +575,7 @@ def test_to_comment_keeps_suggestion_and_drops_injection():
     # for a long line must not be silently dropped at the trust boundary.
     long_suggestion = "long = '" + "y" * 600 + "'"
     long = reviewer.to_comment(
-        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": long_suggestion}
+        {"path": "a.py", "line": 10, "confidence": 0.9, "title": "t", "body": "b", "suggestion": long_suggestion}
     )
     assert long is not None and long.suggestion == long_suggestion
 
@@ -584,14 +586,22 @@ def test_to_comment_huge_int_text_fields_do_not_raise(field):
     reasoning raises the CPython digit-limit ValueError out of
     to_comment, killing the whole review. Present-but-non-str text
     degrades (category -> correctness) without calling str()."""
-    c = reviewer.to_comment(
-        {"path": "a.py", "line": 1, "confidence": 0.9, field: 10**5000}
-    )
+    # Give the finding content in the complementary field so the
+    # blank-title+blank-body skip (#1605) does not drop it; the
+    # degraded field is what is under test.
+    base = {"path": "a.py", "line": 1, "confidence": 0.9}
+    if field == "title":
+        base["body"] = "b"
+    elif field == "body":
+        base["title"] = "t"
+    else:
+        base["title"] = "t"
+    c = reviewer.to_comment({**base, field: 10**5000})
     assert c is not None
     assert getattr(c, field) == ("correctness" if field == "category" else "")
     # Small numeric values keep the old coercion (control).
     c2 = reviewer.to_comment(
-        {"path": "a.py", "line": 1, "confidence": 0.9, "title": 42}
+        {"path": "a.py", "line": 1, "confidence": 0.9, "title": 42, "body": "b"}
     )
     assert c2 is not None and c2.title == "42"
 
@@ -1144,6 +1154,49 @@ def test_to_comment_missing_title_is_empty_not_fabricated_untitled():
     assert to_comment({**base, "title": "real bug"}).title == "real bug"
 
 
+def test_to_comment_skips_finding_with_blank_title_and_blank_body():
+    """Regression #1605: a finding with BOTH title and body blank
+    (or absent) would post a contentless `**[major/correctness] **`
+    comment, consuming a capped slot and conveying nothing. to_comment
+    returns None for it; either field present still posts (#866
+    blank-title-with-body stays supported)."""
+    from engine.gate import passes_gate
+    from engine.reviewer import to_comment
+
+    base = {
+        "path": "src/a.py",
+        "line": 2,
+        "severity": "major",
+        "category": "correctness",
+        "confidence": 0.95,
+    }
+    assert to_comment(dict(base)) is None
+    assert to_comment({**base, "title": "   ", "body": "  "}) is None
+    assert to_comment({**base, "title": None, "body": ""}) is None
+    # Either field present still posts a usable comment.
+    body_only = to_comment({**base, "body": "explain"})
+    assert body_only is not None and body_only.title == ""
+    assert passes_gate(body_only, min_confidence=0.7, allow_nits=False)
+    title_only = to_comment({**base, "title": "Title"})
+    assert title_only is not None and title_only.body == ""
+
+
+def test_review_pr_blank_finding_is_not_a_false_clean_blocker():
+    """Regression #1605: a contentless blocker-level finding must not
+    count as a posted finding; review_pr's sole blank finding yields no
+    comments (previously a header-only comment)."""
+    from engine.reviewer import to_comment
+
+    raw = {
+        "path": "src/a.py",
+        "line": 2,
+        "severity": "major",
+        "category": "correctness",
+        "confidence": 0.95,
+    }
+    assert to_comment(raw) is None
+
+
 def test_review_parsers_tolerate_deep_and_huge_int_model_output():
     """Regression #1240: json.loads on model output raised raw
     RecursionError (deep nesting) / ValueError (>4300-digit int)
@@ -1481,9 +1534,10 @@ def test_to_comment_normalizes_severity_and_category_case_and_padding():
             "confidence": 0.9,
             "severity": "CRITICAL",
             "category": "correctness",
+            "body": "b",
         }
     )
-    assert c2.severity == "minor"
+    assert c2 is not None and c2.severity == "minor"
 
 
 def test_to_comment_suggestion_keeps_leading_indentation():
@@ -1495,13 +1549,15 @@ def test_to_comment_suggestion_keeps_leading_indentation():
             "path": "a.py",
             "line": 10,
             "confidence": 0.9,
+            "title": "t",
+            "body": "b",
             "suggestion": "\n    return x\n",
         }
     )
     assert c.suggestion == "    return x"
     # Control: ordinary single-line suggestion unchanged.
     c2 = reviewer.to_comment(
-        {"path": "a.py", "line": 10, "confidence": 0.9, "suggestion": "return x"}
+        {"path": "a.py", "line": 10, "confidence": 0.9, "title": "t", "body": "b", "suggestion": "return x"}
     )
     assert c2.suggestion == "return x"
 
