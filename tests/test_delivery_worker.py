@@ -6683,6 +6683,46 @@ def test_pending_follow_up_survives_a_tick_that_claims_a_job(tmp_path):
     assert worker._follow_up == (follow, "leash")
 
 
+def test_reconcile_cursor_always_advances_for_any_carried_layout(tmp_path):
+    """#2114 (Pascal review): the cursor formula (offset + last + 1) %
+    total can only fail to advance if last == total - 1, which requires
+    consuming every non-carried entry in the rotated ordering. A rotated
+    pass has total > 20 while the window holds at most 20 entries and
+    carried pairs consume at least one slot whenever they displace the
+    tail, so that can never happen; assert it across carried layouts."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    for i in range(21):
+        store.enqueue_review(
+            delivery_id=f"seed-{i}",
+            payload_sha256="a" * 64,
+            repo=f"owner/repo-{i:02d}",
+            number=1,
+            head_sha="a" * 40,
+            installation_id=3,
+            prompt_version="v15",
+            pass_mode="single",
+        )
+    known = store.known_repos()
+    for failing_index in range(len(known)):
+        failing = known[failing_index][0]
+        github = _ListFakeGitHub({failing: RuntimeError("revoked")})
+        worker = DeliveryWorker(
+            store,
+            cast(GitHubApp, github),
+            _settings(),
+            budget_usd="0.01",
+            max_completion_tokens=100,
+        )
+        worker._reconcile_pair_next_try = {
+            (failing, known[failing_index][1]): 0.0
+        }
+        start = worker._reconcile_cursor
+        worker._maybe_reconcile(time.time() + failing_index * 301.0)
+        # The cursor moved and the tail repos stay reachable.
+        assert worker._reconcile_cursor != start
+        assert len(github.list_calls) <= worker_module._RECONCILE_MAX_REPOS
+
+
 def test_reconcile_survives_has_other_prompt_version_jobs_failure(
     tmp_path, monkeypatch
 ):

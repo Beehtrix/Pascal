@@ -1014,10 +1014,17 @@ class DeliveryWorker:
             # actually consumed in this window. Carried (failed) pairs
             # occupy window slots but must not consume rotating
             # positions, or the displaced tail is skipped forever.
+            # Every rotated pass has total > 20 while the window holds
+            # at most 20 entries, so at least one non-carried entry is
+            # left for the next window and last < total - 1; the cursor
+            # therefore always moves forward and never wraps to offset.
             if ordered_new:
                 positions = {pair: i for i, pair in enumerate(ordered)}
                 last = max(positions[pair] for pair in ordered_new)
-                self._reconcile_cursor = (offset + last + 1) % total
+                next_cursor = (offset + last + 1) % total
+                self._reconcile_cursor = (
+                    next_cursor if next_cursor != offset else (offset + 1) % total
+                )
             else:
                 # Every slot was carried; still rotate so other repos
                 # are not starved by permanently failing pairs.
