@@ -757,6 +757,229 @@ def test_clean_pr_posts_approve_lgtm_without_comments(tmp_path, monkeypatch):
     assert store.get_review_result(job.job_id)["state"] == "posted"
 
 
+def _retrigger_job(store, *, prompt_version=PROMPT_VERSION):
+    """#1794: the pre-review LGTM scan only runs for forms that can
+    re-observe an already-approved head — reconcile/command/takeover."""
+    return store.enqueue_review(
+        delivery_id="reconcile:owner/repo#17:" + "a" * 40 + ":" + PROMPT_VERSION,
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="a" * 40,
+        installation_id=3,
+        prompt_version=prompt_version,
+    )
+
+
+def test_pre_review_lgtm_marker_skips_model_call(tmp_path, monkeypatch):
+    """Regression #1794: a head that already carries the head-stable
+    LGTM marker on GitHub (e.g. after a ledger reset) must be recorded
+    posted without paying for a full model review first."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _retrigger_job(store)
+    github = FakeGitHub()
+    tag = "<!-- pascal:lgtm:owner/repo#17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->"
+    github.reviews.append(
+        {
+            "id": 99,
+            "body": f"Pascal approves this change 🐶\n\n{tag}",
+            "state": "APPROVED",
+        }
+    )
+    model_calls = []
+
+    def billed_review(pr, settings, *, budget):
+        model_calls.append(1)
+        return []
+
+    monkeypatch.setattr("delivery.worker.review_pr", billed_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert result["status"] == "posted"
+    assert result["review_id"] == 99
+    assert model_calls == []
+    assert github.create_count == 0
+    assert store.get_review_result(job.job_id)["state"] == "posted"
+
+
+def test_pre_review_lgtm_marker_ambiguous_falls_through_to_review(
+    tmp_path, monkeypatch
+):
+    """Control for #1794: two matching LGTM markers for the same head are
+    ambiguous; the pre-check must fall through to the normal path rather
+    than picking one."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    _retrigger_job(store)
+    github = FakeGitHub()
+    tag = "<!-- pascal:lgtm:owner/repo#17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->"
+    for rid in (98, 99):
+        github.reviews.append(
+            {"id": rid, "body": f"Pascal approves this change 🐶\n\n{tag}"}
+        )
+    model_calls = []
+
+    def billed_review(pr, settings, *, budget):
+        model_calls.append(1)
+        return []
+
+    monkeypatch.setattr("delivery.worker.review_pr", billed_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert model_calls == [1]
+
+
+def test_pre_review_lgtm_marker_conflict_leaves_no_stale_result(
+    tmp_path, monkeypatch
+):
+    """#1794 review: when another job already owns the LGTM marker, the
+    pre-check must not leave a stray 'ready' result row behind; the save +
+    mark_posted step is atomic and the normal path owns the dedupe."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _retrigger_job(store)
+    tag = "<!-- pascal:lgtm:owner/repo#17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->"
+
+    # Seed a different job (a distinct head, so it is its own row) that
+    # already owns the same head-stable marker.
+    other = store.enqueue_review(
+        delivery_id="delivery-other",
+        payload_sha256="b" * 64,
+        repo="owner/repo",
+        number=17,
+        head_sha="c" * 40,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    store.save_review_result(other.job_id, tag, {"summary": ""}, state="ready")
+
+    github = FakeGitHub()
+    github.reviews.append(
+        {"id": 99, "body": f"Pascal approves this change 🐶\n\n{tag}"}
+    )
+    model_calls = []
+
+    def billed_review(pr, settings, *, budget):
+        model_calls.append(1)
+        return []
+
+    monkeypatch.setattr("delivery.worker.review_pr", billed_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    worker.run_once(worker_id="test", now=time.time())
+
+    # The pre-check fell through cleanly without leaving a stray row:
+    # no 'ready' result was persisted for job, and the normal path's
+    # own save conflicts and defers (same as before the pre-check).
+    assert model_calls == [1]
+    with pytest.raises(KeyError):
+        store.get_review_result(job.job_id)
+
+
+def test_pre_review_lgtm_stale_head_blocks_with_blocked_result_row(
+    tmp_path, monkeypatch
+):
+    """#1794 review + #1858: a push landing during the pre-review scan
+    must block the job with a blocked result row, matching the existing
+    head-changed-before-submission contract."""
+
+    class PushDuringScanGitHub(FakeGitHub):
+        def list_reviews(self, repo, number, installation_id):
+            self.head_sha = "b" * 40  # a push lands during the scan
+            return []
+
+        def create_review(self, *args, **kwargs):
+            self.create_count += 1
+            raise AssertionError("must never POST for a superseded head")
+
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _retrigger_job(store)
+    monkeypatch.setattr("delivery.worker.review_pr", _fake_review(store))
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, PushDuringScanGitHub()),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert result["status"] == "blocked"
+    assert result["reason"] == "PR head changed before review submission"
+    assert store.get_review_result(job.job_id)["state"] == "blocked"
+
+
+def test_pre_review_lgtm_scan_runs_for_plain_webhook_delivery(
+    tmp_path, monkeypatch
+):
+    """#1794 review: a plain webhook delivery for a head GitHub already
+    carries an LGTM marker for (the ledger-reset repro) must still be
+    deduped pre-review, not gated out by delivery provenance."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    job = _job(store)
+    github = FakeGitHub()
+    tag = "<!-- pascal:lgtm:owner/repo#17:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->"
+    github.reviews.append(
+        {
+            "id": 99,
+            "body": f"Pascal approves this change 🐶\n\n{tag}",
+            "state": "APPROVED",
+        }
+    )
+    model_calls = []
+
+    def billed_review(pr, settings, *, budget):
+        model_calls.append(1)
+        return []
+
+    monkeypatch.setattr("delivery.worker.review_pr", billed_review)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+        dry_run=False,
+        lease_seconds=10,
+    )
+    result = worker.run_once(worker_id="test", now=time.time())
+
+    assert result is not None
+    assert result["status"] == "posted"
+    assert result["review_id"] == 99
+    assert model_calls == []
+    assert github.create_count == 0
+    assert store.get_review_result(job.job_id)["state"] == "posted"
+
+
 def test_clean_pr_approve_is_deduped_when_lgtm_tag_already_posted(
     tmp_path, monkeypatch
 ):

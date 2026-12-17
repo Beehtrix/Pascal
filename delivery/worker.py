@@ -59,6 +59,7 @@ from .store import (
     DeliveryStore,
     JobClaim,
     SpendError,
+    SpendSettlementConflict,
 )
 
 logger = logging.getLogger(__name__)
@@ -2254,6 +2255,130 @@ class DeliveryWorker:
                 "status": "blocked",
                 "reason": "PR head changed or no longer open",
             }
+        # #1794: dedupe a clean-PR approval BEFORE the billed model call.
+        # When the ledger was reset/restored behind GitHub state, a head
+        # that already carries the head-stable LGTM marker would otherwise
+        # run a full paid review just for _deliver to discard it. If the
+        # remote reviews already hold exactly one trailing LGTM marker for
+        # this head, record it posted with that review id and skip the
+        # model entirely. Ambiguous matches keep today's path (block at
+        # delivery), and transient read errors fall through to a normal
+        # review. The scan runs for every non-dry-run job (including a
+        # plain webhook delivery after a ledger reset/restore, the #1794
+        # primary repro) — gating it on delivery provenance missed that
+        # case, so the single cheap read is kept unconditional (#1794
+        # review).
+        if not self.dry_run:
+            lgtm_marker = (
+                f"<!-- pascal:lgtm:{claim.repo}#{claim.number}:{claim.head_sha} -->"
+            )
+            try:
+                remote_reviews = self.github.list_reviews(
+                    claim.repo, claim.number, claim.installation_id
+                )
+            except Exception as exc:  # noqa: BLE001 — best-effort preflight
+                logger.debug(
+                    "pre-review LGTM marker check skipped (%s)", type(exc).__name__
+                )
+                remote_reviews = None
+            if isinstance(remote_reviews, list):
+                # A push landing during the pre-review scan must block
+                # as head-changed before any model spend (#1858).
+                try:
+                    self._current_pr(claim)
+                except _StalePullRequest:
+                    # #1858 expects a blocked result row on this
+                    # head-changed-before-submission path (unlike the
+                    # earlier stale check, which runs before any review
+                    # work); keep it so the persisted state matches the
+                    # #1858 regression contract (#1794 review). Only
+                    # write one when the job has no result row yet — an
+                    # existing (e.g. retried ready) row must not be
+                    # silently replaced or left conflicting (#1794
+                    # review).
+                    try:
+                        self.store.get_review_result(claim.job_id)
+                    except KeyError:
+                        try:
+                            self.store.save_review_result(
+                                claim.job_id,
+                                f"<!-- pascal:{claim.job_id} -->",
+                                {
+                                    "repo": claim.repo,
+                                    "number": claim.number,
+                                    "head_sha": claim.head_sha,
+                                    "prompt_version": claim.prompt_version,
+                                    "summary": "",
+                                    "comments": [],
+                                    "rejected_comments": [],
+                                    "outcome": "blocked",
+                                },
+                                state="blocked",
+                            )
+                        except SpendSettlementConflict:
+                            logger.debug(
+                                "blocked result row skipped on stale head for %s",
+                                claim.job_id,
+                            )
+                    else:
+                        logger.debug(
+                            "existing result row kept on stale head for %s",
+                            claim.job_id,
+                        )
+                    if not self._finish(claim, now=now, state="blocked"):
+                        return {"job_id": claim.job_id, "status": "lease_lost"}
+                    return {
+                        "job_id": claim.job_id,
+                        "status": "blocked",
+                        "reason": "PR head changed before review submission",
+                    }
+                matches = [
+                    review
+                    for review in remote_reviews
+                    if isinstance(review, dict)
+                    and isinstance(review.get("body"), str)
+                    and review["body"].rstrip().endswith(lgtm_marker)
+                ]
+                if len(matches) == 1:
+                    review_id = matches[0].get("id")
+                    if (
+                        not isinstance(review_id, bool)
+                        and isinstance(review_id, int)
+                        and review_id > 0
+                    ):
+                        try:
+                            self.store.save_posted_review_result(
+                                claim.job_id,
+                                lgtm_marker,
+                                {
+                                    "repo": claim.repo,
+                                    "number": claim.number,
+                                    "head_sha": claim.head_sha,
+                                    "prompt_version": claim.prompt_version,
+                                    "summary": "",
+                                    "comments": [],
+                                    "rejected_comments": [],
+                                    "outcome": "posted",
+                                },
+                                review_id,
+                            )
+                        except SpendSettlementConflict:
+                            # Another job already owns this marker (or
+                            # this job already has a different result):
+                            # the atomic save persisted nothing, so fall
+                            # through to the normal review path, which
+                            # handles the dedupe at delivery.
+                            logger.debug(
+                                "pre-review LGTM marker belongs to another job"
+                            )
+                        else:
+                            if not self._finish(claim, now=now, state="complete"):
+                                return {"job_id": claim.job_id, "status": "lease_lost"}
+                            return {
+                                "job_id": claim.job_id,
+                                "status": "posted",
+                                "review_id": review_id,
+                            }
         # Per-repo config/rules come from the PR's base SHA: a PR author
         # must not be able to weaken their own review (or inject rules)
         # by editing .pascal/ files in the same PR. Best-effort inside.
