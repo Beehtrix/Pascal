@@ -535,12 +535,14 @@ def to_comment(d: dict) -> Comment | None:
 
     title = _text("title").strip()
     body = _text("body").strip()
+    reasoning = _text("reasoning").strip()
     # #1605: a finding with BOTH title and body blank posts a
     # contentless comment (just the `**[severity/category] **` header),
     # burning a capped comment slot while telling the author nothing.
     # Drop it here; either one present still posts (preserving the
-    # #866 blank-title-with-body behavior).
-    if not title and not body:
+    # #866 blank-title-with-body behavior). A usable suggestion or
+    # reasoning still carries an actionable comment (#1605 review).
+    if not title and not body and not suggestion and not reasoning:
         return None
     return Comment(
         path=path,
