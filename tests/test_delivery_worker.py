@@ -6780,6 +6780,135 @@ def test_reconcile_resurrection_consumes_per_pass_enqueue_budget(tmp_path, caplo
         for rec in caplog.records
     )
 
+def test_reconcile_already_delivered_heads_skip_write_transactions(
+    tmp_path, monkeypatch
+):
+    """Regression #1813: a steady-state sweep over open heads that were
+    already delivered used to call enqueue_review (BEGIN IMMEDIATE) for
+    every PR on every pass. The read-only batch pre-check must skip
+    them without a single enqueue write."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    total = 50
+    pulls = []
+    for number in range(1, total + 1):
+        sha = f"{number:040x}"
+        delivery_id = f"reconcile:owner/repo#{number}:{sha}:{PROMPT_VERSION}"
+        store.enqueue_review(
+            delivery_id=delivery_id,
+            payload_sha256=hashlib.sha256(delivery_id.encode("utf-8")).hexdigest(),
+            repo="owner/repo",
+            number=number,
+            head_sha=sha,
+            installation_id=3,
+            prompt_version=PROMPT_VERSION,
+            pass_mode="single",
+        )
+        pulls.append(_open_pull(number, sha))
+    calls = []
+
+    def counting_enqueue(*args, **kwargs):
+        calls.append(kwargs.get("delivery_id"))
+        raise AssertionError("already-delivered head must not call enqueue_review")
+
+    monkeypatch.setattr(store, "enqueue_review", counting_enqueue)
+    github = ReconcilingGitHub(pulls)
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    assert calls == []
+    assert worker._last_reconcile_at is not None
+
+
+def test_reconcile_noop_precheck_keeps_resurrection_and_conflicts(tmp_path):
+    """#1813 review: the read-only no-op check must not skip dead-lettered
+    or aged-unsettled blocked heads (which enqueue_review resurrects) and
+    must not hide payload conflicts from enqueue_review's validation."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha_failed = "a" * 40
+    failed = store.enqueue_review(
+        delivery_id="reconcile:owner/repo#1:" + sha_failed + ":" + PROMPT_VERSION,
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=1,
+        head_sha=sha_failed,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    conn = sqlite3.connect(store.path)
+    conn.execute("UPDATE review_jobs SET state = 'failed' WHERE job_id = ?", (failed.job_id,))
+    conn.commit()
+    conn.close()
+
+    sha_done = "b" * 40
+    done_id = "reconcile:owner/repo#2:" + sha_done + ":" + PROMPT_VERSION
+    done = store.enqueue_review(
+        delivery_id=done_id,
+        payload_sha256=hashlib.sha256(done_id.encode("utf-8")).hexdigest(),
+        repo="owner/repo",
+        number=2,
+        head_sha=sha_done,
+        installation_id=3,
+        prompt_version=PROMPT_VERSION,
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == done.job_id
+    store.save_review_result(done.job_id, "m", {"summary": "ok", "findings": []}, state="ready")
+    store.mark_review_posted(done.job_id, "m", 1)
+    store.finish(done.job_id, claim.lease_token, state="complete", now=2000.0)
+
+    items = [
+        ("reconcile:owner/repo#1:" + sha_failed + ":" + PROMPT_VERSION, "a" * 64),
+        (done_id, hashlib.sha256(done_id.encode("utf-8")).hexdigest()),
+        ("reconcile:owner/repo#3:" + "c" * 40 + ":" + PROMPT_VERSION, "c" * 64),
+    ]
+    noops = store.reconcile_noop_delivery_ids(items, now=time.time())
+    assert done_id in noops
+    assert "reconcile:owner/repo#1:" + sha_failed + ":" + PROMPT_VERSION not in noops
+    assert "reconcile:owner/repo#3:" + "c" * 40 + ":" + PROMPT_VERSION not in noops
+    # A payload conflict must not be swallowed into the no-op set.
+    mismatch = store.reconcile_noop_delivery_ids([(done_id, "d" * 64)], now=time.time())
+    assert mismatch == set()
+
+
+def test_reconcile_examined_cap_bounds_heads_per_pass(tmp_path):
+    """#1813: a repo returning thousands of open PRs must not make a
+    pass examine them all (nor list remaining repos); already-delivered
+    duplicates count against the per-pass examination budget."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    store.known_repos = lambda: [("owner/a", 3), ("owner/b", 3)]
+    cap = worker_module._RECONCILE_MAX_EXAMINED
+    pulls = [_open_pull(i, f"{i:040x}") for i in range(1, cap + 51)]
+    github = _ListFakeGitHub({
+        "owner/a": pulls,
+        "owner/b": [_open_pull(999, "f" * 40)],
+    })
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    examined = []
+    original_candidate = worker._reconcile_candidate
+
+    def counting_candidate(repo, pull):
+        examined.append((repo, pull.get("number") if isinstance(pull, dict) else None))
+        return original_candidate(repo, pull)
+
+    worker._reconcile_candidate = counting_candidate
+    worker._maybe_reconcile(time.time())
+    assert github.list_calls == [("owner/a", 3)]
+    # Exactly cap heads were considered, not all cap+50.
+    assert len(examined) == cap
+    assert worker._last_reconcile_at is not None
+
+
 def test_reconcile_survives_corrupt_mixed_installation_ids(tmp_path, monkeypatch, caplog):
     """Regression #2112: sorting the skipped de-listed installation ids
     with one corrupt TEXT installation_id beside a valid integer one

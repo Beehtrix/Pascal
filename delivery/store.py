@@ -3986,6 +3986,54 @@ class DeliveryStore:
             rows = conn.execute(KNOWN_REPOS_SQL).fetchall()
         return [(_coerce_text(row[0]), row[1]) for row in rows]
 
+    def reconcile_noop_delivery_ids(
+        self, items: list[tuple[str, str]], *, now: float
+    ) -> set[str]:
+        """Reconcile delivery ids whose replay is a pure dedupe no-op (#1813).
+
+        Read-only mirror of ``enqueue_review``'s ``reconcile:`` dedupe
+        pre-check: a prior delivery row with the same payload whose job
+        is not resurrectable (dead-lettered ``failed``, or ``blocked``
+        with no result in the aged-unsettled money shape) would dedupe
+        straight back out. The reconciliation sweep uses this batch
+        lookup so already-delivered open heads never take the SQLite
+        write lock (``BEGIN IMMEDIATE``) for nothing. Unknown ids,
+        missing job rows, and payload conflicts stay OUT of the set so
+        the caller still calls ``enqueue_review`` for them (conflict
+        validation, new jobs, resurrection).
+        """
+        if not items:
+            return set()
+        wanted = dict(items)
+        noops: set[str] = set()
+        with closing(self._connect()) as conn:
+            ids = list(wanted)
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = conn.execute(
+                    "SELECT d.delivery_id, d.payload_sha256, d.job_id, j.state, "
+                    "EXISTS(SELECT 1 FROM review_results r "
+                    "WHERE r.job_id = d.job_id) "
+                    "FROM webhook_deliveries d "
+                    "LEFT JOIN review_jobs j ON j.job_id = d.job_id "
+                    f"WHERE d.delivery_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for delivery_id, payload_sha, job_id, state, has_result in rows:
+                    if payload_sha != wanted[delivery_id]:
+                        continue  # conflict: let enqueue_review raise/log
+                    if state is None or state == "failed":
+                        continue  # missing row or resurrectable dead-letter
+                    if (
+                        state == "blocked"
+                        and not has_result
+                        and _aged_unsettled_block(conn, job_id, now)
+                    ):
+                        continue  # #2031 aged-unsettled resurrection
+                    noops.add(delivery_id)
+        return noops
+
     def has_other_prompt_version_jobs(
         self, repo: str, number: int, head_sha: str, prompt_version: str
     ) -> bool:
