@@ -19,19 +19,36 @@ PYTHON="${PYTHON:-python}"
 
 SERVER_PID=""
 WORKER_PID=""
+# Set while a child is being spawned and its PID captured. A signal arriving
+# in the window between `cmd &` (the fork) and `PID=$!` (the capture) would
+# otherwise run _shutdown with the new PID still empty, exiting 0 and
+# orphaning the just-forked child (#1613). While spawning, the trap records
+# the request instead; the script honors it right after capturing the PID.
+_SPAWNING=""
+_SHUTDOWN_PENDING=""
 
 # Reap any spawned children and exit 0 on a shutdown signal. Guard every kill
 # so an empty (not-yet-spawned) PID is harmless; `exit 0` after the kill gives
 # orchestrators a clean stop even if the signal lands mid-startup.
 _shutdown() {
+    if [ -n "$_SPAWNING" ]; then
+        _SHUTDOWN_PENDING=1
+        return 0
+    fi
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
     [ -n "$WORKER_PID" ] && kill "$WORKER_PID" 2>/dev/null || true
     exit 0
 }
 trap '_shutdown' TERM INT
 
-"$PYTHON" -m delivery.server &
-SERVER_PID=$!
+_spawn_server() {
+    _SPAWNING=1
+    "$PYTHON" -m delivery.server &
+    SERVER_PID=$!
+    _SPAWNING=""
+    if [ -n "$_SHUTDOWN_PENDING" ]; then _shutdown; fi
+}
+_spawn_server
 
 # Wait for the server to be ready before starting the worker.
 # (--noproxy: curl honours http_proxy; in proxied environments the
@@ -124,8 +141,11 @@ while ! curl -fsS --noproxy "127.0.0.1" http://127.0.0.1:${GITHUB_WEBHOOK_PORT:-
     sleep 1
 done
 
+_SPAWNING=1
 "$PYTHON" -m delivery.worker &
 WORKER_PID=$!
+_SPAWNING=""
+if [ -n "$_SHUTDOWN_PENDING" ]; then _shutdown; fi
 
 # Hold foreground; supervise BOTH children (#568/#200). The old script
 # waited only on the worker, so a server death after startup left the

@@ -12,6 +12,8 @@ production tunnel process) never interferes with the boot/reap assertions.
 
 import http.client
 import os
+import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -588,6 +590,90 @@ def test_entrypoint_midrun_child_sigterm_is_failure_not_graceful(tmp_path):
         assert rc == 143, f"expected 143, got {rc}"
         err = proc.stderr.read()
         assert "webhook server exited mid-run (exit 143)" in err
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("role", "var"), [("delivery.server", "SERVER_PID"), ("delivery.worker", "WORKER_PID")]
+)
+def test_entrypoint_sigterm_between_spawn_and_pid_capture_reaps_child(
+    tmp_path, role, var
+):
+    """Regression #1613: a SIGTERM landing after the fork (`cmd &`) but
+    before the PID capture (`PID=$!`) ran _shutdown with an empty PID and
+    exited 0, orphaning the just-forked child. Make the race deterministic
+    by inserting a blocking FIFO `read` between the spawn and the capture:
+    the signal interrupts the read (POSIX trap handling) while `_SPAWNING`
+    is set, so the trap runs inside the exact window. Without the deferral
+    the trap would exit 0 and orphan the child; with it, the pending
+    shutdown reaps the child once the PID is captured."""
+    src = ENTRYPOINT.read_text()
+    fifo = tmp_path / "spawn-window.fifo"
+    os.mkfifo(fifo)
+    spawn_line = f'"$PYTHON" -m {role} &'
+    pattern = re.compile(
+        rf"({re.escape(spawn_line)})\n( *){var}=\$!"
+    )
+    assert pattern.search(src), f"spawn/capture pair for {var} not found"
+    fifo_read = f"read _spawn_window < {shlex.quote(str(fifo))} || true"
+    patched_src = pattern.sub(
+        lambda m: f"{m.group(1)}\n{m.group(2)}{fifo_read}\n{m.group(2)}{var}=$!",
+        src,
+        count=1,
+    )
+    patched = tmp_path / "entrypoint.sh"
+    patched.write_text(patched_src)
+    patched.chmod(0o755)
+
+    pidfile = tmp_path / "pids"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake_curl = bindir / "curl"
+    fake_curl.write_text("#!/bin/sh\nexit 0\n")
+    fake_curl.chmod(0o755)
+    fake_python = bindir / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        f'echo "$2 $$" >> {pidfile}\n'
+        "while :; do sleep 0.1; done\n"
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ)
+    env["PYTHON"] = str(fake_python)
+    env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+    env["GITHUB_WEBHOOK_PORT"] = str(_free_port())
+
+    proc = subprocess.Popen(
+        ["sh", str(patched)],
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        # Wait until the target child has recorded its PID (it is running,
+        # fork has happened) — the parent is still inside the widened
+        # window before capturing $!. Signal now, in that window.
+        assert _wait_until(
+            lambda: pidfile.exists() and role in pidfile.read_text(), timeout_s=5
+        ), "target child did not start"
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=10)
+        assert rc == 0, f"entrypoint exited {rc}, want 0"
+        child_pids = [
+            int(line.split()[-1]) for line in pidfile.read_text().splitlines()
+        ]
+        assert child_pids, "child PID was not recorded"
+        assert _wait_until(
+            lambda: not any(_pid_alive(p) for p in child_pids), timeout_s=5
+        ), "a child spawned before PID capture survived as an orphan"
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
