@@ -214,6 +214,71 @@ def test_review_pr_experts_budget_is_split_once(monkeypatch):
     assert budgets == ["batch-budget"] * 3
 
 
+def test_review_pr_experts_verify_budget_split_includes_verify_share(monkeypatch):
+    """Regression #1917: review_pr_experts handed the root budget to the
+    verify pass while each specialist got a 1/N share, so the per-RPC
+    caps summed to 2x the review budget. With verify on, the budget must
+    split into N+1 equal shares: one per specialist plus one for verify."""
+    from decimal import Decimal
+
+    class FakeBudget:
+        def __init__(self, cap, label="root"):
+            self.cap = Decimal(str(cap))
+            self.label = label
+
+        def for_batch(self, n):
+            return FakeBudget(self.cap / n, f"{self.label}/1:{n}")
+
+    seen = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        b = kwargs.get("budget")
+        seen.append((prompt_version, float(b.cap) if b else None))
+        if prompt_version.startswith("verify"):
+            return "[]"
+        return (
+            '[{"path": "a.py", "line": 10, "severity": "major", '
+            '"category": "correctness", "title": "Bug", "body": "b", '
+            '"confidence": 0.95}]'
+        )
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    settings = _settings(pass_mode="experts", verify=True, prompt_version="v16")
+    out = reviewer.review_pr_experts(
+        _expert_pr(), settings, budget=FakeBudget(Decimal("3"))
+    )
+    assert isinstance(out, list)
+    # 3 specialists + 1 verify pass, each with a 1/4 share of 3 = 0.75;
+    # the per-RPC caps sum to the review budget (3), never 2x (6).
+    assert len(seen) == 4
+    assert all(abs(cap - 0.75) < 1e-9 for _, cap in seen), seen
+    assert abs(sum(cap for _, cap in seen) - 3.0) < 1e-9
+
+
+def test_review_pr_experts_without_verify_still_splits_by_categories(monkeypatch):
+    """Control for #1917: with verify off, experts mode keeps dividing
+    the budget by the specialist count alone."""
+    seen = []
+
+    class FakeBudget:
+        def for_batch(self, n):
+            seen.append(n)
+            return "batch-budget"
+
+    budgets = []
+
+    def fake_chat(messages, settings, prompt_version, **kwargs):
+        budgets.append(kwargs.get("budget"))
+        return "[]"
+
+    monkeypatch.setattr(reviewer, "chat", fake_chat)
+    reviewer.review_pr_experts(
+        _expert_pr(), _settings(pass_mode="experts", verify=False), budget=FakeBudget()
+    )
+    assert seen == [3]
+    assert budgets == ["batch-budget"] * 3
+
+
 def test_review_pr_experts_one_failure_does_not_sink_review(monkeypatch):
     def fake_chat(messages, settings, prompt_version, **kwargs):
         system = messages[0]["content"]
@@ -1039,18 +1104,17 @@ def test_parse_findings_v7_accepts_multiline_lf_quote_of_crlf_source():
     def finding(ev):
         return {"path": "a.py", "line": 1, "confidence": 0.9, "evidence_quote": ev}
 
-    ok = reviewer.parse_findings_v7(
-        json.dumps([finding("line_one\nline_two")]), pr
-    )
+    ok = reviewer.parse_findings_v7(json.dumps([finding("line_one\nline_two")]), pr)
     assert [d["evidence_quote"] for d in ok] == ["line_one\nline_two"]
     ok_patch = reviewer.parse_findings_v7(
         json.dumps([finding("+bad = 1\n+bad2 = 2")]), pr
     )
     assert [d["evidence_quote"] for d in ok_patch] == ["+bad = 1\n+bad2 = 2"]
     # A fabricated quote still fails.
-    assert reviewer.parse_findings_v7(
-        json.dumps([finding("line_one\nline_three")]), pr
-    ) == []
+    assert (
+        reviewer.parse_findings_v7(json.dumps([finding("line_one\nline_three")]), pr)
+        == []
+    )
 
 
 def test_to_comment_missing_title_is_empty_not_fabricated_untitled():
@@ -1719,9 +1783,7 @@ def test_parse_findings_v8_no_files_no_join_crash(caplog):
         {"filename": "a.py", "context": ["x"]},
     ],
 )
-def test_parse_findings_ignores_non_string_patch_and_context(
-    parser_name, bad_entry
-):
+def test_parse_findings_ignores_non_string_patch_and_context(parser_name, bad_entry):
     """Regression #1916: non-string patch/context entries must be
     skipped when building source blobs, not crash the join after the
     billed call."""
@@ -1773,9 +1835,12 @@ def test_files_none_tolerated_everywhere(monkeypatch):
     assert len(chats) <= 1
     assert reviewer._group_files_for_review(None) == []
     assert reviewer.parse_findings_v8('[{"x": 1}]', {"files": None}) == [{"x": 1}]
-    assert reviewer.parse_findings_v7(
-        '[{"path": "a.py", "line": 1, "evidence_quote": "x"}]', {"files": None}
-    ) == []
+    assert (
+        reviewer.parse_findings_v7(
+            '[{"path": "a.py", "line": 1, "evidence_quote": "x"}]', {"files": None}
+        )
+        == []
+    )
 
 
 def test_files_junk_entries_skipped_everywhere_163():
