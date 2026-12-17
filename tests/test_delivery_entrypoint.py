@@ -368,9 +368,11 @@ def test_entrypoint_kills_term_ignoring_sibling(tmp_path):
         # The worker ignores TERM, so exit is impossible before the
         # grace expires and the KILL lands — and must not hang past it.
         # Server child sleeps 2s before dying and the 1s grace then
-        # runs out before the KILL — anything faster than ~2s means
-        # teardown skipped the grace entirely.
-        assert elapsed >= 2, f"teardown finished in {elapsed:.1f}s, before the grace"
+        # runs out before the KILL (measured ~4.2s total). The lower
+        # bound must exceed the server's own 2s delay: at >= 2 a
+        # deleted grace loop (immediate KILL, the exact #588 harm)
+        # finishes in ~2.1s and still passed (#1615, mutation-verified).
+        assert elapsed >= 3, f"teardown finished in {elapsed:.1f}s, before the grace"
         assert elapsed < 10, f"teardown took {elapsed:.1f}s"
         err = proc.stderr.read()
         assert "webhook server exited mid-run (exit 42)" in err
@@ -651,7 +653,9 @@ def test_entrypoint_huge_term_grace_falls_back_to_default(tmp_path, grace):
         # can only exit via KILL after the grace, and the server's 2s
         # delay must have elapsed first. A zeroed grace (overflow arm)
         # would finish in ~2s; an unbounded grace would still be running.
-        assert elapsed >= 2, f"teardown finished in {elapsed:.1f}s, before the grace"
+        # Lower bound must exceed the server's own 2s delay, else a
+        # zeroed grace still passes (#1615, mutation-verified).
+        assert elapsed >= 10, f"teardown finished in {elapsed:.1f}s, before the grace"
         assert elapsed < 20, f"teardown took {elapsed:.1f}s (grace not bounded)"
         err = proc.stderr.read()
         assert "integer expression expected" not in err
