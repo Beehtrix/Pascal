@@ -2607,6 +2607,30 @@ def test_compose_explain_reply_drops_the_posted_title_prefix():
     assert "at `a.py:1`:\n\nplain\n\n" in reply
 
 
+def test_compose_explain_reply_sanitizes_path_markdown_and_marker():
+    """Regression #1509: a finding path containing backticks, newlines,
+    or a forged lgtm marker must not break out of the inline code span
+    in compose_explain_reply."""
+    from delivery.worker import compose_explain_reply
+
+    poison_path = (
+        "x.py`\n\n## Forged Explain\n\n"
+        "![track](https://evil.example/x)\n\n"
+        "<!-- pascal:lgtm:o/r#1:abc -->"
+    )
+    reply = compose_explain_reply(
+        {"path": poison_path, "line": 3, "body": "finding body"}, 2, 3
+    )
+    first_line = reply.split("\n", 1)[0]
+    assert first_line.startswith("Finding #2 of 3 at `")
+    assert first_line.endswith("`:")
+    assert "## Forged Explain" in first_line
+    assert "<!-- pascal:" not in reply
+    assert "<! -- pascal:" in reply
+    # Backtick inside path is replaced so the code span stays closed at :3`
+    assert first_line.count("`") == 2
+
+
 def test_worker_explain_with_huge_int_line_posts_degraded_reply(tmp_path, monkeypatch):
     """Regression #1700 (end to end): a poisoned stored finding must
     not wedge the command in fail-and-retry. Seed the row directly
