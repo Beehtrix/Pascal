@@ -913,6 +913,36 @@ def test_verify_integral_float_index_honored(monkeypatch, index_value):
     assert not pr.get("verify_failed")
 
 
+def test_verify_strict_float_index_spellings_are_malformed(monkeypatch, caplog):
+    """Regression #2137: int()/float() spellings like "1_0", "+1" and
+    "1_0.0" must count as malformed (fail open, keep both findings),
+    not silently target a different finding and refute it."""
+    import logging
+
+    for bad in ("1_0", "+1", "1_0.0", "+1.0", "1_0e0", "1.", ".0", "-1.", "-.0"):
+        verdicts = json.dumps(
+            [
+                {"index": bad, "verdict": "refuted", "evidence": "x"},
+                {"index": 1, "verdict": "refuted", "evidence": "guard exists"},
+            ]
+        )
+        with caplog.at_level(logging.WARNING, logger="engine.reviewer"):
+            caplog.clear()
+            pr, titles = _two_findings(monkeypatch, verdicts)
+        assert titles == ["KeepMe"], bad
+        assert pr.get("verify_failed") is True, bad
+        assert "malformed" in caplog.text, bad
+
+
+@pytest.mark.parametrize("line", ["1_0", "+2", "1_0.0", "+2.0", "1.", ".0", "-1.", "-.0"])
+def test_to_comment_strict_float_line_spellings_rejected(line):
+    """Regression #2137: the shared _integral_string_index helper must
+    refuse underscore/signed spellings too (they are not JSON numbers)."""
+    assert (
+        reviewer.to_comment({"path": "a.py", "line": line, "confidence": 0.9}) is None
+    )
+
+
 @pytest.mark.parametrize("index_value", [0.5, "0.5", "1e2", float("inf"), float("nan")])
 def test_verify_nonintegral_or_nonfinite_index_skipped(
     monkeypatch, caplog, index_value

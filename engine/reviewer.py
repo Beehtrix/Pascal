@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from dataclasses import replace
 
 from .budget import SpendAttemptUnsettled
@@ -410,6 +411,30 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     return "", parse_findings_v8(text, pr), {}
 
 
+# Strict ASCII numeric grammar for the float fallback (#2137): optional
+# leading `-`, at least one ASCII digit before the dot and at least one
+# after it when a fraction is present, then an optional exponent.
+# Python's float() also accepts PEP 515 underscores ("1_0"), a leading
+# "+", trailing-dot/missing-integer forms ("1.", ".0"), and non-ASCII
+# digits, so those spellings must be refused before calling it.
+_STRICT_FLOAT_RE = re.compile(
+    r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII
+)
+
+
+def _strict_integral_float(stripped: str) -> int | None:
+    """Coerce a strict ASCII numeric string to an integral int, or None."""
+    if not _STRICT_FLOAT_RE.fullmatch(stripped):
+        return None
+    try:
+        as_float = float(stripped)
+    except ValueError:
+        return None
+    if not math.isfinite(as_float) or not as_float.is_integer():
+        return None
+    return int(as_float)
+
+
 def _integral_string_index(raw: str) -> int | None:
     """Parse an integral index from a model string (#1604, #998).
 
@@ -424,14 +449,7 @@ def _integral_string_index(raw: str) -> int | None:
             return int(stripped)
         except ValueError:
             return None
-    if stripped.isascii():
-        try:
-            as_float = float(stripped)
-        except ValueError:
-            as_float = None
-        if as_float is not None and math.isfinite(as_float) and as_float.is_integer():
-            return int(as_float)
-    return None
+    return _strict_integral_float(stripped)
 
 
 _PATH_ALIASES = ("path", "filename", "file_path")
@@ -683,19 +701,13 @@ def _apply_verification(
                     # conversion limit (#1967): stay malformed rather
                     # than crashing the per-item tolerance.
                     pass
-            elif stripped.isascii():
-                # float() is also Unicode-digit aware ("١" -> 1.0),
-                # so the ASCII gate must cover this fallback too (#947).
-                try:
-                    as_float = float(stripped)
-                except ValueError:
-                    as_float = None
-                if (
-                    as_float is not None
-                    and math.isfinite(as_float)
-                    and as_float.is_integer()
-                ):
-                    idx = int(as_float)
+            else:
+                # Strict ASCII numeric grammar only (#2137): float()
+                # accepts underscores/signs/non-ASCII digits ("١" -> 1.0,
+                # "1_0" -> 10), so gate the spelling before converting.
+                coerced = _strict_integral_float(stripped)
+                if coerced is not None:
+                    idx = coerced
         if isinstance(idx, bool) or not isinstance(idx, int):
             malformed += 1
             continue
