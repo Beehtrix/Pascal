@@ -3421,22 +3421,30 @@ class DeliveryStore:
     def has_other_prompt_version_jobs(
         self, repo: str, number: int, head_sha: str, prompt_version: str
     ) -> bool:
-        """True when this head has review_jobs only under OTHER prompt versions (#1785).
+        """True when this head was actually reviewed under OTHER prompt versions (#1785).
 
         The reconciliation sweep uses this to skip heads already
         reviewed under an earlier prompt version: a routine
         PROMPT_VERSION bump must not turn the background sweep into a
-        mass paid re-review of every open head. A head with a job at
-        the current prompt_version is NOT skipped, so enqueue_review's
-        normal dedupe/resurrection (e.g. #2031 aged-unsettled blocked
-        jobs) still runs.
+        mass paid re-review of every open head. Only a job with a
+        POSTED result counts as "already reviewed" (#2106): a
+        blocked/failed/stranded old-version job (or a complete one
+        whose result never posted) means nobody ever reviewed this
+        head, so the sweep must still enqueue it under the current
+        version. A head with a job at the current prompt_version is
+        NOT skipped, so enqueue_review's normal dedupe/resurrection
+        (e.g. #2031 aged-unsettled blocked jobs) still runs.
         """
         with closing(self._connect()) as conn:
             versions = {
                 row[0]
                 for row in conn.execute(
-                    "SELECT DISTINCT prompt_version FROM review_jobs "
-                    "WHERE repo = ? AND number = ? AND head_sha = ?",
+                    "SELECT DISTINCT j.prompt_version FROM review_jobs j "
+                    "JOIN review_results r ON r.job_id = j.job_id "
+                    "WHERE j.repo = ? AND j.number = ? AND j.head_sha = ? "
+                    "AND r.state = 'posted' "
+                    "AND typeof(r.created_at) IN ('integer', 'real') "
+                    "AND r.created_at > -9e999 AND r.created_at < 9e999",
                     (repo, number, head_sha),
                 ).fetchall()
             }

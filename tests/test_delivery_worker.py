@@ -5500,6 +5500,15 @@ def test_reconcile_skips_head_reviewed_under_older_prompt_version(tmp_path):
         prompt_version="v15",
         pass_mode="single",
     )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == old.job_id
+    # #2106: "already reviewed" means a POSTED result, not merely a job row.
+    store.save_review_result(
+        old.job_id, "marker-old-version", {"summary": "ok", "findings": []},
+        state="ready",
+    )
+    store.mark_review_posted(old.job_id, "marker-old-version", 42)
+    store.finish(old.job_id, claim.lease_token, state="complete", now=2000.0)
     github = ReconcilingGitHub([_open_pull(2, sha)])
     worker = DeliveryWorker(
         store,
@@ -5521,6 +5530,95 @@ def test_reconcile_skips_head_reviewed_under_older_prompt_version(tmp_path):
     finally:
         conn.close()
     assert rows == [(old.job_id, "v15")]
+
+
+def test_reconcile_heals_old_prompt_version_blocked_no_result_head(tmp_path):
+    """Regression #2106: a head whose only prior-version job ended
+    blocked (or failed/stranded) with no posted result was never
+    reviewed; the sweep must still enqueue it under the current
+    prompt version instead of skipping it forever."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "b" * 40
+    old = store.enqueue_review(
+        delivery_id="seed-old-blocked",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=2,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version="v15",
+        pass_mode="single",
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == old.job_id
+    store.finish(old.job_id, claim.lease_token, state="blocked", now=2000.0)
+    github = ReconcilingGitHub([_open_pull(2, sha)])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT prompt_version FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 2 AND head_sha = ? "
+            "ORDER BY prompt_version",
+            (sha,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [("v15",), (PROMPT_VERSION,)]
+
+
+def test_reconcile_skips_old_prompt_version_head_only_when_result_posted(tmp_path):
+    """Regression #2106: an old-version job with a POSTED result is
+    reviewed and stays skipped; an old-version job whose result never
+    posted is not treated as reviewed."""
+    store = DeliveryStore(tmp_path / "delivery.sqlite3")
+    sha = "b" * 40
+    old = store.enqueue_review(
+        delivery_id="seed-old-posted",
+        payload_sha256="a" * 64,
+        repo="owner/repo",
+        number=3,
+        head_sha=sha,
+        installation_id=3,
+        prompt_version="v15",
+        pass_mode="single",
+    )
+    claim = store.claim_next(worker_id="seed", lease_seconds=3600, now=1000.0)
+    assert claim is not None and claim.job_id == old.job_id
+    store.save_review_result(
+        old.job_id, "marker-old", {"summary": "ok", "findings": []}, state="ready"
+    )
+    store.mark_review_posted(old.job_id, "marker-old", 42)
+    store.finish(old.job_id, claim.lease_token, state="complete", now=2000.0)
+    assert store.has_other_prompt_version_jobs(
+        "owner/repo", 3, sha, PROMPT_VERSION
+    )
+    github = ReconcilingGitHub([_open_pull(3, sha)])
+    worker = DeliveryWorker(
+        store,
+        cast(GitHubApp, github),
+        _settings(),
+        budget_usd="0.01",
+        max_completion_tokens=100,
+    )
+    worker._maybe_reconcile(time.time())
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = conn.execute(
+            "SELECT job_id FROM review_jobs "
+            "WHERE repo = 'owner/repo' AND number = 3 AND head_sha = ?",
+            (sha,),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [(old.job_id,)]
 
 
 def test_reconcile_is_idempotent_and_skips_draft_closed_and_junk(tmp_path):
