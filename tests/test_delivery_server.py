@@ -810,6 +810,18 @@ def test_set_env_model_refuses_to_overwrite_non_plain_existing_value(tmp_path):
     _set_env_model(env_path, "model-b")
     assert env_path.read_text() == "A=1\nREVIEW_MODEL=model-b\n"
 
+    # Exotic separators are value content, not line breaks (#1814): a
+    # line glued to another assignment by U+2028/U+000C/U+0085 does not
+    # start with REVIEW_MODEL= and must not trigger the refusal; the
+    # writer appends a fresh active line instead, and the round-trip
+    # test above continues to read the chosen model back.
+    for sep in ("\u2028", "\x0c", "\x85"):
+        env_path = tmp_path / ".env"
+        original = f"OTHER=ok{sep}REVIEW_MODEL=old-model{sep}"
+        env_path.write_text(original)
+        _set_env_model(env_path, "model-b")
+        assert env_path.read_text() == original + "\nREVIEW_MODEL=model-b\n", repr(sep)
+
 
 def test_backup_model_content_length_statuses_mirror_webhook(tmp_path):
     """Regression #870: the backup-model route collapsed missing
