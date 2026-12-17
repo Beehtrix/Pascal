@@ -6723,11 +6723,12 @@ def test_reconcile_cursor_always_advances_for_any_carried_layout(tmp_path):
         assert len(github.list_calls) <= worker_module._RECONCILE_MAX_REPOS
 
 
-def test_reconcile_all_carried_window_advances_one_position(tmp_path):
-    """#2114 (Pascal review): when every window slot is carried the sweep
-    consumed no ordered entry, so it must advance the cursor by one
-    position instead of its full 20-slot stride (which would skip
-    rotating positions and starve repos behind them)."""
+def test_reconcile_carried_pairs_never_fill_the_whole_window(tmp_path):
+    """#2114 (Pascal review): 20+ permanently failing carried pairs must not
+    fill every window slot, or the rotating ordering would never advance and
+    other repos would never be scanned. At least one ordered entry always
+    enters the window, so the cursor advances over it and the sweep reaches
+    repos beyond the carried prefix."""
     store = DeliveryStore(tmp_path / "delivery.sqlite3")
     for i in range(21):
         store.enqueue_review(
@@ -6741,7 +6742,11 @@ def test_reconcile_all_carried_window_advances_one_position(tmp_path):
             pass_mode="single",
         )
     known = store.known_repos()
-    github = _ListFakeGitHub({})
+    # Every repo in the carried set fails permanently; the 21st repo is
+    # healthy and must eventually be listed.
+    carried = known[:20]
+    healthy = known[20]
+    github = _ListFakeGitHub({repo: RuntimeError("revoked") for repo, _ in carried})
     worker = DeliveryWorker(
         store,
         cast(GitHubApp, github),
@@ -6750,15 +6755,19 @@ def test_reconcile_all_carried_window_advances_one_position(tmp_path):
         max_completion_tokens=100,
     )
     now = time.time()
-    carried = known[: worker_module._RECONCILE_MAX_REPOS]
     worker._reconcile_retry = carried
-    worker._reconcile_pair_next_try = {
-        pair: now + 10_000.0 for pair in carried
-    }
-    worker._reconcile_cursor = 5
-    worker._maybe_reconcile(now)
-    assert worker._reconcile_cursor == 6
-    assert github.list_calls == []
+    worker._reconcile_pair_next_try = {pair: now + 10_000.0 for pair in carried}
+    worker._reconcile_cursor = 0
+    seen_healthy = False
+    for _ in range(25):
+        github.list_calls.clear()
+        worker._reconcile_cursor = (worker._reconcile_cursor) % len(known)
+        worker._maybe_reconcile(now + _ * 301.0)
+        assert len(github.list_calls) <= worker_module._RECONCILE_MAX_REPOS
+        if healthy in github.list_calls:
+            seen_healthy = True
+            break
+    assert seen_healthy
 
 
 def test_reconcile_survives_has_other_prompt_version_jobs_failure(

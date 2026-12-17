@@ -1003,7 +1003,12 @@ class DeliveryWorker:
         # permanently sick repo cannot pin the window and starve the
         # tail.
         carried = [pair for pair in self._reconcile_retry if pair in known]
-        carried_slot = carried[: _RECONCILE_MAX_REPOS]
+        # #2114 (Pascal review): cap carried pairs at MAX - 1 so the
+        # window always keeps at least one slot for the rotating
+        # ordering. Otherwise 20+ permanently failing pairs would fill the
+        # window every pass and the ordered set would never move, so
+        # other repos would never be scanned.
+        carried_slot = carried[: _RECONCILE_MAX_REPOS - 1]
         carried_set = set(carried_slot)
         ordered_new = [
             pair for pair in ordered if pair not in carried_set
