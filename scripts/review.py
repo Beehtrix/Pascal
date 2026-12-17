@@ -498,6 +498,36 @@ def apply_suggestions(
     # None means the file cannot be written (symlink, escapes root,
     # missing, non-UTF-8) — every candidate for it is inapplicable.
     file_cache: dict[str, tuple[Path, list[str], int, bool] | None] = {}
+    # Identity of each loaded target (resolved path, st_dev, st_ino) for
+    # the write-time revalidation (#1619): the static symlink walk in
+    # _load is check-time only, so a directory component swapped for a
+    # symlink before the replace would write through it outside the
+    # tree. Just before os.replace, re-walk and re-stat; abort on change.
+    target_identity: dict[str, tuple[Path, int, int]] = {}
+
+    def _lexical_has_symlink(path: str) -> bool:
+        probe = root_path / path
+        while True:
+            if probe.is_symlink():
+                return True
+            if probe == root_path or root_path not in probe.parents:
+                return False
+            probe = probe.parent
+
+    def _target_still_safe(path: str) -> bool:
+        identity = target_identity.get(path)
+        if identity is None or _lexical_has_symlink(path):
+            return False
+        expected_target, expected_dev, expected_ino = identity
+        try:
+            resolved = (root_path / path).resolve()
+            st = resolved.stat()
+        except OSError:
+            return False
+        return resolved == expected_target and (st.st_dev, st.st_ino) == (
+            expected_dev,
+            expected_ino,
+        )
 
     def _load(path: str):
         if path in file_cache:
@@ -508,23 +538,17 @@ def apply_suggestions(
         # before resolving — otherwise the write lands on the link
         # target, not on the allowed path.
         lexical = root_path / path
-        probe = lexical
-        has_symlink = False
-        while True:
-            if probe.is_symlink():
-                has_symlink = True
-                break
-            if probe == root_path or root_path not in probe.parents:
-                break
-            probe = probe.parent
-        if not has_symlink:
+        if not _lexical_has_symlink(path):
             target = lexical.resolve()
             if target.is_relative_to(root_path) and target.is_file():
+                ident: tuple[int, int] = (0, 0)
                 try:
                     # Refuse oversized targets at selection time (#1964):
                     # st_size bounds the read before opening, so a huge
                     # file named by a suggestion cannot OOM --fix.
-                    if target.stat().st_size > MAX_FIX_FILE_BYTES:
+                    st = target.stat()
+                    ident = (st.st_dev, st.st_ino)
+                    if st.st_size > MAX_FIX_FILE_BYTES:
                         text = None
                     else:
                         # newline="" keeps CRLF endings intact so untouched
@@ -543,6 +567,7 @@ def apply_suggestions(
                     # The write-time check stays as TOCTOU backstop.
                     text = None
                 if text is not None:
+                    target_identity[path] = (target, ident[0], ident[1])
                     has_bom = text.startswith("\ufeff")
                     if has_bom:
                         text = text[1:]
@@ -628,7 +653,7 @@ def apply_suggestions(
                 if not existing_mode & stat.S_IWUSR:
                     continue
                 # Fixed short prefix (#880): the target's basename can
-                # be up to 255 bytes, so prefixing with it blows the
+                # be up to 255 bytes, so prefixing it blows the
                 # filename cap (ENAMETOOLONG) and the write silently
                 # never happened.
                 fd, tmp = tempfile.mkstemp(
@@ -639,7 +664,27 @@ def apply_suggestions(
                         fh.write(data.encode("utf-8"))
                         fh.flush()
                         os.fsync(fh.fileno())
+                    # #1619: the symlink walk in _load is check-time
+                    # only; the window includes reading the file plus
+                    # temp write/fsync. Revalidate after the temp write
+                    # and again right before the replace: if a
+                    # component was swapped for a symlink or the target
+                    # identity changed, discard the temp and abort this
+                    # file rather than write through the link outside
+                    # the tree.
+                    if not _target_still_safe(path):
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        continue
                     os.chmod(tmp, existing_mode)
+                    if not _target_still_safe(path):
+                        try:
+                            os.unlink(tmp)
+                        except OSError:
+                            pass
+                        continue
                     os.replace(tmp, target)
                 except BaseException:
                     try:

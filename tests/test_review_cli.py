@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import subprocess
+import tempfile
 
 import pytest
 
@@ -1462,3 +1463,35 @@ def test_main_fix_skips_suggestion_for_line_changed_during_review(
     # The stale line-1 suggestion must be skipped, not overwrite HEADER.
     assert (tmp_path / "src" / "a.py").read_text() == "HEADER\nold\nkeep\n"
     assert "applied 0 suggestion(s)" in capsys.readouterr().err
+
+
+def test_apply_suggestions_revalidates_symlink_swap_before_replace(tmp_path, monkeypatch):
+    """Regression #1619: the lexical symlink walk is check-time only.
+    If a directory component is swapped for a symlink to an outside dir
+    after the read (e.g. during the temp write), the pre-replace
+    revalidation must abort the file instead of writing through it."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "a.py").write_text("PWNED\n")
+    root = tmp_path / "tree"
+    (root / "real").mkdir(parents=True)
+    (root / "real" / "a.py").write_text("one\ntwo\n")
+
+    real_mkstemp = tempfile.mkstemp
+
+    def swapping_mkstemp(*args, **kwargs):
+        # After the file was read and the temp is being created, swap
+        # the directory for a symlink to the outside dir.
+        fd, tmpname = real_mkstemp(*args, **kwargs)
+        (root / "real").rename(root / "real-old")
+        (root / "real").symlink_to(outside, target_is_directory=True)
+        return fd, tmpname
+
+    monkeypatch.setattr(cli.tempfile, "mkstemp", swapping_mkstemp)
+    applied = cli.apply_suggestions(
+        [_comment(path="real/a.py", line=1, title="t", suggestion="FIXED")],
+        root,
+        allowed_paths={"real/a.py"},
+    )
+    assert applied == []
+    assert (outside / "a.py").read_text() == "PWNED\n"
