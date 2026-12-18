@@ -42,6 +42,27 @@ logger = logging.getLogger(__name__)
 VALID_SEVERITIES = ("blocker", "major", "minor", "nit")
 
 
+def _first_wins_object(pairs: list[tuple[str, object]]) -> dict:
+    """JSON object builder that keeps the FIRST value for a duplicate key.
+
+    Python's default decoder is last-wins: a duplicated ``findings`` or
+    ``severity`` key silently erases the earlier (often the real)
+    value — e.g. a v15 envelope with ``findings:[blocker]`` followed by
+    ``findings:[]`` parsed to a false-clean APPROVE (#1608). First-wins
+    makes the duplicate key a no-op instead of silent erasure.
+    """
+    result: dict = {}
+    for key, value in pairs:
+        if key not in result:
+            result[key] = value
+    return result
+
+
+def _loads_first_wins(text: str):
+    """json.loads with the shared first-wins duplicate-key policy (#1608)."""
+    return json.loads(text, object_pairs_hook=_first_wins_object)
+
+
 def _estimate_tokens(text: str) -> int:
     """Rough token estimate: UTF-8 byte length // 4 (#161).
 
@@ -230,7 +251,7 @@ def parse_findings(text: str) -> list[dict]:
     if start == -1 or end <= start:
         return []
     try:
-        data = json.loads(text[start : end + 1])
+        data = _loads_first_wins(text[start : end + 1])
     except (
         json.JSONDecodeError,
         ValueError,
@@ -250,7 +271,7 @@ def parse_findings_v7(text: str, pr: dict) -> list[dict]:
     if start == -1 or end <= start:
         return []
     try:
-        data = json.loads(text[start : end + 1])
+        data = _loads_first_wins(text[start : end + 1])
     except (
         json.JSONDecodeError,
         ValueError,
@@ -315,7 +336,7 @@ def parse_findings_v8(text: str, pr: dict) -> list[dict]:
     if start == -1 or end <= start:
         return []
     try:
-        data = json.loads(text[start : end + 1])
+        data = _loads_first_wins(text[start : end + 1])
     except (
         json.JSONDecodeError,
         ValueError,
@@ -363,7 +384,7 @@ def parse_review_v15(text: str, pr: dict) -> tuple[str, list[dict], dict]:
     start, end = text.find("{"), text.rfind("}")
     if start != -1 and end > start:
         try:
-            data = json.loads(text[start : end + 1])
+            data = _loads_first_wins(text[start : end + 1])
         except (
             json.JSONDecodeError,
             ValueError,
@@ -661,7 +682,7 @@ def _apply_verification(
     if start == -1 or end <= start:
         return fail("unparseable verify output")
     try:
-        data = json.loads(text[start : end + 1])
+        data = _loads_first_wins(text[start : end + 1])
     except (
         json.JSONDecodeError,
         ValueError,

@@ -2097,3 +2097,37 @@ def test_dedupe_comments_tie_on_severity_keeps_more_confident():
     assert _dedupe_comments([high, low]) == [high]
 
 
+def test_duplicate_json_keys_are_first_wins():
+    """#1608: duplicate keys in model output must not silently erase the
+    first (real) value — last-wins turned a blocker-bearing v15 envelope
+    into findings=[] (false-clean APPROVE)."""
+    text = (
+        '{"summary": "ok", '
+        '"findings": [{"path": "a.py", "line": 1, "confidence": 0.99}], '
+        '"findings": []}'
+    )
+    summary, raw, _extras = reviewer.parse_review_v15(text, _pr())
+    assert summary == "ok"
+    assert raw == [{"path": "a.py", "line": 1, "confidence": 0.99}]
+
+    dup_finding = (
+        '[{"path": "a.py", "line": 2, "line": 999, '
+        '"severity": "blocker", "severity": "nit", "confidence": 0.6}]'
+    )
+    assert reviewer.parse_findings(dup_finding) == [
+        {
+            "path": "a.py",
+            "line": 2,
+            "severity": "blocker",
+            "confidence": 0.6,
+        }
+    ]
+    assert reviewer.parse_findings_v8(dup_finding, _pr()) == [
+        {
+            "path": "a.py",
+            "line": 2,
+            "severity": "blocker",
+            "confidence": 0.6,
+        }
+    ]
+    assert reviewer.parse_findings_v7(dup_finding, _pr()) == []
